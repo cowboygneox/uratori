@@ -136,12 +136,43 @@ Without the grant, the Editor tab is absent, `GET /ui/api/source` still
 answers (read-only -- with a compiling world it serves nothing the
 declaration pages don't, and with a boot-refused one it is the only place
 the stored text is visible, which is exactly when the repair needs it), and
-the check, save and run routes answer 403 naming `URATORI_UI_EDIT`.
+the check, save, run and notebook routes answer 403 naming `URATORI_UI_EDIT`.
 
 Definitions edited here live in the engine's own Postgres, exactly as if the
 API had taught them. A host that treats a git repository as the source of
 truth and re-teaches on deploy will overwrite UI edits at its next teach --
 which is why editing is a per-deployment grant, not a default.
+
+## The notebook
+
+Beside the Editor, under the same grant, is the **Notebook**: a place to write
+or change a figure, run it over the tenant's stored facts, and read how every
+answer was reached.
+
+- **A run saves nothing.** The draft is compiled beside the taught definitions
+  and evaluated by the same engine, in memory, over one read-only snapshot of
+  the facts. No definition, value or activity entry is written, and the board
+  keeps its own answers throughout.
+- **The steps read from the records to the answer.** Each line of `depends`
+  says what it kept, what it left out and the field that decided it; each
+  count or sum lists its records with a running total; the arithmetic is shown
+  with its numbers written in, and a band shows which rung answered. A figure
+  built from other figures is preceded by the workings of those figures.
+- **It points out what is easy to miss**: records a group files under nobody,
+  records a `!=` keeps because the field is not there at all, and records that
+  add nothing because they carry no number.
+- **A re-run says what moved**, against the previous run and against what the
+  board shows today.
+- **Changing a group or filter is part of it.** "Bring in" copies one the
+  figure reads into the draft, where a change applies to this run only.
+- **Saving is still the Editor's.** "Review and save" writes the draft into
+  the library's text and opens it there, where the difference is shown before
+  anything is stored.
+
+It runs figures, with the groups, filters and measures they read. Readings,
+projections, summaries and bundles are written in the Editor. A run may read
+300,000 records; past that it is refused rather than run on a sample, because
+an answer over some of the records is a wrong one.
 
 ## Security posture
 

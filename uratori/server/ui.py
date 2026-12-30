@@ -90,10 +90,11 @@ STATIC = Path(__file__).parent / "static"
 
 _ASSETS = {
     "app.js": "text/javascript; charset=utf-8",
+    "notebook.js": "text/javascript; charset=utf-8",
     "style.css": "text/css; charset=utf-8",
 }
 """Servable files, by allowlist. A directory-walking static mount would serve
-whatever lands beside these; two known names cannot."""
+whatever lands beside these; known names cannot."""
 
 
 DeclarationKind = Literal[

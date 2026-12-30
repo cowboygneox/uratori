@@ -7,11 +7,13 @@
 // arbitrary JSON from providers, and a page that interpolates them into
 // markup is a page they can script.
 
+import { notebookView } from './notebook.js';
+
 const API = 'api';
 
 // ------------------------------------------------------------- utilities --
 
-function el(tag, attrs, ...children) {
+export function el(tag, attrs, ...children) {
   const node = document.createElement(tag);
   for (const [key, value] of Object.entries(attrs || {})) {
     if (value == null) continue; // {disabled: undefined} means "not disabled"
@@ -29,14 +31,14 @@ function el(tag, attrs, ...children) {
   return node;
 }
 
-async function get(path) {
+export async function get(path) {
   const response = await fetch(`${API}/${path}`);
   let body = null;
   try { body = await response.json(); } catch { /* a non-JSON error page */ }
   return { ok: response.ok, status: response.status, body };
 }
 
-async function send(method, path, payload) {
+export async function send(method, path, payload) {
   const response = await fetch(`${API}/${path}`, {
     method,
     headers: { 'content-type': 'application/json' },
@@ -52,7 +54,7 @@ function safeDecode(text) {
   try { return decodeURIComponent(text); } catch { return null; }
 }
 
-function safeUrl(candidate) {
+export function safeUrl(candidate) {
   // Evidence URLs come out of stored provider records; only a fetchable
   // scheme may become a clickable link on this (unauthenticated) origin.
   try {
@@ -62,7 +64,7 @@ function safeUrl(candidate) {
   return null;
 }
 
-function problem(answer, sentence) {
+export function problem(answer, sentence) {
   const detail = answer.body && answer.body.detail ? answer.body.detail : `HTTP ${answer.status}`;
   return el('div', { class: 'notice problem' }, sentence, ' ', el('span', { class: 'mono' }, detail));
 }
@@ -77,7 +79,7 @@ let world = null;        // the /ui/api/world payload, fetched once per page loa
 let byName = new Map();  // declaration name -> declaration
 let usedBy = new Map();  // declaration name -> [names that rest on it]
 
-function tenant() { return localStorage.getItem('uratori.tenant') || ''; }
+export function tenant() { return localStorage.getItem('uratori.tenant') || ''; }
 
 tenantSelect.addEventListener('change', () => {
   localStorage.setItem('uratori.tenant', tenantSelect.value);
@@ -131,7 +133,10 @@ function routes() {
   ];
   // The tab exists only where the deployment grants editing -- a door drawn
   // on a wall is worse than no door, and the world payload already says.
-  if (world && world.editable) held.push(['#/edit', 'Editor']);
+  if (world && world.editable) {
+    held.splice(1, 0, ['#/notebook', 'Notebook']);
+    held.push(['#/edit', 'Editor']);
+  }
   return held;
 }
 
@@ -162,6 +167,7 @@ async function render() {
   // would split it in two -- a record page for half a key.
   const segments = path ? path.split('/').map(safeDecode) : [];
   const argument = segments.length ? segments[0] : null;
+  view.classList.toggle('wide', route === 'notebook');
   view.replaceChildren(el('p', { class: 'faint' }, 'loading…'));
 
   if (world === null) {
@@ -180,6 +186,7 @@ async function render() {
   const draw = (nodes) => view.replaceChildren(...nodes.flat(Infinity).filter((n) => n != null));
   if (route === 'facts') draw(await factsView(segments, params));
   else if (route === 'activity') draw(await activityView(params));
+  else if (route === 'notebook') draw(await notebookView(params));
   else if (route === 'edit') draw(await editorView(params));
   else if (route === 'work') draw(await workView(segments[0], segments[1]));
   else draw(await definitionsView(argument, params));
@@ -386,6 +393,10 @@ async function declarationPane(name, params) {
         // to parse a group clause to find out which.
         declaration.grain
           ? el('span', { class: 'badge' }, `by ${declaration.grain}`)
+          : null,
+        world.editable && declaration.kind === 'figure'
+          ? el('a', { class: 'tb-edit', href: `#/notebook?open=${encodeURIComponent(declaration.name)}` },
+              'open in the notebook')
           : null,
         world.editable
           ? el('a', { class: 'tb-edit', href: `#/edit/?at=${encodeURIComponent(declaration.name)}` },
@@ -2071,6 +2082,10 @@ const FIG_WORDS = new Set([
 // touching the chrome. Cleared by a save, superseded by somebody else's.
 let draft = null; // { base: fingerprint the draft edits, text }
 
+// The notebook hands its draft over already written into the library's text;
+// reviewing and saving it is the Editor's job, and stays only the Editor's.
+export function stageDraft(base, text) { draft = { base, text }; }
+
 window.addEventListener('beforeunload', (event) => {
   if (draft) event.preventDefault(); // the browser words the warning itself
 });
@@ -2129,69 +2144,28 @@ function highlightInto(hl, text, errorLine) {
         cls ? el('span', { class: `tok-${cls}` }, piece) : piece))));
 }
 
-async function editorView(params) {
-  const answer = await get('source');
-  if (!answer.ok) return [problem(answer, 'Nothing to edit yet:')];
-  const page = answer.body;
-  if (!page.editable) {
-    return [el('h1', {}, 'Editor'),
-      el('div', { class: 'notice' },
-        'This deployment does not grant editing from the UI — the source is ',
-        'readable under Definitions, and the operator can grant editing with ',
-        el('span', { class: 'mono' }, 'URATORI_UI_EDIT=on'), '.')];
-  }
-
-  // What the completion knows. `names` learns from every green check, so a
-  // figure drafted a minute ago completes inside the next one.
-  const vocab = {
-    kinds: page.kinds,
-    names: new Map(page.declarations.map((d) => [d.name, d.kind])),
-  };
-
-  let base = page.fingerprint;
-  let restored = false;
-  let orphan = null;
-  let text = page.source;
-  if (draft && draft.base === base && draft.text !== page.source) {
-    text = draft.text;
-    restored = true;
-  } else if (draft && draft.base !== base) {
-    // Drafted against text that has since been replaced. Dropping it
-    // silently would eat work the beforeunload guard promised to protect;
-    // restoring it silently would hide that the ground moved. So it is
-    // held aside and the choice is stated.
-    orphan = draft;
-    draft = null;
-  }
-
+// The typing surface: a textarea under a highlighted copy of itself, with the
+// gutter, the completion and the keys. Shared by the Editor and the notebook,
+// so the language is written the same way in both.
+//
+// `vocab` is held by reference, not copied: its owner teaches it new names
+// after a good compile and the next completion offers them.
+export function codeSurface({ text, vocab, label, onEdit, onSave, onRun }) {
   // ---- the surface -------------------------------------------------------
   const gutterInner = el('div', { class: 'ed-lines mono' });
   const gutter = el('div', { class: 'ed-gutter', 'aria-hidden': 'true' }, gutterInner);
   const hl = el('pre', { class: 'ed-hl mono', 'aria-hidden': 'true' });
   const input = el('textarea', {
     class: 'ed-input mono', spellcheck: 'false', autocapitalize: 'off',
-    autocomplete: 'off', wrap: 'off', 'aria-label': 'definitions source',
+    autocomplete: 'off', wrap: 'off', 'aria-label': label,
   });
   input.value = text;
   const popup = el('ul', { class: 'ed-popup', role: 'listbox', hidden: '' });
   const scroll = el('div', { class: 'ed-scroll' }, hl, input, popup);
   const shell = el('div', { class: 'ed-shell' }, gutter, scroll);
 
-  const status = el('span', { class: 'ed-status faint', 'aria-live': 'polite' }, 'checking…');
-  const saveButton = el('button', { class: 'ed-save', onclick: () => save() }, 'Save');
-  const discard = el('button', {
-    hidden: restored ? undefined : '',
-    onclick: () => {
-      draft = null;
-      input.value = page.source;
-      discard.hidden = true;
-      onEdit();
-    },
-  }, 'discard draft');
-  const bar = el('div', { class: 'controls ed-bar' },
-    status, el('span', { class: 'spacer' }), discard, saveButton);
-  const report = el('div', { class: 'ed-report' });
-  const outcome = el('div', {});
+  let errorAt = null; // the refused line, kept on the highlight
+  let markedAt = null; // the line somebody is pointing at from elsewhere
 
   let lineHeight = 21;
   let charWidth = 8.4;
@@ -2229,233 +2203,14 @@ async function editorView(params) {
     return offset;
   }
 
-  // ---- the check loop ----------------------------------------------------
-  // Debounced against typing, sequenced against itself: a slow answer about
-  // an old draft must never repaint over a fresh one.
-  let checkTimer = null;
-  let checkSeq = 0;
-  let errorAt = null; // the checked refusal's line, kept on the highlight
-
   function paint() {
     highlightInto(hl, input.value, errorAt);
+    if (markedAt !== null && hl.children[markedAt - 1]) {
+      hl.children[markedAt - 1].classList.add('marked');
+    }
     renumber();
     markError(errorAt);
     sync();
-  }
-
-  function scheduleCheck() {
-    clearTimeout(checkTimer);
-    status.textContent = 'checking…';
-    status.className = 'ed-status faint';
-    checkTimer = setTimeout(runCheck, 500);
-  }
-
-  async function runCheck() {
-    const seq = ++checkSeq;
-    const source = input.value;
-    const out = await send('POST', 'check', { source });
-    if (seq !== checkSeq || !shell.isConnected) return;
-    if (!out.ok) {
-      status.textContent = 'the check could not run';
-      status.className = 'ed-status finding';
-      report.replaceChildren(problem(out, 'The check itself failed:'));
-      return;
-    }
-    applyCheck(out.body, source);
-  }
-
-  function applyCheck(checked, source) {
-    if (!checked.ok) {
-      const refusal = checked.refusal;
-      errorAt = refusal.line;
-      paint();
-      status.textContent = refusal.line == null
-        ? 'does not compile'
-        : `does not compile — line ${refusal.line}`;
-      status.className = 'ed-status finding';
-      report.replaceChildren(el('div', { class: 'notice problem ed-refusal' },
-        el('p', { class: 'mono ed-message' },
-          refusal.line == null ? null : [el('a', {
-            class: 'mono', href: '#',
-            onclick: (event) => {
-              event.preventDefault();
-              const offset = lineOffset(refusal.line) + (refusal.column ?? 0);
-              caretTo(offset, refusal.line);
-            },
-          }, `line ${refusal.line}`), ' — '],
-          refusal.message)));
-      return;
-    }
-    errorAt = null;
-    paint();
-    const moves = checked.declarations.filter((d) => d.change !== 'unchanged');
-    const untouched = checked.unchanged;
-    status.textContent = `compiles — ${checked.declarations.length} declarations`;
-    status.className = 'ed-status good';
-    // The compile just proved these names; let the completion learn them,
-    // and forget the ones this draft removed.
-    for (const declaration of checked.declarations) {
-      if (declaration.change === 'removed') vocab.names.delete(declaration.name);
-      else vocab.names.set(declaration.name, declaration.kind);
-    }
-    if (!moves.length) {
-      // Through el(), never bare replaceChildren with a possible null:
-      // replaceChildren stringifies a null into the visible word.
-      report.replaceChildren(el('div', {},
-        checked.adoption ? el('p', { class: 'finding' }, checked.adoption) : null,
-        el('p', { class: 'faint' },
-          !checked.declarations.length && source.trim() === ''
-            ? 'Nothing is taught yet — write the first definitions and save.'
-            : source === page.source && base === page.fingerprint
-              ? 'Unchanged from what is taught.'
-              : 'No calculation moves — the edit is prose or display only.')));
-      return;
-    }
-    report.replaceChildren(el('div', { class: 'ed-diff' },
-      checked.adoption ? el('p', { class: 'finding' }, checked.adoption) : null,
-      el('p', { class: 'dim' }, 'What a save would change:'),
-      el('ul', {}, moves.map((d) => el('li', {},
-        el('span', { class: `badge change-${d.change}` }, d.change), ' ',
-        el('span', { class: `badge ${d.kind}` }, d.kind), ' ',
-        el('span', { class: 'mono' }, d.name)))),
-      untouched
-        ? el('p', { class: 'faint' },
-            `${untouched} declaration${untouched === 1 ? '' : 's'} untouched.`)
-        : null));
-  }
-
-  // ---- saving ------------------------------------------------------------
-  async function save() {
-    if (saveButton.disabled) return; // Cmd+S while a save is in flight
-    completionClose();
-    saveButton.disabled = true;
-    saveButton.textContent = 'saving…';
-    const source = input.value;
-    const out = await send('PUT', 'source', { source, expected: base });
-    saveButton.disabled = false;
-    saveButton.textContent = 'Save';
-    if (!shell.isConnected) return;
-    if (out.status === 409 && out.body && typeof out.body.detail === 'string') {
-      // Two explicit ways forward, neither silent: keep the draft and aim it
-      // at the new base (a knowing overwrite -- the other save's text is
-      // readable under Definitions), or yield to what was saved.
-      outcome.replaceChildren(el('div', { class: 'notice problem' },
-        el('p', {}, out.body.detail),
-        el('div', { class: 'ed-runs' },
-          el('button', {
-            onclick: async () => {
-              const fresh = await get('source');
-              if (!fresh.ok) { outcome.replaceChildren(problem(fresh, 'Could not reload:')); return; }
-              base = fresh.body.fingerprint;
-              page.source = fresh.body.source;
-              page.fingerprint = base;
-              draft = { base, text: input.value };
-              outcome.replaceChildren(el('p', { class: 'dim' },
-                'Retargeted at the latest save. Saving now knowingly replaces ',
-                'it — its text is readable under Definitions first.'));
-            },
-          }, 'Keep my draft, retarget it'),
-          el('button', {
-            onclick: async () => {
-              const fresh = await get('source');
-              if (!fresh.ok) { outcome.replaceChildren(problem(fresh, 'Could not reload:')); return; }
-              base = fresh.body.fingerprint;
-              page.source = fresh.body.source;
-              page.fingerprint = base;
-              input.value = fresh.body.source;
-              draft = null;
-              outcome.replaceChildren();
-              onEdit();
-            },
-          }, 'Discard my draft, load theirs'))));
-      return;
-    }
-    if (out.status === 422 && out.body && out.body.detail) {
-      applyCheck({ ok: false, refusal: out.body.detail, declarations: [] }, source);
-      outcome.replaceChildren();
-      return;
-    }
-    if (!out.ok) {
-      outcome.replaceChildren(problem(out, 'The save was refused:'));
-      return;
-    }
-    base = out.body.fingerprint;
-    page.source = source;
-    page.fingerprint = base;
-    // Keystrokes that landed while the save was in flight are NOT in what
-    // was saved; forgetting them here would disarm the unsaved-draft guard
-    // while the screen still shows text the server never received.
-    if (input.value === source) {
-      draft = null;
-      discard.hidden = true;
-    } else {
-      draft = { base, text: input.value };
-      discard.hidden = false;
-    }
-    // The library moved; the other tabs must not keep describing the old
-    // one, and the stale "what a save would change" panel must re-check.
-    await loadWorld();
-    drawTabs();
-    scheduleCheck();
-    outcome.replaceChildren(await savedPanel(out.body));
-  }
-
-  async function savedPanel(saved) {
-    const moves = saved.declarations.filter((d) => d.change !== 'unchanged');
-    const tenants = await get('tenants');
-    if (!tenants.ok) {
-      // A failed read is not an empty world: saying "no tenants" here would
-      // be a fabricated absence over a fetch that never answered.
-      return el('div', { class: 'notice ed-saved' },
-        el('p', {}, 'Saved.'),
-        problem(tenants, 'Could not list the tenants to offer a pass:'));
-    }
-    const names = tenants.body.tenants.map((t) => t.tenant);
-    // `stale` is the server's verdict, not a client inference from the diff:
-    // a changed label serves immediately and owes no pass, and offering one
-    // would send every tenant through a rebuild that moves nothing.
-    return el('div', { class: 'notice ed-saved' },
-      saved.adoption ? el('p', { class: 'finding' }, saved.adoption) : null,
-      el('p', {},
-        saved.stale
-          ? `Saved. ${moves.length} declaration${moves.length === 1 ? '' : 's'} moved — `
-            + 'the changed groupings and figures answer behind-deploy for every '
-            + 'tenant until its next pass (the rest keep serving). '
-            + 'Run one now, or let the next facts push do it:'
-          : moves.length
-            ? `Saved. ${moves.length} declaration${moves.length === 1 ? '' : 's'} moved and `
-              + `${moves.length === 1 ? 'serves its' : 'serve their'} new text immediately `
-              + '— nothing stored needs recomputing.'
-            : 'Saved. No calculation moved, so nothing needs recomputing.'),
-      saved.stale && names.length
-        ? el('div', { class: 'ed-runs' }, names.map((name) => {
-            const line = el('span', {});
-            const button = el('button', {
-              onclick: async () => {
-                button.disabled = true;
-                button.textContent = `running — ${name}…`;
-                const ran = await send('POST', `tenants/${encodeURIComponent(name)}/runs`, {});
-                if (!ran.ok) {
-                  button.remove();
-                  line.append(problem(ran, `The pass for ${name} failed:`));
-                  return;
-                }
-                button.remove();
-                // "values moved", not "moved": the saved panel above counts
-                // declarations, and one word doing both jobs reads as the
-                // two numbers disagreeing.
-                line.append(el('span', { class: 'dim' },
-                  `${name}: ${ran.body.changed} values moved`,
-                  ran.body.rebuilt.length ? `, rebuilt ${ran.body.rebuilt.length} groupings` : '',
-                  ' — ', el('a', { href: '#/activity' }, 'see the pass')));
-              },
-            }, `Run a pass — ${name}`);
-            return el('span', { class: 'ed-run' }, button, line);
-          }))
-        : null,
-      saved.stale && !names.length
-        ? el('p', { class: 'faint' }, 'No tenants yet, so there is nothing to recompute.')
-        : null);
   }
 
   // ---- completion --------------------------------------------------------
@@ -2662,15 +2417,6 @@ async function editorView(params) {
   }
 
   // ---- wiring ------------------------------------------------------------
-  function onEdit() {
-    draft = input.value === page.source && base === page.fingerprint
-      ? null
-      : { base, text: input.value };
-    errorAt = null; // the old refusal points at lines that may have moved
-    paint();
-    scheduleCheck();
-  }
-
   let tabLeaves = false; // armed by Escape, spent by the next key or click
   input.addEventListener('input', () => { tabLeaves = false; onEdit(); completionOpen(false); });
   input.addEventListener('mousedown', () => { tabLeaves = false; });
@@ -2678,6 +2424,9 @@ async function editorView(params) {
   input.addEventListener('blur', () => completionClose());
   input.addEventListener('keydown', (event) => {
     if (event.key !== 'Tab' && event.key !== 'Escape') tabLeaves = false;
+    if (event.key === 'Enter' && (event.metaKey || event.ctrlKey) && onRun) {
+      event.preventDefault(); completionClose(); onRun(); return;
+    }
     if (!popup.hidden) {
       if (event.key === 'ArrowDown') { event.preventDefault(); completionMove(1); return; }
       if (event.key === 'ArrowUp') { event.preventDefault(); completionMove(-1); return; }
@@ -2690,7 +2439,8 @@ async function editorView(params) {
       event.preventDefault(); completionOpen(true); return;
     }
     if (event.key === 's' && (event.metaKey || event.ctrlKey)) {
-      event.preventDefault(); save(); return;
+      if (!onSave) return;
+      event.preventDefault(); onSave(); return;
     }
     if (event.key === 'Escape') {
       // The way out of the trap: Escape arms one focus-moving Tab, so a
@@ -2748,16 +2498,314 @@ async function editorView(params) {
     charWidth = probe.getBoundingClientRect().width / 100 || charWidth;
     probe.remove();
 
+  }, 0);
+
+  paint();
+  return {
+    input,
+    shell,
+    close: completionClose,
+    setError(line) { errorAt = line; paint(); },
+    mark(line) { if (line !== markedAt) { markedAt = line; paint(); } },
+    goTo(line, column = 0) { caretTo(lineOffset(line) + column, line); },
+    replace(next) { input.value = next; errorAt = null; markedAt = null; paint(); },
+  };
+}
+
+async function editorView(params) {
+  const answer = await get('source');
+  if (!answer.ok) return [problem(answer, 'Nothing to edit yet:')];
+  const page = answer.body;
+  if (!page.editable) {
+    return [el('h1', {}, 'Editor'),
+      el('div', { class: 'notice' },
+        'This deployment does not grant editing from the UI — the source is ',
+        'readable under Definitions, and the operator can grant editing with ',
+        el('span', { class: 'mono' }, 'URATORI_UI_EDIT=on'), '.')];
+  }
+
+  // What the completion knows. `names` learns from every green check, so a
+  // figure drafted a minute ago completes inside the next one.
+  const vocab = {
+    kinds: page.kinds,
+    names: new Map(page.declarations.map((d) => [d.name, d.kind])),
+  };
+
+  let base = page.fingerprint;
+  let restored = false;
+  let orphan = null;
+  let text = page.source;
+  if (draft && draft.base === base && draft.text !== page.source) {
+    text = draft.text;
+    restored = true;
+  } else if (draft && draft.base !== base) {
+    // Drafted against text that has since been replaced. Dropping it
+    // silently would eat work the beforeunload guard promised to protect;
+    // restoring it silently would hide that the ground moved. So it is
+    // held aside and the choice is stated.
+    orphan = draft;
+    draft = null;
+  }
+
+  const surface = codeSurface({
+    text, vocab, label: 'definitions source', onEdit: () => onEdit(), onSave: () => save(),
+  });
+  const { input, shell } = surface;
+
+  const status = el('span', { class: 'ed-status faint', 'aria-live': 'polite' }, 'checking…');
+  const saveButton = el('button', { class: 'ed-save', onclick: () => save() }, 'Save');
+  const discard = el('button', {
+    hidden: restored ? undefined : '',
+    onclick: () => {
+      draft = null;
+      input.value = page.source;
+      discard.hidden = true;
+      onEdit();
+    },
+  }, 'discard draft');
+  const bar = el('div', { class: 'controls ed-bar' },
+    status, el('span', { class: 'spacer' }), discard, saveButton);
+  const report = el('div', { class: 'ed-report' });
+  const outcome = el('div', {});
+
+  // ---- the check loop ----------------------------------------------------
+  // Debounced against typing, sequenced against itself: a slow answer about
+  // an old draft must never repaint over a fresh one.
+  let checkTimer = null;
+  let checkSeq = 0;
+
+  function scheduleCheck() {
+    clearTimeout(checkTimer);
+    status.textContent = 'checking…';
+    status.className = 'ed-status faint';
+    checkTimer = setTimeout(runCheck, 500);
+  }
+
+  async function runCheck() {
+    const seq = ++checkSeq;
+    const source = input.value;
+    const out = await send('POST', 'check', { source });
+    if (seq !== checkSeq || !shell.isConnected) return;
+    if (!out.ok) {
+      status.textContent = 'the check could not run';
+      status.className = 'ed-status finding';
+      report.replaceChildren(problem(out, 'The check itself failed:'));
+      return;
+    }
+    applyCheck(out.body, source);
+  }
+
+  function applyCheck(checked, source) {
+    if (!checked.ok) {
+      const refusal = checked.refusal;
+      surface.setError(refusal.line);
+      status.textContent = refusal.line == null
+        ? 'does not compile'
+        : `does not compile — line ${refusal.line}`;
+      status.className = 'ed-status finding';
+      report.replaceChildren(el('div', { class: 'notice problem ed-refusal' },
+        el('p', { class: 'mono ed-message' },
+          refusal.line == null ? null : [el('a', {
+            class: 'mono', href: '#',
+            onclick: (event) => {
+              event.preventDefault();
+              surface.goTo(refusal.line, refusal.column ?? 0);
+            },
+          }, `line ${refusal.line}`), ' — '],
+          refusal.message)));
+      return;
+    }
+    surface.setError(null);
+    const moves = checked.declarations.filter((d) => d.change !== 'unchanged');
+    const untouched = checked.unchanged;
+    status.textContent = `compiles — ${checked.declarations.length} declarations`;
+    status.className = 'ed-status good';
+    // The compile just proved these names; let the completion learn them,
+    // and forget the ones this draft removed.
+    for (const declaration of checked.declarations) {
+      if (declaration.change === 'removed') vocab.names.delete(declaration.name);
+      else vocab.names.set(declaration.name, declaration.kind);
+    }
+    if (!moves.length) {
+      // Through el(), never bare replaceChildren with a possible null:
+      // replaceChildren stringifies a null into the visible word.
+      report.replaceChildren(el('div', {},
+        checked.adoption ? el('p', { class: 'finding' }, checked.adoption) : null,
+        el('p', { class: 'faint' },
+          !checked.declarations.length && source.trim() === ''
+            ? 'Nothing is taught yet — write the first definitions and save.'
+            : source === page.source && base === page.fingerprint
+              ? 'Unchanged from what is taught.'
+              : 'No calculation moves — the edit is prose or display only.')));
+      return;
+    }
+    report.replaceChildren(el('div', { class: 'ed-diff' },
+      checked.adoption ? el('p', { class: 'finding' }, checked.adoption) : null,
+      el('p', { class: 'dim' }, 'What a save would change:'),
+      el('ul', {}, moves.map((d) => el('li', {},
+        el('span', { class: `badge change-${d.change}` }, d.change), ' ',
+        el('span', { class: `badge ${d.kind}` }, d.kind), ' ',
+        el('span', { class: 'mono' }, d.name)))),
+      untouched
+        ? el('p', { class: 'faint' },
+            `${untouched} declaration${untouched === 1 ? '' : 's'} untouched.`)
+        : null));
+  }
+
+  // ---- saving ------------------------------------------------------------
+  async function save() {
+    if (saveButton.disabled) return; // Cmd+S while a save is in flight
+    surface.close();
+    saveButton.disabled = true;
+    saveButton.textContent = 'saving…';
+    const source = input.value;
+    const out = await send('PUT', 'source', { source, expected: base });
+    saveButton.disabled = false;
+    saveButton.textContent = 'Save';
+    if (!shell.isConnected) return;
+    if (out.status === 409 && out.body && typeof out.body.detail === 'string') {
+      // Two explicit ways forward, neither silent: keep the draft and aim it
+      // at the new base (a knowing overwrite -- the other save's text is
+      // readable under Definitions), or yield to what was saved.
+      outcome.replaceChildren(el('div', { class: 'notice problem' },
+        el('p', {}, out.body.detail),
+        el('div', { class: 'ed-runs' },
+          el('button', {
+            onclick: async () => {
+              const fresh = await get('source');
+              if (!fresh.ok) { outcome.replaceChildren(problem(fresh, 'Could not reload:')); return; }
+              base = fresh.body.fingerprint;
+              page.source = fresh.body.source;
+              page.fingerprint = base;
+              draft = { base, text: input.value };
+              outcome.replaceChildren(el('p', { class: 'dim' },
+                'Retargeted at the latest save. Saving now knowingly replaces ',
+                'it — its text is readable under Definitions first.'));
+            },
+          }, 'Keep my draft, retarget it'),
+          el('button', {
+            onclick: async () => {
+              const fresh = await get('source');
+              if (!fresh.ok) { outcome.replaceChildren(problem(fresh, 'Could not reload:')); return; }
+              base = fresh.body.fingerprint;
+              page.source = fresh.body.source;
+              page.fingerprint = base;
+              input.value = fresh.body.source;
+              draft = null;
+              outcome.replaceChildren();
+              onEdit();
+            },
+          }, 'Discard my draft, load theirs'))));
+      return;
+    }
+    if (out.status === 422 && out.body && out.body.detail) {
+      applyCheck({ ok: false, refusal: out.body.detail, declarations: [] }, source);
+      outcome.replaceChildren();
+      return;
+    }
+    if (!out.ok) {
+      outcome.replaceChildren(problem(out, 'The save was refused:'));
+      return;
+    }
+    base = out.body.fingerprint;
+    page.source = source;
+    page.fingerprint = base;
+    // Keystrokes that landed while the save was in flight are NOT in what
+    // was saved; forgetting them here would disarm the unsaved-draft guard
+    // while the screen still shows text the server never received.
+    if (input.value === source) {
+      draft = null;
+      discard.hidden = true;
+    } else {
+      draft = { base, text: input.value };
+      discard.hidden = false;
+    }
+    // The library moved; the other tabs must not keep describing the old
+    // one, and the stale "what a save would change" panel must re-check.
+    await loadWorld();
+    drawTabs();
+    scheduleCheck();
+    outcome.replaceChildren(await savedPanel(out.body));
+  }
+
+  async function savedPanel(saved) {
+    const moves = saved.declarations.filter((d) => d.change !== 'unchanged');
+    const tenants = await get('tenants');
+    if (!tenants.ok) {
+      // A failed read is not an empty world: saying "no tenants" here would
+      // be a fabricated absence over a fetch that never answered.
+      return el('div', { class: 'notice ed-saved' },
+        el('p', {}, 'Saved.'),
+        problem(tenants, 'Could not list the tenants to offer a pass:'));
+    }
+    const names = tenants.body.tenants.map((t) => t.tenant);
+    // `stale` is the server's verdict, not a client inference from the diff:
+    // a changed label serves immediately and owes no pass, and offering one
+    // would send every tenant through a rebuild that moves nothing.
+    return el('div', { class: 'notice ed-saved' },
+      saved.adoption ? el('p', { class: 'finding' }, saved.adoption) : null,
+      el('p', {},
+        saved.stale
+          ? `Saved. ${moves.length} declaration${moves.length === 1 ? '' : 's'} moved — `
+            + 'the changed groupings and figures answer behind-deploy for every '
+            + 'tenant until its next pass (the rest keep serving). '
+            + 'Run one now, or let the next facts push do it:'
+          : moves.length
+            ? `Saved. ${moves.length} declaration${moves.length === 1 ? '' : 's'} moved and `
+              + `${moves.length === 1 ? 'serves its' : 'serve their'} new text immediately `
+              + '— nothing stored needs recomputing.'
+            : 'Saved. No calculation moved, so nothing needs recomputing.'),
+      saved.stale && names.length
+        ? el('div', { class: 'ed-runs' }, names.map((name) => {
+            const line = el('span', {});
+            const button = el('button', {
+              onclick: async () => {
+                button.disabled = true;
+                button.textContent = `running — ${name}…`;
+                const ran = await send('POST', `tenants/${encodeURIComponent(name)}/runs`, {});
+                if (!ran.ok) {
+                  button.remove();
+                  line.append(problem(ran, `The pass for ${name} failed:`));
+                  return;
+                }
+                button.remove();
+                // "values moved", not "moved": the saved panel above counts
+                // declarations, and one word doing both jobs reads as the
+                // two numbers disagreeing.
+                line.append(el('span', { class: 'dim' },
+                  `${name}: ${ran.body.changed} values moved`,
+                  ran.body.rebuilt.length ? `, rebuilt ${ran.body.rebuilt.length} groupings` : '',
+                  ' — ', el('a', { href: '#/activity' }, 'see the pass')));
+              },
+            }, `Run a pass — ${name}`);
+            return el('span', { class: 'ed-run' }, button, line);
+          }))
+        : null,
+      saved.stale && !names.length
+        ? el('p', { class: 'faint' }, 'No tenants yet, so there is nothing to recompute.')
+        : null);
+  }
+
+  // ---- wiring ------------------------------------------------------------
+  function onEdit() {
+    draft = input.value === page.source && base === page.fingerprint
+      ? null
+      : { base, text: input.value };
+    surface.setError(null); // the old refusal points at lines that may have moved
+    scheduleCheck();
+  }
+
+  setTimeout(() => {
+    if (!shell.isConnected) return;
     const at = params.get('at');
     if (at) {
       const pattern = new RegExp(
         `^(?:${FIG_DECLS.join('|')})\\s+${at.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\b`);
       const found = input.value.split('\n').findIndex((line) => pattern.test(line));
-      if (found !== -1) caretTo(lineOffset(found + 1), found + 1);
+      if (found !== -1) surface.goTo(found + 1);
     }
   }, 0);
 
-  paint();
   scheduleCheck();
 
   return [

@@ -880,3 +880,151 @@ tr.expansion li > .expansion {
 /* The statistic a reading's band judges: quietly marked, so the band column
    beside it reads as its verdict and nobody else's. */
 th.banded-stat { text-decoration: underline dotted; text-underline-offset: 3px; }
+
+/* ------------------------------------------------------------ notebook --- */
+
+/* Two panes: what is being written, and what it answers. The writing pane
+   stays put while the steps scroll, because a step names a line in it. */
+#view.wide { max-width: 118rem; }
+
+.ed-line.marked { background: rgba(217, 166, 98, 0.2); }
+
+.nb { display: grid; grid-template-columns: minmax(24rem, 6fr) minmax(0, 7fr); gap: 2rem; }
+.nb-write { position: sticky; top: 4.2rem; align-self: start; max-height: calc(100vh - 5rem); overflow-y: auto; }
+.nb-write .ed-shell { height: min(54vh, 34rem); margin: 0.75rem 0; }
+.nb-read { min-width: 0; }
+
+.nb-bar { display: flex; flex-wrap: wrap; align-items: center; gap: 0.6rem; }
+.nb-bar h2 { margin: 0; }
+.nb-bar input[type="search"] { width: 11rem; }
+.nb select {
+  background: var(--surface-2); color: var(--ink); border: 1px solid var(--line);
+  border-radius: 4px; padding: 0.3rem 0.5rem; font: inherit; font-size: 0.85rem; max-width: 17rem;
+}
+.nb-run {
+  background: var(--accent); border-color: var(--accent); color: #0c131d;
+  font-weight: 600; padding: 0.35rem 1.3rem;
+}
+.nb-run:hover:not(:disabled) { background: #a5cbe8; }
+.nb-key { font-size: 0.8rem; }
+
+.nb-uses { font-size: 0.86rem; margin: 0.5rem 0 1rem; }
+.nb-uses p { margin: 0 0 0.4rem; }
+.nb-uses ul { list-style: none; margin: 0; padding: 0; display: grid; gap: 0.3rem; }
+.nb-uses li { display: flex; align-items: baseline; gap: 0.6rem; min-width: 0; }
+.nb-uses li button { flex: none; font-size: 0.78rem; padding: 0.1rem 0.5rem; }
+.nb-uses code { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--ink-dim); }
+
+.nb-stale {
+  position: sticky; top: 3.4rem; z-index: 3; margin: 0 0 1rem; padding: 0.55rem 0.9rem;
+  background: #2b2415; color: #ecc98f; border-radius: 4px;
+}
+.nb-results.old { opacity: 0.55; }
+.nb-empty { max-width: 34rem; padding-top: 1rem; color: var(--ink-dim); }
+
+.nb-tabs { display: flex; flex-wrap: wrap; gap: 0.4rem; margin-bottom: 1rem; }
+.nb-tabs button { font-family: var(--mono); }
+.nb button[aria-pressed="true"]:not(.nb-name) { border-color: var(--accent); color: var(--accent); }
+
+.nb-diffs { display: flex; flex-wrap: wrap; gap: 0.5rem; align-items: center; margin: 0.6rem 0; font-size: 0.86rem; }
+.nb table { font-size: 0.88rem; }
+.nb th { text-transform: none; letter-spacing: normal; font-size: 0.8rem; font-weight: 500; }
+.nb th, .nb td { padding: 0.3rem 1rem 0.3rem 0.6rem; }
+.nb .num { text-align: right; white-space: nowrap; }
+.nb .strong { font-weight: 600; }
+.nb-list { max-height: 15.5rem; overflow: auto; border: 1px solid var(--line); border-radius: 4px; }
+.nb-list thead th { position: sticky; top: 0; background: var(--surface-2); }
+.nb-list tbody tr { cursor: pointer; }
+.nb-list tbody tr:hover td { background: var(--surface); }
+.nb-list tbody tr.chosen td { background: rgba(138, 184, 221, 0.14); }
+.nb-list .differs { color: var(--warm); }
+button.nb-name, td button.nb-name {
+  background: none; border: 0; padding: 0; color: inherit; font-size: inherit; text-align: left;
+}
+td button.nb-name { color: var(--accent); }
+.nb-list td button.nb-name { color: var(--ink); }
+.nb-word {
+  margin-left: 0.6rem; padding: 0.05rem 0.5rem; border-radius: 999px; font-weight: 500;
+  font-size: 0.8rem; background: var(--surface-2); color: var(--ink); white-space: nowrap;
+}
+
+/* The steps. One rule runs down the left from the first record to the
+   answer, and the number on it is the order the engine worked in. */
+h2.nb-how { font-size: 1.25rem; margin: 2.2rem 0 1rem; display: block; }
+h2.nb-how::after, .nb h2.subject::after { display: none; }
+.nb-section-head h3 { font-size: 1rem; margin: 1.6rem 0 0.2rem; font-weight: 600; }
+.nb-section-head p { margin: 0 0 0.8rem; max-width: 46rem; font-size: 0.88rem; }
+.nb-steps { list-style: none; margin: 0; padding: 0; counter-reset: none; }
+.nb-step { position: relative; padding: 0 0 1.6rem 2.9rem; }
+.nb-step::before {
+  content: counter(list-item); position: absolute; left: 0; top: 0; z-index: 1;
+  width: 1.75rem; height: 1.75rem; border-radius: 50%; display: grid; place-items: center;
+  background: var(--surface-2); border: 1px solid var(--line); font-size: 0.82rem; font-weight: 600;
+}
+.nb-step::after {
+  content: ""; position: absolute; left: 0.87rem; top: 0; bottom: 0; width: 1px; background: var(--line);
+}
+.nb-step:hover::before { border-color: var(--warm); color: var(--warm); }
+.nb-step-head { display: flex; justify-content: space-between; align-items: flex-start; gap: 1.5rem; }
+.nb-step h4 { margin: 0.1rem 0 0.15rem; font-size: 1rem; font-weight: 600; line-height: 1.4; }
+.nb-code {
+  font-family: var(--mono); font-size: 0.8rem; color: var(--ink-dim); background: none; border: 0;
+  padding: 0; text-align: left; overflow-wrap: anywhere;
+}
+button.nb-code:hover { color: var(--warm); text-decoration: underline; text-underline-offset: 3px; }
+.nb-result { font-size: 1.15rem; white-space: nowrap; }
+
+.nb-funnel { flex: none; text-align: right; font-size: 0.95rem; }
+.nb-funnel strong { font-size: 1.15rem; }
+.nb-meter { display: block; width: 9rem; height: 5px; margin: 0.3rem 0 0 auto; border-radius: 3px; background: var(--surface-2); }
+.nb-meter > span { display: block; height: 100%; border-radius: 3px; background: var(--fact); }
+
+.nb-warn {
+  margin: 0.6rem 0 0; padding: 0.5rem 0.8rem; border-radius: 4px; max-width: 46rem;
+  background: #2b2415; color: #ecc98f; font-size: 0.88rem;
+}
+.nb-sum { font-family: var(--mono); font-size: 0.95rem; margin-top: 0.6rem; line-height: 1.8; overflow-wrap: anywhere; }
+.nb-sum strong { font-size: 1.15rem; }
+
+.nb-fold { margin-top: 0.6rem; font-size: 0.9rem; }
+.nb-fold summary { cursor: pointer; color: var(--ink-dim); width: max-content; max-width: 100%; }
+.nb-fold summary:hover { color: var(--ink); }
+.nb-fold.out summary { color: var(--bad); }
+.nb-ledger { margin-top: 0.5rem; }
+.nb-ledger .nb-scroll { overflow-x: auto; }
+.nb-ledger table { width: auto; min-width: min(100%, 26rem); }
+.nb-ledger td { overflow-wrap: anywhere; }
+.nb-ledger .num, .nb-ledger th { overflow-wrap: normal; white-space: nowrap; }
+.nb-ledger tr.picked td { background: rgba(138, 184, 221, 0.14); font-weight: 600; }
+.nb-ledger.out td:first-child a { text-decoration: line-through; color: var(--ink-dim); }
+.nb-ledger tfoot td { border-top: 1px solid var(--ink-faint); border-bottom: 0; font-weight: 600; }
+td .nb-more { padding: 0.1rem 0; color: var(--accent); font-size: 0.85rem; }
+.nb-unset { color: var(--warm); font-style: italic; }
+
+.nb-checks { width: auto; margin-top: 0.5rem; }
+.nb-checks .matched td { background: rgba(147, 200, 128, 0.12); font-weight: 600; }
+.nb-checks .not-reached td { color: var(--ink-faint); }
+
+.nb-answer {
+  display: flex; align-items: baseline; gap: 0.9rem; flex-wrap: wrap;
+  border-top: 1px solid var(--line); padding: 0.7rem 0 0.4rem;
+}
+.nb-answer strong { font-size: 1.2rem; }
+.nb-section.last > .nb-answer { border-top: 2px solid var(--accent); }
+.nb-section.last > .nb-answer strong { font-size: 1.9rem; line-height: 1.2; }
+.nb-nested > td { background: var(--surface); padding: 0.8rem 1rem; }
+.nb-nested .nb-section.last > .nb-answer strong { font-size: 1.2rem; }
+
+@media (max-width: 68rem) {
+  .nb { grid-template-columns: minmax(0, 1fr); }
+  .nb-write { position: static; max-height: none; }
+  .nb-write .ed-shell { height: 19rem; min-height: 0; }
+}
+@media (max-width: 40rem) {
+  .nb-step { padding-left: 2.3rem; }
+  .nb-step-head { flex-direction: column; gap: 0.3rem; }
+  .nb-funnel { text-align: left; }
+  .nb-meter { margin-left: 0; }
+  .nb-key { display: none; }
+  .nb-bar input[type="search"] { width: 100%; }
+}
