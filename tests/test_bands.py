@@ -241,7 +241,7 @@ async def _board(
             {"courier_id": "c1", "setting": "hand", "value": hand,
              "set_at": "2026-02-10T09:00:00Z"},
         )
-    await engine.run("t1", full=True, at="2026-08-24")
+    await engine.run("t1", full=True, at_ms=AT)
     return engine, store, library, facts
 
 
@@ -338,7 +338,7 @@ async def test_moving_the_goal_re_bands_without_touching_the_stored_number() -> 
         {"courier_id": "c1", "setting": "drops", "value": 9.0,
          "set_at": "2026-06-01T09:00:00Z"},
     )
-    report = await engine.run("t1", written={"goal_change": ["g3"]}, at="2026-08-24")
+    report = await engine.run("t1", written={"goal_change": ["g3"]}, at_ms=AT)
 
     after = await store.value("t1", plan.name, plan.version, "c1@2026-06")
     assert after.value == before.value, "the metric was recomputed by a goal move"
@@ -361,7 +361,7 @@ async def test_a_goal_move_re_serves_the_banded_figure() -> None:
     `test_a_band_dial_move_re_serves_the_banded_figure_and_its_bundles`.
     """
     engine, _store, _library, facts = await _board(BANDED_HAND, hand=5.0)
-    await engine.run("t1", at="2026-08-24")
+    await engine.run("t1", at_ms=AT)
 
     facts.put(
         "t1",
@@ -370,7 +370,7 @@ async def test_a_goal_move_re_serves_the_banded_figure() -> None:
         {"courier_id": "c1", "setting": "hand", "value": 1.0,
          "set_at": "2026-06-01T09:00:00Z"},
     )
-    report = await engine.run("t1", written={"goal_change": ["h2"]}, at="2026-08-24")
+    report = await engine.run("t1", written={"goal_change": ["h2"]}, at_ms=AT)
 
     assert "shop_courier.carrying" in _served(report.results), (
         "the limit moved and the figure banded against it was not re-served"
@@ -409,7 +409,7 @@ async def test_moving_a_field_threshold_re_serves_the_figure_banded_by_it() -> N
     assert (await _words(engine, "shop_courier.holding")).get("c1") == "ok"
 
     facts.put("t1", "shop_courier", "c1", {"name": "Aki", "max_orders": 1.0})
-    report = await engine.run("t1", written={"shop_courier": ["c1"]}, at="2026-08-24")
+    report = await engine.run("t1", written={"shop_courier": ["c1"]}, at_ms=AT)
 
     assert "shop_courier.holding" in _served(report.results), (
         "the allowance on the record moved and the figure banded against it was "
@@ -654,7 +654,7 @@ async def test_a_subject_with_no_goal_at_all_gets_no_word() -> None:
             {"ref": key.upper(), "courier_id": "c2", "status": "delivered",
              "delivered_at": when},
         )
-    await engine.run("t1", full=True, at="2026-08-24")
+    await engine.run("t1", full=True, at_ms=AT)
 
     served = await engine.answer("t1", "shop_courier.drops", trailing=["2-3"], at="2026-08-24")
     assert isinstance(served, Result)
@@ -803,7 +803,7 @@ async def test_a_projections_band_column_reads_the_figures_own_thresholds() -> N
         {"ref": "OPEN-1", "courier_id": "c1", "status": "riding",
          "delivered_at": "2026-08-01T10:00:00Z"},
     )
-    await engine.run("t1", full=True, at="2026-08-24")
+    await engine.run("t1", full=True, at_ms=AT)
 
     [row] = await _card(engine)
     assert row.values["held"] == 1.0
@@ -812,7 +812,7 @@ async def test_a_projections_band_column_reads_the_figures_own_thresholds() -> N
     )
 
     facts.put("t1", "shop_courier", "c1", {"name": "Aki", "max_orders": 0.0})
-    await engine.run("t1", written={"shop_courier": ["c1"]}, at="2026-08-24")
+    await engine.run("t1", written={"shop_courier": ["c1"]}, at_ms=AT)
 
     [row] = await _card(engine)
     assert row.values["held"] == 1.0, "the figure's own value must not have moved"
