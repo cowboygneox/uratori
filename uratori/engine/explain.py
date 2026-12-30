@@ -18,6 +18,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field, replace
+from types import SimpleNamespace
 from typing import Any, Literal
 
 from ..lang.ast import (
@@ -35,6 +36,7 @@ from ..lang.ast import (
     FieldPick,
     FieldTotal,
     FigureTotal,
+    FigureUnit,
     IndexBy,
     IndexField,
     Ladder,
@@ -53,11 +55,20 @@ from ..lang.plan import CompiledIndex, CompiledMeasure, FigurePlan, Library
 from ..results import Ok
 from ..schema import Schema
 from ..store import EngineStore, FactSource
-from .buckets import SEPARATOR, measure_of, read_number, read_path, read_values, subject_of, tail_of
+from .buckets import (
+    SEPARATOR,
+    measure_of,
+    read_instant,
+    read_number,
+    read_path,
+    read_values,
+    subject_of,
+    tail_of,
+)
+from .evaluate import _picked as picked
 from .project import format_value
 from .working import Step as Traced
 from .working import _resolve_prefetch as resolve_set
-from .working import _set_expr_label as set_label
 from .working import build as build_working
 
 ROWS = 200
@@ -80,6 +91,8 @@ class Row:
     picked: bool = False
     figure: str | None = None
     subject: str | None = None
+    of: Literal["figure", "projection"] = "figure"
+    """What kind of thing `figure` names, for a row that is itself an answer."""
 
 
 @dataclass(frozen=True)
@@ -103,11 +116,17 @@ class Check:
 class Explained:
     """One step."""
 
-    kind: Literal["choose", "keep", "drop", "add", "read", "figures", "work", "band"]
-    title: str
+    kind: Literal["choose", "keep", "drop", "add", "read", "figures", "fields", "work", "check", "band", "carry"]
     code: str
     line: int | None
     """The line of the compiled source this step is; the caller maps it home."""
+
+    rule: str | None = None
+    """What a group or filter asks of a record, with the subject filled in."""
+
+    unfiled: bool = False
+    """Whether `left_out` is the records a group files under nobody, rather
+    than ones this step turned away."""
 
     set: str | None = None
     record_kind: str | None = None
@@ -119,7 +138,6 @@ class Explained:
     kept: Listing | None = None
     left_out: Listing | None = None
     warnings: tuple[str, ...] = ()
-    written: str | None = None
     worked: str | None = None
     result: str | None = None
     checks: tuple[Check, ...] = ()
@@ -155,8 +173,25 @@ def _records(kind: str, n: int) -> str:
     return f"{n:,} {noun} record{'' if n == 1 else 's'}"
 
 
-def _fmt(value: Any, unit: str) -> str | None:
-    return None if value is None else format_value(value, unit)  # type: ignore[arg-type]
+def measure_unit(measure: CompiledMeasure) -> FigureUnit:
+    """What a measurement *is*, for the renderer: a duration measure produces
+    seconds, a moment measure epoch milliseconds, and a field measure carries
+    its declared unit (a bare field is a count)."""
+    if measure.shape == "duration":
+        return "duration"
+    if measure.shape == "moment":
+        return "moment"
+    return measure.unit or "count"
+
+
+def _fmt(value: Any, unit: FigureUnit) -> str | None:
+    if value is None:
+        return None
+    if unit == "count" and isinstance(value, (int, float)) and value == int(value):
+        # A whole number in full, where a board may round: a running total
+        # that reads 2e+06 cannot be checked against anything.
+        return f"{value:.0f}"
+    return format_value(value, unit)
 
 
 class _Explainer:
@@ -195,55 +230,37 @@ class _Explainer:
         found = read_path(record, name_field) if record is not None and name_field else []
         return found[0] if found else None
 
-    # ---------------------------------------------------------- sentences --
+    # -------------------------------------------------------------- rules --
 
-    async def _part(self, part: IndexField, key: str | None) -> str:
-        """`courier_id is Aki`, `kickoff falls in 2024-10`."""
-        if key is None:
-            return f"{part.field} is filed"
-        if part.through is not None:
-            owner = await self.name_of(part.through.kind, key)
-            text = f"{part.field} belongs to {owner}"
-        elif part.truncate is not None:
-            text = f"{part.field} falls in the {part.truncate} {key}"
-        elif part.select is not None:
-            text = f"{part.field} falls on {key}, the {part.select}"
-        else:
-            text = f"{part.field} is {key}"
-        if part.until is not None:
-            text = f"{part.field} to {part.until} covers {key}"
-        return text
-
-    async def _condition(
-        self, spec: IndexBy, bucket: str | None, plan: FigurePlan
-    ) -> str:
+    async def _rule(self, spec: IndexBy, bucket: str | None, plan: FigurePlan) -> str:
+        """What a group or filter asks of a record, with the subject filled in:
+        `won == true`, `team = Minnesota Vikings`."""
         if isinstance(spec, ByPredicate):
             value = f'"{spec.value}"' if spec.quoted else spec.value
-            return f"{spec.field} {'is' if spec.op == '==' else 'is not'} {value}"
+            return f"{spec.field} {spec.op} {value}"
         if isinstance(spec, ByPresence):
             return f"{spec.field} is {'not set' if spec.negated else 'set'}"
         if isinstance(spec, ByAge):
-            line = f"{spec.days:g} days" if spec.days is not None else f"its {spec.read} in days"
-            than = "at least" if spec.direction == "older" else "less than"
-            return f"{spec.field} is {than} {line} ago"
-        if isinstance(spec, ByField):
-            return await self._named_part(spec.part, bucket, plan, first=True)
-        keys = bucket.split(SEPARATOR) if bucket is not None else [None] * len(spec.parts)
+            line = f"{spec.days:g} days" if spec.days is not None else str(spec.read)
+            return f"{spec.field} {spec.direction} than {line}"
+        parts = (spec.part,) if isinstance(spec, ByField) else spec.parts
+        keys = bucket.split(SEPARATOR) if bucket is not None else [None] * len(parts)
         said = [
-            await self._named_part(part, key, plan, first=at == 0)
-            for at, (part, key) in enumerate(zip(spec.parts, keys, strict=False))
+            await self._part(part, key, plan.scope if at == 0 else plan.across)
+            for at, (part, key) in enumerate(zip(parts, keys, strict=False))
         ]
-        return " and ".join(said)
+        return ", ".join(said)
 
-    async def _named_part(
-        self, part: IndexField, key: str | None, plan: FigurePlan, *, first: bool
-    ) -> str:
-        plain = part.through is None and part.truncate is None and part.select is None
-        if key is not None and plain:
-            kind = plan.scope if first else plan.across
-            name = await self.name_of(kind, key)
-            return f"{part.field} is {name}" + (f" ({key})" if name != key else "")
-        return await self._part(part, key)
+    async def _part(self, part: IndexField, key: str | None, kind: str | None) -> str:
+        said = part.field if part.until is None else f"{part.field} until {part.until}"
+        cut = part.truncate or part.select
+        if cut is not None:
+            said = f"{said} by {cut}"
+        if key is None:
+            return f"any {said}"
+        if cut is not None:
+            return f"{said} = {key}"
+        return f"{said} = {await self.name_of(part.through.kind if part.through else kind, key)}"
 
     @staticmethod
     def _tested(spec: IndexBy) -> tuple[str, ...]:
@@ -280,6 +297,9 @@ class _Explainer:
 
     # --------------------------------------------------------------- sets --
 
+    async def members_of(self, plan: FigurePlan, expr: SetExpr, subject: str) -> frozenset[str]:
+        return await resolve_set(self.store, self.library, self.tenant, expr, subject, {}, {})
+
     async def _sets(
         self, plan: FigurePlan, subject: str, used: set[str], shown: set[str]
     ) -> list[Explained]:
@@ -293,23 +313,29 @@ class _Explainer:
                 self.store, self.library, self.tenant, expr, subject, defined, cache
             )
 
+        async def lay_out(name: str, expr: SetExpr) -> None:
+            spine: list[SetOp] = []
+            node = expr
+            while isinstance(node, SetOp):
+                spine.append(node)
+                node = node.left
+            for op in reversed(spine):
+                if isinstance(op.right, SetOp):
+                    # A bracketed part is a set of its own, so it is worked
+                    # out first and then named by what is in the brackets.
+                    await lay_out(f"({_set_code(op.right)})", op.right)
+            held = await members(node)
+            out.append(await self._first(plan, name, node, subject, held))
+            for op in reversed(spine):
+                after = await members(op)
+                out.append(await self._narrow(plan, name, op, subject, held, after))
+                held = after
+
         needed = _needed(plan, used)
         for name, expr in plan.sets.items():
             if name in needed - shown:
                 shown.add(name)
-                spine: list[SetExpr] = []
-                node = expr
-                while isinstance(node, SetOp):
-                    spine.append(node)
-                    node = node.left
-                held = await members(node)
-                out.append(await self._first(plan, name, node, subject, held))
-                for op in reversed(spine):
-                    assert isinstance(op, SetOp)
-                    after = await members(op)
-                    right = await members(op.right)
-                    out.append(await self._narrow(plan, name, op, subject, held, after, right))
-                    held = after
+                await lay_out(name, expr)
             defined[name] = await members(expr)
         return out
 
@@ -324,7 +350,6 @@ class _Explainer:
         if isinstance(node, SetRef):
             return Explained(
                 kind="choose",
-                title=f"Start again from {node.name}, worked out above",
                 code=node.name,
                 line=node.line or None,
                 set=name,
@@ -335,7 +360,6 @@ class _Explainer:
         everything = await self.records(index.kind)
         columns = self._tested(index.spec)
         bucket = subject if isinstance(node.bucket, BucketScope) else None
-        condition = await self._condition(index.spec, bucket, plan)
         warnings: list[str] = []
         left_out: Listing | None = None
         if index.bucketed:
@@ -347,18 +371,14 @@ class _Explainer:
                 # The records a grouping silently leaves out of *every*
                 # subject. Nobody's total misses them, so nobody notices.
                 left_out = await self._listing(index.kind, nowhere, columns)
-                warnings.append(
-                    f"{_records(index.kind, len(nowhere))} "
-                    f"{'is' if len(nowhere) == 1 else 'are'} not filed under anyone by this "
-                    "group, so no answer counts "
-                    f"{'it' if len(nowhere) == 1 else 'them'}."
-                )
+                warnings.append(f"{_records(index.kind, len(nowhere))} in no group at all")
         elif len(held) < len(everything):
             left_out = await self._listing(index.kind, frozenset(everything) - held, columns)
         return Explained(
             kind="choose",
-            title=f"Take the {_plural(index.kind)} where {condition}",
             code=_index_code(node, index),
+            rule=await self._rule(index.spec, bucket, plan),
+            unfiled=index.bucketed,
             line=node.line or None,
             set=name,
             record_kind=index.kind,
@@ -378,16 +398,16 @@ class _Explainer:
         subject: str,
         before: frozenset[str],
         after: frozenset[str],
-        right: frozenset[str],
     ) -> Explained:
         kind = _member_kind(op, plan, self.library)
         columns: tuple[str, ...] = ()
         warnings: list[str] = []
+        rule: str | None = None
         operand = op.right
         if isinstance(operand, SetIndex):
             index = self.library.indexes[operand.index]
             bucket = subject if isinstance(operand.bucket, BucketScope) else None
-            condition = await self._condition(index.spec, bucket, plan)
+            rule = await self._rule(index.spec, bucket, plan)
             code = _index_code(operand, index)
             if index.kind == kind:
                 columns = self._tested(index.spec)
@@ -400,25 +420,22 @@ class _Explainer:
                 held = await self.records(kind)
                 unset = [k for k in after if not read_values(held.get(k, {}), index.spec.field)]
                 if unset:
-                    one = len(unset) == 1
                     warnings.append(
-                        f"{_records(kind, len(unset))} {'has' if one else 'have'} no "
-                        f"{index.spec.field} at all, and {'is' if one else 'are'} kept: a "
-                        f"missing {index.spec.field} is not {index.spec.value!r}. Add a filter "
-                        f"with `where {index.spec.field} is set` if "
-                        f"{'it' if one else 'they'} should not count."
+                        f"{_records(kind, len(unset))} with no {index.spec.field} kept: "
+                        "!= matches a missing value"
                     )
         else:
-            code = set_label(operand, subject_of(subject))
-            condition = f"it is in {code}"
+            code = _set_code(operand)
+            if isinstance(operand, SetOp):
+                code = f"({code})"
         line = operand.line or op.line or None
         gone = before - after
         added = after - before
         if op.op == "union":
             return Explained(
                 kind="add",
-                title=f"Also take the {_plural(kind)} where {condition}",
                 code=f"| {code}",
+                rule=rule,
                 line=line,
                 set=name,
                 record_kind=kind,
@@ -427,10 +444,9 @@ class _Explainer:
                 columns=columns,
                 kept=await self._listing(kind, added, columns),
             )
-        verb = "Keep the ones" if op.op == "intersect" else "Leave out the ones"
         return Explained(
             kind="keep" if op.op == "intersect" else "drop",
-            title=f"{verb} where {condition}",
+            rule=rule,
             code=f"{'&' if op.op == 'intersect' else '-'} {code}",
             line=line,
             set=name,
@@ -489,14 +505,13 @@ class _Explainer:
             out.append(
                 Explained(
                     kind="read",
-                    title=f"Read {e.field} off {name}'s own record",
                     code=f"{e.kind}.{e.field}",
                     line=e.line or None,
                     record_kind=e.kind,
-                    result=traced.display,
+                    result=self._shown(plan, e, traced),
                     value_column=e.field,
-                    kept=Listing((Row(key=key, title=name, value=traced.display),), 1),
-                    warnings=(f"{name}'s record has no {e.field}.",) if missing else (),
+                    kept=Listing((Row(key=key, title=name, value=self._shown(plan, e, traced)),), 1),
+                    warnings=(f"no {e.field} on this record",) if missing else (),
                 )
             )
 
@@ -511,7 +526,7 @@ class _Explainer:
             )
         members = sorted(resolved.get(e.set, frozenset()))
         kind = _member_kind(plan.sets[e.set], plan, self.library)
-        unit = plan.unit
+        unit = self._unit(plan, e)
         measure: CompiledMeasure | None = None
         columns: tuple[str, ...] = ()
         column: str | None = None
@@ -532,7 +547,24 @@ class _Explainer:
         rows: list[Row] = []
         blank: list[str] = []
         total = 0.0
-        winner = {r.key for r in traced.records if r.role == "winner"}
+        winner: str | None = None
+        if isinstance(e, FieldPick):
+            winner = picked(
+                e,
+                resolved,
+                SimpleNamespace(  # type: ignore[arg-type]
+                    instants=lambda _kind, path, key: read_instant(held.get(key, {}), path)
+                ),
+            )
+        elif isinstance(e, Extreme) and measure is not None:
+            timed = [
+                (at, key)
+                for key in members
+                if (at := measure_of(measure, held.get(key, {}), None)) is not None
+            ]
+            if timed:
+                best = (max if e.which == "latest" else min)(at for at, _ in timed)
+                winner = next(key for at, key in timed if at == best)
         for n, key in enumerate(members, 1):
             record = held.get(key)
             value: float | None = None
@@ -558,24 +590,14 @@ class _Explainer:
                             if adds and value is not None
                             else None
                         ),
-                        picked=key in winner,
+                        picked=key == winner,
                     )
                 )
         warnings: list[str] = []
         if blank and column is not None:
-            one = len(blank) == 1
-            warnings.append(
-                f"{_records(kind, len(blank))} {'has' if one else 'have'} no {column}, so "
-                f"{'it adds' if one else 'they add'} nothing here."
-            )
-        if traced.display is None:
-            warnings.append(
-                "There is nothing to work with, so this has no answer. That is not the "
-                "same as nought."
-            )
+            warnings.append(f"{_records(kind, len(blank))} with no {column}, not used")
         return Explained(
             kind="read",
-            title=_aggregate_title(e, kind, column),
             code=_code(e, plan),
             line=e.line or None,
             set=e.set,
@@ -586,7 +608,7 @@ class _Explainer:
             running=adds or isinstance(e, Count),
             kept=Listing(tuple(rows), len(members)),
             warnings=tuple(warnings),
-            result=traced.display,
+            result=self._shown(plan, e, traced),
         )
 
     async def _figures(self, plan: FigurePlan, e: Any, traced: Traced) -> Explained:
@@ -617,29 +639,124 @@ class _Explainer:
                     subject=part.figure_subject,
                 )
             )
-        source_name = parts[0].figure if parts else None
-        if isinstance(e, (Part, Coord)):
-            title = f"Take the answer from {source_name}"
-        elif isinstance(e, Spread):
-            title = f"Share {e.figure} evenly over its buckets"
-        else:
-            title = f"Add up {source_name or 'the parts'}, one value per line"
         return Explained(
             kind="figures",
-            title=title,
             code=_code(e, plan),
             line=e.line or None,
             value_column="value",
             kept=Listing(tuple(rows[:ROWS]), len(rows)),
             warnings=(
-                (f"There is no value for {', '.join(absent[:5])}, so the result is missing too.",)
-                if absent
-                else ()
+                (f"no value for {', '.join(absent[:5])}",) if absent else ()
             ),
+            result=self._shown(plan, e, traced),
+        )
+
+    # -------------------------------------------------------------- units --
+
+    def _unit(self, plan: FigurePlan, e: Any) -> FigureUnit:
+        """The unit one read is *in*, which the figure's own is not whenever the
+        calculation changes it: hours over hours is a share, and an hour
+        printed as a share is a number nobody recorded."""
+        if isinstance(e, Count):
+            return "count"
+        if isinstance(e, (ListOf, Extreme, BucketStat, Sum)) and e.measure is not None:
+            return measure_unit(self.library.measures[e.measure])
+        source: str | None = None
+        if isinstance(e, (FigureTotal, Spread)):
+            source = e.figure
+        elif isinstance(e, Sum):
+            source = plan.combines[e.set][0]
+        elif isinstance(e, (Part, Coord)):
+            source = plan.combines[e.name][0]
+        if source is not None:
+            below = self.library.figure(source)
+            return below.unit if below is not None else plan.unit
+        # A bare field: the figure's unit is the only word on what it is, and
+        # that word is about the answer, so it reaches the field only when the
+        # field *is* the answer.
+        return plan.unit if e is plan.calculate else "count"
+
+    def _shown(self, plan: FigurePlan, e: Any, traced: Traced) -> str | None:
+        if e is plan.calculate:
+            return _fmt(traced.raw, plan.unit)
+        if isinstance(e, (Arith, Pick)):
+            return traced.display
+        if not isinstance(
+            e,
+            (Count, ListOf, Extreme, BucketStat, Sum, FieldTotal, FieldPick, FigureTotal, Spread, Part, Coord, SubjectField),
+        ):
+            return traced.display
+        return _fmt(traced.raw, self._unit(plan, e))
+
+    def _worked(self, plan: FigurePlan, e: Any, traced: Traced) -> str:
+        """The expression with every read replaced by what it answered."""
+        if isinstance(e, Arith):
+            left, right = traced.children
+            return _joined(e, self._worked(plan, e.left, left), self._worked(plan, e.right, right))
+        if isinstance(e, Pick):
+            left, right = traced.children
+            return (
+                f"{e.which}({self._worked(plan, e.left, left)}, "
+                f"{self._worked(plan, e.right, right)})"
+            )
+        return self._shown(plan, e, traced) or "nothing"
+
+    def _ladder(
+        self, kind: Literal["work", "band"], plan: FigurePlan, ladder: Ladder, traced: Traced
+    ) -> Explained:
+        checks: list[Check] = []
+        for step in traced.children:
+            worked: str | None = None
+            if step.op == "rung" and step.verdict != "not-reached" and step.children:
+                rung = ladder.rungs[len(checks)]
+                sides = [rung.left] if rung.right is None else [rung.left, rung.right]
+                shown = [
+                    # A band's operands are thresholds already read, not nodes
+                    # of this calculation, and arrive in their own units.
+                    (c.display if kind == "band" else self._shown(plan, side, c)) or "nothing"
+                    for side, c in zip(sides, step.children, strict=True)
+                ]
+                worked = (
+                    f"{shown[0]} {rung.op} {shown[1]}"
+                    if len(shown) == 2
+                    else f"{shown[0]} is {rung.op}"
+                )
+            checks.append(
+                Check(text=step.label, worked=worked, verdict=step.verdict or "not-reached")
+            )
+        return Explained(
+            kind=kind,
+            code="band" if kind == "band" else "when",
+            line=ladder.line or None,
+            worked=next((c.worked for c in checks if c.verdict == "matched"), None),
             result=traced.display,
+            checks=tuple(checks),
+            warnings=("stopped: a value it compares is missing",)
+            if any(c.verdict == "unknown" for c in checks)
+            else (),
         )
 
     # ------------------------------------------------------------- figure --
+
+    async def _carried_from(self, plan: FigurePlan, subject: str) -> str | None:
+        """The bucket a carried value was set in: the nearest earlier one that
+        answers from records of its own."""
+        base, tail = subject_of(subject), tail_of(subject)
+        if tail is None or plan.scope_index is None:
+            return None
+        labels = [
+            label
+            for key in await self.store.bucket_keys(self.tenant, plan.scope_index)
+            if subject_of(key) == base and (label := tail_of(key)) is not None and label < tail
+        ]
+        for label in sorted(labels, reverse=True):
+            found = await build_working(
+                self.store, self.facts, self.library, self.schema, self.tenant, plan,
+                f"{base}{SEPARATOR}{label}",
+            )
+            if found is not None and found.live is not None:
+                return found.subject
+        return None
 
     async def section(
         self, plan: FigurePlan, subject: str
@@ -653,27 +770,42 @@ class _Explainer:
         if working.coordinate is not None:
             name = f"{name}, {await self.name_of(plan.across, working.coordinate)}"
         steps: list[Explained] = []
-        if isinstance(working.state, Ok) and working.root is not None:
+        agrees = working.agrees
+        origin: str | None = None
+        if plan.carried and working.live is None and working.stored is not None:
+            origin = await self._carried_from(plan, subject)
+        if origin is not None:
+            earlier = await self.section(plan, origin)
+            assert earlier is not None
+            steps += earlier[0].steps
+            agrees = earlier[0].result == working.stored
+            steps.append(
+                Explained(
+                    kind="carry",
+                    code="carried forward",
+                    rule=f"no change in {tail_of(subject)}, last set in {tail_of(origin)}",
+                    line=plan.calculate.line or None,
+                    result=working.stored,
+                )
+            )
+        elif isinstance(working.state, Ok) and working.root is not None:
             root = working.root
             await self._reads(plan, subject, plan.calculate, root, steps, set())
             if isinstance(plan.calculate, (Arith, Pick)):
                 steps.append(
                     Explained(
                         kind="work",
-                        title="Work out the answer",
                         code=_code(plan.calculate, plan),
                         line=plan.calculate.line or None,
-                        written=_code(plan.calculate, plan),
-                        worked=_worked(plan.calculate, root),
-                        result=root.display,
-                        warnings=(_sentence(root.note),) if root.note else (),
+                        worked=self._worked(plan, plan.calculate, root),
+                        result=self._shown(plan, plan.calculate, root),
                     )
                 )
             elif isinstance(plan.calculate, Ladder):
-                steps.append(_ladder("work", "Go down the list until one is true", plan.calculate, root, plan))
+                steps.append(self._ladder("work", plan, plan.calculate, root))
             if plan.band is not None and working.band is not None:
                 steps.append(
-                    _ladder("band", "Choose the word for this answer", plan.band, working.band, plan)
+                    self._ladder("band", plan, plan.band, working.band)
                 )
         inputs = [
             (row.figure, row.subject)
@@ -691,7 +823,7 @@ class _Explainer:
             level=working.level,
             steps=tuple(steps),
         )
-        return section, inputs, working
+        return section, inputs, replace(working, agrees=agrees)
 
 
 async def explain(
@@ -762,18 +894,26 @@ def _cell(record: Mapping[str, Any] | None, path: str) -> str | None:
     return ", ".join(found) if found else None
 
 
-def _plural(kind: str) -> str:
-    return kind.split("_", 1)[-1].replace("_", " ") + " records"
-
-
-def _sentence(text: str) -> str:
-    return text[:1].upper() + text[1:]
-
-
 def _index_code(node: SetIndex, index: CompiledIndex) -> str:
     if isinstance(node.bucket, BucketScope):
         return f"{index.name}:{{{node.bucket.variable}}}"
     return index.name
+
+
+def _set_code(expr: SetExpr) -> str:
+    """A set as written, brackets included: `a - (b - c)` without them is a
+    different set."""
+    if isinstance(expr, SetRef):
+        return expr.name
+    if isinstance(expr, SetIndex):
+        if isinstance(expr.bucket, BucketScope):
+            return f"{expr.index}:{{{expr.bucket.variable}}}"
+        return expr.index
+    right = _set_code(expr.right)
+    if isinstance(expr.right, SetOp):
+        right = f"({right})"
+    symbol = {"intersect": "&", "union": "|", "difference": "-"}[expr.op]
+    return f"{_set_code(expr.left)} {symbol} {right}"
 
 
 def _member_kind(expr: SetExpr, plan: FigurePlan, library: Library) -> str:
@@ -808,21 +948,6 @@ def _needed(plan: FigurePlan, used: set[str]) -> set[str]:
             out.add(name)
             todo += [r for r in refs(plan.sets[name]) if r in plan.sets]
     return out
-
-
-def _aggregate_title(e: Any, kind: str, column: str | None) -> str:
-    if isinstance(e, Count):
-        return "Count what is left"
-    if isinstance(e, (Sum, FieldTotal)):
-        return f"Add up {column}"
-    if isinstance(e, ListOf):
-        return f"List every {column}"
-    if isinstance(e, Extreme):
-        return f"Find the {e.which} {column}"
-    if isinstance(e, FieldPick):
-        return f"Read {column} off the {e.which} one"
-    said = {"mean": "average", "median": "middle value", "worst": "largest"}[e.fn]
-    return f"Find the {said} of {column}"
 
 
 _BINDS = {"+": 1, "-": 1, "*": 2, "/": 2}
@@ -871,45 +996,3 @@ def _joined(e: Arith, left: str, right: str) -> str:
     ):
         right = f"({right})"
     return f"{left} {e.op} {right}"
-
-
-def _worked(e: Any, traced: Traced) -> str:
-    """The same expression with every read replaced by what it answered."""
-    if isinstance(e, Arith):
-        return _joined(
-            e, _worked(e.left, traced.children[0]), _worked(e.right, traced.children[1])
-        )
-    if isinstance(e, Pick):
-        left, right = (
-            _worked(child, step)
-            for child, step in zip((e.left, e.right), traced.children, strict=True)
-        )
-        return f"{e.which}({left}, {right})"
-    return traced.display if traced.display is not None else "nothing"
-
-
-def _ladder(
-    kind: Literal["work", "band"], title: str, ladder: Ladder, traced: Traced, plan: FigurePlan
-) -> Explained:
-    checks: list[Check] = []
-    for step in traced.children:
-        worked: str | None = None
-        if step.op == "rung" and step.verdict != "not-reached" and step.children:
-            shown = [c.display if c.display is not None else "nothing" for c in step.children]
-            rung = ladder.rungs[len(checks)]
-            if len(shown) == 2:
-                worked = f"{shown[0]} {rung.op} {shown[1]}"
-            else:
-                worked = f"{shown[0]} is {rung.op}"
-        checks.append(Check(text=step.label, worked=worked, verdict=step.verdict or "not-reached"))
-    return Explained(
-        kind=kind,
-        title=title,
-        code="band" if kind == "band" else "ladder",
-        line=ladder.line or None,
-        result=traced.display,
-        checks=tuple(checks),
-        warnings=("Something this list compares against is missing, so it stops there.",)
-        if any(c.verdict == "unknown" for c in checks)
-        else (),
-    )

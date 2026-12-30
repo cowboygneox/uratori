@@ -9,12 +9,12 @@ Two things make that more than a concatenation:
 
 - **A figure may only read one declared earlier**, so replacing a figure in the
   draft while a taught one between them reads it needs the blocks put in
-  dependency order. Only figures are ordered; every other kind the draft may
-  hold is resolved before any figure is checked.
+  dependency order. Groups, filters and measures go first and need no order;
+  what answers by name follows, each after whatever it reads.
 - **Every line has to find its way home.** A refusal or a step points at a
   line, and the reader's lines are the draft's, not the assembled source's.
 
-Only the taught figures the draft actually reaches are compiled in. The rest
+Only the taught answers the draft actually reaches are compiled in. The rest
 would be computed for nothing, and one of them refusing to compile beside a
 half-finished draft is news for the save, not for the run.
 """
@@ -37,17 +37,17 @@ from .ast import (
     ReadingDecl,
     SummariseDecl,
 )
-from .lex import DefinitionError
+from .lex import DefinitionError, _is_prose
 from .parse import parse
 
 _NAME = re.compile(r'"(?:\\.|[^"\\])*"|#.*|([A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z0-9_]+)+)')
 """Dotted names, with strings and comments matched first so that a name inside
 either is skipped: prose that mentions a figure does not depend on it."""
 
-_RUNNABLE = (IndexDecl, DurationMeasure, FieldMeasure, MomentMeasure, FigureDecl)
-_NOT_RUN = (ReadingDecl, ProjectDecl, SummariseDecl, BundleDecl)
-"""Taught kinds a run leaves out: they are answered when asked rather than
-stored, and no figure can read one."""
+_PARTS = (IndexDecl, DurationMeasure, FieldMeasure, MomentMeasure)
+_ANSWERS = (FigureDecl, ReadingDecl, ProjectDecl, SummariseDecl, BundleDecl)
+"""What answers under its own name. Each may read others of these, so they are
+the ones put in dependency order, and only the ones a draft reaches."""
 
 
 class DraftError(DefinitionError):
@@ -72,8 +72,10 @@ class Origin:
 class Assembled:
     source: str
     origins: tuple[Origin | None, ...]
-    figures: tuple[str, ...]
-    """The figures the draft itself declares, in the order written."""
+    asked: tuple[str, ...]
+    """What the draft is asking for, in the order written: everything in it
+    that answers by name, or its groups, filters and measures when that is all
+    it holds."""
 
     drafted: frozenset[str] = field(default_factory=frozenset)
 
@@ -94,6 +96,8 @@ class _Block:
 
     text: tuple[str, ...]
     drafted: bool
+    notes: tuple[str, ...] = ()
+    """Comments above that explain no declaration: banners and loose notes."""
 
     @property
     def names(self) -> frozenset[str]:
@@ -109,7 +113,11 @@ def _blocks(source: str, *, drafted: bool) -> list[_Block]:
     out: list[_Block] = []
     for at, decl in enumerate(decls):
         start = decl.line
-        while start > 1 and lines[start - 2].startswith("#"):
+        # The explanation may sit one blank line above its header, and a banner
+        # is never part of it: the same two rules `lex.prose_above` reads by.
+        if start > 2 and not lines[start - 2].strip() and _is_prose(lines[start - 3]):
+            start -= 1
+        while start > 1 and _is_prose(lines[start - 2]):
             start -= 1
         limit = decls[at + 1].line - 1 if at + 1 < len(decls) else len(lines)
         end = limit
@@ -117,18 +125,24 @@ def _blocks(source: str, *, drafted: bool) -> list[_Block]:
             not lines[end - 1].strip() or lines[end - 1].startswith("#")
         ):
             end -= 1
-        out.append(_Block(decl, start, end, tuple(lines[start - 1 : end]), drafted))
+        since = out[-1].end if out else 0
+        notes = tuple(line for line in lines[since : start - 1] if line.startswith("#"))
+        out.append(_Block(decl, start, end, tuple(lines[start - 1 : end]), drafted, notes))
     return out
 
 
 def _draft_blocks(draft: str) -> list[_Block]:
     blocks = _blocks(draft, drafted=True)
+    seen: set[str] = set()
     for block in blocks:
-        if not isinstance(block.decl, _RUNNABLE):
+        if block.decl.name in seen:
+            raise DraftError(f"{block.decl.name} is written twice here.", block.decl.line)
+        seen.add(block.decl.name)
+        if not isinstance(block.decl, (*_PARTS, *_ANSWERS)):
             raise DraftError(
-                f"{block.decl.name} is not something the notebook runs. It runs figures, "
-                "and the groups, filters and measures they read; everything else is "
-                "written in the Editor.",
+                f"{block.decl.name} says what a record is, and the records are already "
+                "stored. The notebook runs everything built on them; a fact is changed "
+                "in the Editor.",
                 block.decl.line,
             )
     return blocks
@@ -141,29 +155,39 @@ def assemble(taught: str, draft: str) -> Assembled:
     replaced = {b.decl.name for b in drafts}
     kept = [b for b in _blocks(taught, drafted=False) if b.decl.name not in replaced]
 
-    figures = {b.decl.name: b for b in kept if isinstance(b.decl, FigureDecl)}
-    base = [b for b in kept if not isinstance(b.decl, (FigureDecl, *_NOT_RUN))]
-    base += [b for b in drafts if not isinstance(b.decl, FigureDecl)]
-    wanted = [b for b in drafts if isinstance(b.decl, FigureDecl)]
+    answers = {b.decl.name: b for b in kept if isinstance(b.decl, _ANSWERS)}
+    base = [b for b in kept if not isinstance(b.decl, _ANSWERS)]
+    parts = [b for b in drafts if not isinstance(b.decl, _ANSWERS)]
+    base += parts
+    wanted = [b for b in drafts if isinstance(b.decl, _ANSWERS)]
     for block in wanted:
-        # Assigned rather than merged: two drafts of one name stay two blocks
-        # below, so the compiler gets to refuse the duplicate.
-        figures[block.decl.name] = block
+        answers[block.decl.name] = block
 
     ordered: list[_Block] = []
     placed: set[int] = set()
-    walking: set[int] = set()
+    path: list[_Block] = []
 
     def place(block: _Block) -> None:
-        if id(block) in placed or id(block) in walking:
-            # A cycle falls through in written order, and the compiler's own
-            # refusal explains it better than one invented here.
+        if id(block) in placed:
             return
-        walking.add(id(block))
+        if block in path:
+            # Only a draft can close a loop: the taught figures alone are
+            # already in an order that has none.
+            loop = path[path.index(block) :]
+            at = next(b for b in loop if b.drafted)
+            others = [b.decl.name for b in loop if b is not at]
+            raise DraftError(
+                f"{at.decl.name} ends up reading itself"
+                + (f", through {', '.join(others)}" if others else "")
+                + ". A definition may only read ones that do not read it.",
+                at.decl.line,
+            )
+        path.append(block)
         for name in sorted(block.names):
-            below = figures.get(name)
+            below = answers.get(name)
             if below is not None:
                 place(below)
+        path.pop()
         placed.add(id(block))
         ordered.append(block)
 
@@ -182,7 +206,7 @@ def assemble(taught: str, draft: str) -> Assembled:
     return Assembled(
         source="\n".join(out),
         origins=tuple(origins),
-        figures=tuple(b.decl.name for b in wanted),
+        asked=tuple(b.decl.name for b in wanted or parts),
         drafted=frozenset(replaced),
     )
 
@@ -191,19 +215,54 @@ def merged(taught: str, draft: str) -> str:
     """The taught source with the draft written into it, for the Editor.
 
     A redefinition lands where the original stood, so the diff a reader
-    reviews is the lines that changed. New declarations go at the end, in the
-    draft's order.
+    reviews is the lines that changed. A new declaration goes at the end --
+    unless a redefinition now reads it, when it goes directly above the first
+    one that does, because a figure may only read one declared earlier.
     """
     drafts = {b.decl.name: b for b in _draft_blocks(draft)}
     lines = taught.split("\n")
-    fresh = dict(drafts)
-    for block in reversed(_blocks(taught, drafted=False)):
-        if block.decl.name in drafts:
-            fresh.pop(block.decl.name, None)
-            lines[block.start - 1 : block.end] = drafts[block.decl.name].text
-    text = "\n".join(lines).rstrip("\n")
+    blocks = _blocks(taught, drafted=False)
+    replaced = [b for b in blocks if b.decl.name in drafts]
+    fresh = {n: b for n, b in drafts.items() if n not in {b.decl.name for b in replaced}}
+
+    above: dict[str, int] = {}
+    for block in replaced:
+        for name in drafts[block.decl.name].names & fresh.keys():
+            above[name] = min(above.get(name, block.start), block.start)
+    moving = True
+    while moving:
+        moving = False
+        for user in list(above):
+            for name in fresh[user].names & fresh.keys():
+                if above.get(name, len(lines) + 1) > above[user]:
+                    above[name] = above[user]
+                    moving = True
+
+    ordered: list[_Block] = []
+
+    def place(block: _Block) -> None:
+        if block in ordered:
+            return
+        for name in sorted(block.names & fresh.keys()):
+            place(fresh[name])
+        ordered.append(block)
+
     for block in fresh.values():
-        text += ("\n\n" if text else "") + "\n".join(block.text)
+        place(block)
+
+    def written(block: _Block) -> list[str]:
+        return [*block.notes, *([""] if block.notes else []), *block.text]
+
+    for block in reversed(replaced):
+        put: list[str] = []
+        for new in ordered:
+            if above.get(new.decl.name) == block.start:
+                put += [*written(new), ""]
+        lines[block.start - 1 : block.end] = [*put, *written(drafts[block.decl.name])]
+    text = "\n".join(lines).rstrip("\n")
+    for block in ordered:
+        if block.decl.name not in above:
+            text += ("\n\n" if text else "") + "\n".join(written(block))
     return text + "\n"
 
 

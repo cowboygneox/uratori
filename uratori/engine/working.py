@@ -20,7 +20,7 @@ would make the common path slower to save the rare one nothing.
 from __future__ import annotations
 
 from collections.abc import Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any, Literal
 
 from ..lang.ast import (
@@ -101,6 +101,10 @@ class Step:
     records_total: int = 0
     records_more: bool = False
     children: tuple[Step, ...] = field(default_factory=tuple)
+    raw: Value = None
+    """What the evaluator answered for this node, before `display` rendered it
+    in the *figure's* unit -- which, below the top of a calculation, is not
+    necessarily the unit this node is in."""
 
 
 @dataclass(frozen=True)
@@ -558,6 +562,10 @@ def _set_step(name: str, ctx: _Ctx) -> Step:
 
 
 def _step(e: CalcExpr, ctx: _Ctx) -> Step:
+    return replace(_step_body(e, ctx), raw=_traced(ctx.trace, e))
+
+
+def _step_body(e: CalcExpr, ctx: _Ctx) -> Step:
     unit = ctx.plan.unit
     value = _traced(ctx.trace, e)
 

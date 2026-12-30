@@ -13,7 +13,11 @@ Decisions a reader should not have to rediscover:
 - **The evaluation runs in a thread of its own.** A pass is minutes of Python
   on a big enough world, and on the server's loop it would freeze every other
   request for as long as it took. The facts are still fetched on the server's
-  loop, where the connection lives.
+  loop, where the connection lives, and decoded in the thread. A caller who
+  goes away does not stop it, so the turn is held until the thread is done.
+- **What is served rather than stored is worked out on asking.** A reading's
+  window is an argument, so changing it re-reads the run and never repeats it.
+  Every question about one run is answered at the instant the run was made.
 - **A run is refused past `RECORD_LIMIT`, never sampled.** An answer over some
   of the records is a wrong answer that looks like a right one.
 - **Runs are a cache, not a record.** The last few are kept so that choosing
@@ -27,6 +31,7 @@ from __future__ import annotations
 
 import asyncio
 import dataclasses
+import math
 import secrets
 import time
 from collections import OrderedDict
@@ -38,26 +43,36 @@ import asyncpg
 from fastapi import APIRouter, HTTPException, Query, Request
 from pydantic import BaseModel, ConfigDict
 
-from ..engine.buckets import read_path, subject_of, tail_of
-from ..engine.evaluate import band_of
-from ..engine.explain import explain, with_lines
-from ..engine.project import format_value
-from ..engine.serve import availability, band_thresholds, thresholds_for
+from ..engine.explain import _Explainer, explain, with_lines
+from ..engine.explain_served import explain_served
+from ..engine.serve import now_ms
+from ..engine.tabulate import (
+    Answered,
+    Asked,
+    Kind,
+    Table,
+    Target,
+    comparable,
+    tabulate,
+)
 from ..facade import Uratori
 from ..lang.check import compile_source
-from ..lang.draft import Assembled, assemble, extract, merged
+from ..lang.draft import Assembled, DraftError, assemble, extract, merged
 from ..lang.lex import DefinitionError
-from ..lang.plan import FigurePlan, Library, Value
-from ..results import Ok
+from ..lang.plan import FigurePlan, Library, ProjectPlan, ReadingPlan, SummarisePlan, Value
 from ..schema import Schema
 from ..store.base import FactRow
 from ..store.memory import MemoryEngineStore
 from ..store.postgres import PostgresEngineStore, PostgresFactStore
+from ..windows import WindowError, window_token
 from . import db
-from .runtime import State, World, compile_for_teach, ready, state_of
+from .runtime import State, World, compile_for_teach, fingerprint, ready, state_of
 
 RECORD_LIMIT = 300_000
 RUNS_KEPT = 3
+WAITING = 4
+"""How many runs may queue behind the one going. Past it the answer is "busy":
+a page that was closed leaves its run in the line."""
 DRAFT_LIMIT = 100_000
 
 
@@ -68,6 +83,10 @@ class TooMuch(Exception):
         super().__init__(kind)
         self.kind = kind
         self.count = count
+
+
+class NotHeld(Exception):
+    """A question about a run needs records the run never read."""
 
 
 class Snapshot:
@@ -92,28 +111,27 @@ class Snapshot:
     def close(self) -> None:
         self._closed = True
 
-    async def _load(self, kind: str) -> dict[str, FactRow]:
+    async def _load(self, kind: str) -> list[Any]:
         count = await db.count_kind(self._connection, self._tenant, kind)
         if self.held + count > RECORD_LIMIT:
             raise TooMuch(kind, count)
-        rows = await self._source.of_kind(self._tenant, kind)
-        return {row.key: row for row in rows}
+        self.held += count
+        return await self._source.raw_of_kind(self._tenant, kind)
 
     async def _kind(self, kind: str) -> dict[str, FactRow]:
         if kind not in self._kinds:
             if self._closed:
-                # A kind only an explanation asks about, after the snapshot's
-                # transaction has gone. Loading it now would mix two moments.
-                return {}
-            loading: Coroutine[Any, Any, dict[str, FactRow]] = self._load(kind)
+                # The snapshot's transaction has gone, and loading a kind now
+                # would mix two moments.
+                raise NotHeld(kind)
+            loading: Coroutine[Any, Any, list[Any]] = self._load(kind)
             if asyncio.get_running_loop() is self._loop:
                 rows = await loading
             else:
                 rows = await asyncio.wrap_future(
                     asyncio.run_coroutine_threadsafe(loading, self._loop)
                 )
-            self._kinds[kind] = rows
-            self.held += len(rows)
+            self._kinds[kind] = {row.key: row for row in self._source.decoded(rows)}
         return self._kinds[kind]
 
     async def of_kind(self, tenant: str, kind: str) -> list[FactRow]:
@@ -128,14 +146,6 @@ class Snapshot:
 
 
 @dataclass
-class Answered:
-    label: str
-    value: Value
-    display: str | None
-    level: str | None
-
-
-@dataclass
 class Run:
     id: str
     tenant: str
@@ -144,14 +154,24 @@ class Run:
     store: MemoryEngineStore
     facts: Snapshot
     assembled: Assembled
-    answers: dict[str, dict[str, Answered]] = field(default_factory=dict)
-    """figure -> subject -> what this run answered."""
+    targets: tuple[Target, ...] = ()
+    at_ms: float = 0.0
+    tables: dict[tuple[str, str, str | None], Table] = field(default_factory=dict)
+    """What has been asked of this run so far: (target, window, scope) -> answer."""
 
-    live: dict[str, dict[str, str | None]] = field(default_factory=dict)
-    """figure -> subject -> what the board shows today, where it shows one."""
+    before: Run | None = None
+    """The run this one replaced, so an answer can say what moved."""
 
-    before: dict[str, dict[str, str | None]] = field(default_factory=dict)
-    """figure -> subject -> what the run this one replaced answered."""
+    def target(self, name: str) -> Target | None:
+        return next((t for t in self.targets if t.id == name), None)
+
+    async def table(self, target: Target, asked: Asked) -> Table:
+        key = (target.id, asked.window, asked.scope)
+        if key not in self.tables:
+            self.tables[key] = await tabulate(
+                self.store, self.facts, self.library, self.schema, self.tenant, target, asked
+            )
+        return self.tables[key]
 
 
 class Runs:
@@ -160,6 +180,8 @@ class Runs:
         self.turn = asyncio.Lock()
         """One evaluation at a time: each may hold a few hundred thousand
         records, and two people pressing Run must queue rather than double it."""
+
+        self.waiting = 0
 
     def get(self, run: str | None) -> Run | None:
         held = self._held.get(run) if run is not None else None
@@ -177,7 +199,7 @@ class Runs:
 
 
 class OpenOut(BaseModel):
-    """A taught figure as the notebook opens it."""
+    """A taught declaration as the notebook opens it."""
 
     draft: str
     uses: list[UseOut]
@@ -187,7 +209,7 @@ class UseOut(BaseModel):
     """A taught declaration a draft leans on and could bring in to change."""
 
     name: str
-    kind: Literal["group", "filter", "measure", "figure"]
+    kind: Kind
     source: str
 
 
@@ -205,18 +227,24 @@ class DraftRefusal(BaseModel):
     when the fault is not on one of the draft's own lines."""
 
 
-class RanFigure(BaseModel):
+class TargetOut(BaseModel):
+    """One thing this run can be asked for."""
+
+    id: str
+    kind: Kind
     name: str
-    subjects: int
-    live: bool
-    """Whether the board has current answers of its own to compare with."""
+    windows: list[str]
+    """The spans a bundle fixed. Empty for a reading whose window is the
+    reader's to choose, and for everything that takes none."""
+
+    windowed: bool
 
 
 class RunOut(BaseModel):
     ok: bool
     refusal: DraftRefusal | None = None
     run: str | None = None
-    figures: list[RanFigure] = []
+    targets: list[TargetOut] = []
     uses: list[UseOut] = []
     records: int = 0
     seconds: float = 0.0
@@ -225,23 +253,37 @@ class RunOut(BaseModel):
 class AnswerOut(BaseModel):
     subject: str
     name: str
-    display: str | None
+    cells: list[str | None]
     level: str | None
-    live: str | None
+    live: list[str | None] | None
+    """What the board answers today, cell for cell, where it answers."""
+
     differs: bool
     """From the board's own answer today. False where there is none."""
 
-    was: str | None
+    was: list[str | None] | None
     """The previous run's answer, when it is not this one's."""
 
 
+class ScopeOut(BaseModel):
+    subject: str
+    name: str
+
+
 class AnswersOut(BaseModel):
-    figure: str
+    of: str
+    columns: list[str]
+    paged: bool
+    compared: bool
+    """Whether the board has current answers of its own to compare with."""
+
+    note: str | None
     total: int
     matching: int
     differing: int
     moved: int
     answers: list[AnswerOut]
+    scopes: list[ScopeOut]
 
 
 class RowOut(BaseModel):
@@ -255,6 +297,7 @@ class RowOut(BaseModel):
     picked: bool
     figure: str | None
     subject: str | None
+    of: Kind
 
 
 class ListingOut(BaseModel):
@@ -275,9 +318,12 @@ class CheckOut(BaseModel):
 class StepOut(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 
-    kind: Literal["choose", "keep", "drop", "add", "read", "figures", "work", "band"]
-    title: str
+    kind: Literal[
+        "choose", "keep", "drop", "add", "read", "figures", "fields", "work", "check", "band", "carry"
+    ]
     code: str
+    rule: str | None
+    unfiled: bool
     line: int | None
     set: str | None
     record_kind: str | None
@@ -289,7 +335,6 @@ class StepOut(BaseModel):
     kept: ListingOut | None
     left_out: ListingOut | None
     warnings: list[str]
-    written: str | None
     worked: str | None
     result: str | None
     checks: list[CheckOut]
@@ -323,6 +368,10 @@ class ExplanationOut(BaseModel):
 class MergeOut(BaseModel):
     ok: bool
     source: str | None = None
+    fingerprint: str | None = None
+    """Of the library this was written into, so a save made meanwhile is
+    refused by the Editor instead of overwritten."""
+
     refusal: DraftRefusal | None = None
 
 
@@ -345,89 +394,161 @@ def _refused(refusal: DefinitionError, assembled: Assembled | None) -> DraftRefu
     return DraftRefusal(message=message, line=None, elsewhere=origin.declaration)
 
 
-def _only(library: Library, wanted: Sequence[str]) -> Library:
-    """The library cut down to these figures and whatever they read, so a run
-    neither computes nor loads anything its answer does not rest on."""
+TOO_DEEP = DraftRefusal(message="This is nested too deeply to work through.", line=None)
+
+
+def _scoped(library: Library, target: Target) -> bool:
+    summary = library.summary(target.name) if target.kind == "summary" else None
+    plan = library.projection(summary.over if summary else target.name)
+    return target.kind in ("projection", "summary") and plan is not None and plan.scoped_by is not None
+
+
+def _targets(library: Library, names: Sequence[str]) -> tuple[Target, ...]:
+    out: list[Target] = []
+    for name in names:
+        bundle = library.bundle(name)
+        if bundle is not None:
+            # A bundle computes nothing: what there is to look at is its
+            # members, each at the windows the bundle fixed.
+            out += [
+                Target(
+                    f"{name}.{m.slot}", m.kind, m.name,
+                    tuple(window_token(w) for w in m.windows or ()),
+                )
+                for m in bundle.members
+            ]
+            continue
+        kind: Kind
+        if library.figure(name) is not None:
+            kind = "figure"
+        elif library.reading(name) is not None:
+            kind = "reading"
+        elif library.projection(name) is not None:
+            kind = "projection"
+        elif library.summary(name) is not None:
+            kind = "summary"
+        elif name in library.measures:
+            kind = "measure"
+        else:
+            kind = "group" if library.indexes[name].bucketed else "filter"
+        out.append(Target(name, kind, name))
+    return tuple(out)
+
+
+def _reached(library: Library, targets: Sequence[Target]) -> Library:
+    """The library cut down to what these rest on, so a run neither computes
+    nor loads anything its answers do not need."""
     figures: dict[str, FigurePlan] = {}
-    todo = list(wanted)
+    readings: dict[str, ReadingPlan] = {}
+    projections: dict[str, ProjectPlan] = {}
+    summaries: dict[str, SummarisePlan] = {}
+    indexes = {t.name for t in targets if t.kind in ("group", "filter")}
+    measures = {t.name for t in targets if t.kind == "measure"}
+    todo = [t.name for t in targets]
     while todo:
         name = todo.pop()
-        plan = library.figure(name)
-        if plan is None or name in figures:
-            continue
-        figures[name] = plan
-        todo += [*plan.reads, *plan.band_reads, *(s for s, _ in plan.combines.values())]
-    indexes: set[str] = set()
-    measures: set[str] = set()
-    for plan in figures.values():
-        indexes |= set(plan.indexes)
-        if plan.scope_index is not None:
-            indexes.add(plan.scope_index)
-        measures |= set(plan.measures)
+        if (figure := library.figure(name)) is not None and name not in figures:
+            figures[name] = figure
+            todo += [*figure.reads, *figure.band_reads, *(s for s, _ in figure.combines.values())]
+            indexes |= {*figure.indexes, *([figure.scope_index] if figure.scope_index else [])}
+            measures |= set(figure.measures)
+        if (reading := library.reading(name)) is not None and name not in readings:
+            readings[name] = reading
+            todo += [*([reading.source] if reading.source else []), *reading.band_reads]
+        if (projection := library.projection(name)) is not None and name not in projections:
+            projections[name] = projection
+            todo += projection.figures
+            indexes |= {*projection.indexes, *([projection.scoped_by] if projection.scoped_by else [])}
+        if (summary := library.summary(name)) is not None and name not in summaries:
+            summaries[name] = summary
+            todo.append(summary.over)
     return dataclasses.replace(
         library,
         figures=tuple(p for p in library.figures if p.name in figures),
         indexes={n: i for n, i in library.indexes.items() if n in indexes},
         measures={n: m for n, m in library.measures.items() if n in measures},
-        readings=(),
-        projections=(),
-        summaries=(),
+        readings=tuple(readings.values()),
+        projections=tuple(projections.values()),
+        summaries=tuple(summaries.values()),
         bundles=(),
     )
 
 
-async def _answers(run: Run, plan: FigurePlan) -> dict[str, Answered]:
-    thresholds = await band_thresholds(run.store, run.library, run.tenant, plan, run.facts)
-    across: dict[str, str] = {}
-    name_field = run.schema.name_fields.get(plan.across) if plan.across else None
-    if plan.across is not None and name_field is not None:
-        for row in await run.facts.of_kind(run.tenant, plan.across):
-            found = read_path(row.value, name_field)
-            if found:
-                across[row.key] = found[0]
-    out: dict[str, Answered] = {}
-    for stored in await run.store.values(run.tenant, plan.name, plan.version):
-        label = stored.label or subject_of(stored.subject)
-        tail = tail_of(stored.subject)
-        if tail is not None:
-            label = f"{label}, {across.get(tail, tail)}"
-        out[stored.subject] = Answered(
-            label=label,
-            value=stored.value,
-            display=_display(stored.value, plan),
-            level=(
-                band_of(plan.band, stored.value, thresholds_for(thresholds, stored.subject))
-                if plan.band is not None
-                else None
-            ),
-        )
+def _kinds(library: Library) -> set[str]:
+    """Every kind an answer or its explanation may ask about. The pass has no
+    reason to look some of them up, and they belong to the same moment."""
+    out: set[str] = set()
+    for plan in library.figures:
+        out |= {plan.scope, *([plan.across] if plan.across else [])}
+    for projection in library.projections:
+        out |= {projection.kind, *(j.kind for j in projection.joins)}
+    for measure in library.measures.values():
+        out.add(measure.kind)
+    for index in library.indexes.values():
+        out.add(index.kind)
+        parts = getattr(index.spec, "parts", None) or [getattr(index.spec, "part", None)]
+        out |= {p.through.kind for p in parts if p is not None and p.through is not None}
     return out
 
 
-def _display(value: Any, plan: FigurePlan) -> str | None:
-    return None if value is None else format_value(value, plan.unit)
-
-
-async def _live(
-    s: State, world: World, tenant: str, name: str
-) -> dict[str, str | None] | None:
-    """The board's own answers, only where they are current: comparing a draft
-    with a number an older definition left behind would report a difference the
-    draft did not make."""
-    library = world.library
-    plan = library.figure(name) if library is not None else None
-    if library is None or plan is None:
+async def _live(s: State, world: World, run: Run, target: Target, asked: Asked) -> Table | None:
+    """The board's own answer to the same question, at the same instant and
+    over the same records, or None where it has none that is current."""
+    if world.library is None:
         return None
     store = PostgresEngineStore(s.pool)
-    if not isinstance(await availability(store, library, tenant, plan), Ok):
+    schema = world.schema.taught_by(world.library)
+    try:
+        if not await comparable(store, world.library, run.tenant, target):
+            return None
+        return await tabulate(store, run.facts, world.library, schema, run.tenant, target, asked)
+    except (NotHeld, WindowError):
+        # It reads something the draft no longer does.
         return None
-    return {
-        v.subject: _display(v.value, plan) for v in await store.values(tenant, name, plan.version)
-    }
 
 
-async def _evaluate(s: State, world: World, tenant: str, assembled: Assembled, library: Library) -> Run:
-    library = _only(library, assembled.figures)
+def _same(a: Value, b: Value) -> bool:
+    if isinstance(a, (int, float)) and isinstance(b, (int, float)):
+        return math.isclose(a, b, rel_tol=1e-12, abs_tol=1e-12)
+    if isinstance(a, list) and isinstance(b, list):
+        return len(a) == len(b) and all(_same(x, y) for x, y in zip(a, b, strict=True))
+    return a == b
+
+
+def _alike(a: Answered, b: Answered) -> bool:
+    return (
+        len(a.values) == len(b.values)
+        and a.level == b.level
+        and all(_same(x, y) for x, y in zip(a.values, b.values, strict=True))
+    )
+
+
+def _beside(old: Answered, new: Answered) -> list[str | None]:
+    """An earlier answer's cells, written out in full where rounding would
+    print two different numbers the same."""
+    return [
+        f"{was:.12g}"
+        if cell == new.cells[n]
+        and isinstance(was, (int, float))
+        and not _same(was, new.values[n])
+        else cell
+        for n, (cell, was) in enumerate(zip(old.cells, old.values, strict=False))
+        if n < len(new.cells)
+    ]
+
+
+async def _evaluate(
+    s: State, world: World, tenant: str, assembled: Assembled, library: Library
+) -> Run:
+    targets = _targets(library, assembled.asked)
+    for target in targets:
+        reading = library.reading(target.name) if target.kind == "reading" else None
+        if reading is not None and reading.mode == "live":
+            raise DraftError(
+                f"{reading.name} is a live reading, and nothing serves one yet: not the board, "
+                "and not the notebook."
+            )
+    library = _reached(library, targets)
     schema = world.schema.taught_by(library)
     store = MemoryEngineStore()
     async with (
@@ -443,53 +564,61 @@ async def _evaluate(s: State, world: World, tenant: str, assembled: Assembled, l
             store=store,
             facts=facts,
             assembled=assembled,
+            targets=targets,
+            at_ms=now_ms(),
         )
 
         async def work() -> None:
             engine = Uratori(schema=schema, library=library, store=store, facts=facts)
             await engine.execute(tenant, full=True)
-            for name in assembled.figures:
-                plan = library.figure(name)
-                assert plan is not None
-                run.answers[name] = await _answers(run, plan)
-            # An explanation names people and coordinates the pass itself had
-            # no reason to look up; they belong to the same moment.
-            for plan in library.figures:
-                for kind in (plan.scope, plan.across):
-                    if kind is not None:
-                        await facts.of_kind(tenant, kind)
+            for kind in sorted(_kinds(library)):
+                await facts.of_kind(tenant, kind)
+            for target in targets:
+                await run.table(target, Asked(run.at_ms, _window(target, None)))
 
         await asyncio.to_thread(lambda: asyncio.run(work()))
         facts.close()
-    for name in assembled.figures:
-        live = await _live(s, world, tenant, name)
-        if live is not None:
-            run.live[name] = live
     return run
 
 
-def _uses(library: Library, taught: str, names: Sequence[str], drafted: frozenset[str]) -> list[UseOut]:
-    """What these figures read that the draft does not hold, nearest first."""
+def _window(target: Target, asked: str | None) -> str:
+    if target.windows and asked not in target.windows:
+        return target.windows[0]
+    return asked or ("1-1" if target.kind in ("projection", "summary") else "30")
+
+
+def _uses(
+    library: Library, taught: str, names: Sequence[str], drafted: frozenset[str]
+) -> list[UseOut]:
+    """What these read directly that the draft does not hold, nearest first."""
     out: list[UseOut] = []
     seen: set[str] = set(drafted)
 
-    def add(name: str, kind: Literal["group", "filter", "measure", "figure"]) -> None:
-        if name not in seen:
+    def add(name: str | None) -> None:
+        if name is not None and name not in seen:
             seen.add(name)
             source = extract(taught, [name]).strip("\n")
             if source:
-                out.append(UseOut(name=name, kind=kind, source=source))
+                [target, *_] = _targets(library, [name])
+                out.append(UseOut(name=name, kind=target.kind, source=source))
 
     for name in names:
-        plan = library.figure(name)
-        if plan is None:
-            continue
-        for index in plan.indexes:
-            add(index, "group" if library.indexes[index].bucketed else "filter")
-        for measure in plan.measures:
-            add(measure, "measure")
-        for figure in (*plan.reads, *plan.band_reads):
-            add(figure, "figure")
+        if (figure := library.figure(name)) is not None:
+            for read in (*figure.indexes, *figure.measures, *figure.reads, *figure.band_reads):
+                add(read)
+        if (reading := library.reading(name)) is not None:
+            add(reading.source)
+            for read in reading.band_reads:
+                add(read)
+        if (projection := library.projection(name)) is not None:
+            add(projection.scoped_by)
+            for read in (*projection.indexes, *projection.figures):
+                add(read)
+        if (summary := library.summary(name)) is not None:
+            add(summary.over)
+        if (bundle := library.bundle(name)) is not None:
+            for member in bundle.members:
+                add(member.name)
     return out
 
 
@@ -523,17 +652,21 @@ def router(*, edit: bool) -> APIRouter:
                 detail=f"A notebook draft may be {DRAFT_LIMIT:,} characters at most.",
             )
 
-    @notebook.get("/ui/api/notebook/open/{figure}", response_model=OpenOut, include_in_schema=False)
-    async def open_figure(figure: str, request: Request) -> OpenOut:
+    def asked_of(found: Run, name: str, window: str | None, scope: str | None) -> tuple[Target, Asked]:
+        target = found.target(name)
+        if target is None:
+            raise HTTPException(status_code=404, detail=f"This run did not compute {name}")
+        return target, Asked(found.at_ms, _window(target, window), scope or None)
+
+    @notebook.get("/ui/api/notebook/open/{name}", response_model=OpenOut, include_in_schema=False)
+    async def open_declaration(name: str, request: Request) -> OpenOut:
         granted()
         world, library = ready(state_of(request))
-        if library.figure(figure) is None:
-            raise HTTPException(status_code=404, detail=f"No figure called {figure}")
         taught = world.source or ""
-        return OpenOut(
-            draft=extract(taught, [figure]),
-            uses=_uses(library, taught, [figure], frozenset([figure])),
-        )
+        draft = extract(taught, [name])
+        if not draft.strip() or name in library.facts:
+            raise HTTPException(status_code=404, detail=f"Nothing the notebook runs is called {name}")
+        return OpenOut(draft=draft, uses=_uses(library, taught, [name], frozenset([name])))
 
     @notebook.post(
         "/ui/api/tenants/{tenant}/notebook", response_model=RunOut, include_in_schema=False
@@ -547,54 +680,78 @@ def router(*, edit: bool) -> APIRouter:
         assembled: Assembled | None = None
         try:
             assembled = assemble(taught, body.draft)
-            if not assembled.figures:
+            if not assembled.asked:
                 return RunOut(
                     ok=False,
                     refusal=DraftRefusal(
-                        message="There is no figure here to run. Write one, or open one "
-                        "from the library.",
+                        message="There is nothing here to run. Write a definition, or open "
+                        "one from the library.",
                         line=None,
                     ),
                 )
             library = compile_source(assembled.source, world.schema)
         except DefinitionError as refusal:
             return RunOut(ok=False, refusal=_refused(refusal, assembled))
-        if not await db.tenant_exists(s.pool, tenant):
+        except RecursionError:
+            return RunOut(ok=False, refusal=TOO_DEEP)
+        if "\0" in tenant or not await db.tenant_exists(s.pool, tenant):
             raise HTTPException(
-                status_code=404, detail=f"No tenant called {tenant} holds any facts here"
+                status_code=404, detail="No tenant of that name holds any facts here"
+            )
+        if runs.waiting >= WAITING:
+            raise HTTPException(
+                status_code=429, detail="Several runs are already waiting. Try again in a moment."
             )
         started = time.monotonic()
-        async with runs.turn:
+        draft = assembled
+
+        async def turn() -> Run:
+            runs.waiting += 1
             try:
-                run = await _evaluate(s, world, tenant, assembled, library)
-            except TooMuch as refusal:
-                raise HTTPException(
-                    status_code=413,
-                    detail=(
-                        f"This reads {refusal.count:,} {refusal.kind} records, and a "
-                        f"notebook run may read {RECORD_LIMIT:,} in all. It was not run on "
-                        "a sample, because an answer over some of the records is wrong."
-                    ),
-                ) from refusal
-            except asyncpg.PostgresError as failure:
-                raise HTTPException(
-                    status_code=503, detail=f"The facts could not be read: {failure}"
-                ) from failure
+                async with runs.turn:
+                    return await _evaluate(s, world, tenant, draft, library)
+            finally:
+                runs.waiting -= 1
+
+        try:
+            # Shielded: cancelling this request cannot stop the thread, so it
+            # must not hand the turn, or the connection, to anybody else.
+            run = await asyncio.shield(asyncio.create_task(turn()))
+        except DefinitionError as refusal:
+            return RunOut(ok=False, refusal=_refused(refusal, assembled))
+        except RecursionError:
+            return RunOut(ok=False, refusal=TOO_DEEP)
+        except TooMuch as refusal:
+            raise HTTPException(
+                status_code=413,
+                detail=(
+                    f"This reads {refusal.count:,} {refusal.kind} records, and a "
+                    f"notebook run may read {RECORD_LIMIT:,} in all. It was not run on "
+                    "a sample, because an answer over some of the records is wrong."
+                ),
+            ) from refusal
+        except (asyncpg.PostgresError, asyncpg.InterfaceError, OSError, TimeoutError) as failure:
+            raise HTTPException(
+                status_code=503,
+                detail=f"The facts could not be read: {failure or type(failure).__name__}",
+            ) from failure
         previous = runs.get(body.previous)
         if previous is not None and previous.tenant == tenant:
-            run.before = {
-                name: {subject: a.display for subject, a in answers.items()}
-                for name, answers in previous.answers.items()
-            }
+            # One step back only: a chain would keep every run there has been.
+            previous.before = None
+            run.before = previous
         runs.keep(run)
         return RunOut(
             ok=True,
             run=run.id,
-            figures=[
-                RanFigure(name=n, subjects=len(run.answers[n]), live=n in run.live)
-                for n in assembled.figures
+            targets=[
+                TargetOut(
+                    id=t.id, kind=t.kind, name=t.name, windows=list(t.windows),
+                    windowed=t.kind == "reading" or _scoped(run.library, t),
+                )
+                for t in run.targets
             ],
-            uses=_uses(run.library, taught, assembled.figures, assembled.drafted),
+            uses=_uses(library, taught, assembled.asked, assembled.drafted),
             records=run.facts.held,
             seconds=round(time.monotonic() - started, 2),
         )
@@ -604,37 +761,53 @@ def router(*, edit: bool) -> APIRouter:
     )
     async def answers(
         run: str,
-        figure: str,
-        order: Literal["name", "high", "low"] = "name",
+        of: str,
+        request: Request,
+        window: str | None = None,
+        scope: str | None = None,
+        order: Literal["given", "name", "high", "low"] = "given",
         only: Literal["all", "differing", "moved"] = "all",
         q: str = "",
         limit: Annotated[int, Query(ge=1, le=500)] = 200,
     ) -> AnswersOut:
         found = held(run)
-        if figure not in found.answers:
-            raise HTTPException(status_code=404, detail=f"This run did not compute {figure}")
-        live = found.live.get(figure)
-        before = found.before.get(figure, {})
+        target, asked = asked_of(found, of, window, scope)
+        s = state_of(request)
+        world, _library = ready(s)
+        try:
+            table = await found.table(target, asked)
+        except WindowError as refusal:
+            raise HTTPException(status_code=422, detail=str(refusal)) from refusal
+        board = await _live(s, world, found, target, asked)
+        if board is not None and board.columns != table.columns:
+            board = None
+        before: Table | None = None
+        if found.before is not None and (old := found.before.target(of)) is not None:
+            # Asked at the earlier run's own instant, which is what it answered.
+            then = dataclasses.replace(asked, at_ms=found.before.at_ms)
+            before = await found.before.table(old, then)
+            if before.columns != table.columns:
+                before = None
+        live = {a.subject: a for a in board.rows} if board is not None else {}
+        was = {a.subject: a for a in before.rows} if before is not None else {}
         rows: list[tuple[Answered, AnswerOut]] = []
-        for subject, a in found.answers[figure].items():
-            shown = live.get(subject) if live is not None else None
-            was = before.get(subject)
+        for a in table.rows:
+            now, then_ = live.get(a.subject), was.get(a.subject)
+            moved_from = then_ if then_ is not None and not _alike(a, then_) else None
             rows.append(
                 (
                     a,
                     AnswerOut(
-                        subject=subject,
+                        subject=a.subject,
                         name=a.label,
-                        display=a.display,
+                        cells=list(a.cells),
                         level=a.level,
-                        live=shown,
-                        differs=live is not None and shown != a.display,
-                        was=was if subject in before and was != a.display else None,
+                        live=_beside(now, a) if now is not None else None,
+                        differs=board is not None and (now is None or not _alike(a, now)),
+                        was=_beside(moved_from, a) if moved_from is not None else None,
                     ),
                 )
             )
-        differing = sum(1 for _, r in rows if r.differs)
-        moved = sum(1 for _, r in rows if r.was is not None)
         wanted = q.strip().lower()
         matching = [
             (a, r)
@@ -643,40 +816,77 @@ def router(*, edit: bool) -> APIRouter:
             and (only != "differing" or r.differs)
             and (only != "moved" or r.was is not None)
         ]
-        matching.sort(key=lambda pair: (pair[1].name.lower(), pair[1].subject))
-        if order != "name":
+        if order != "given" or not table.paged:
+            matching.sort(key=lambda pair: (pair[1].name.lower(), pair[1].subject))
+        if order in ("high", "low"):
             # Stable over the name order, and an absent answer is last either
             # way: it is neither the highest nor the lowest of anything.
             sign = -1.0 if order == "high" else 1.0
 
             def rank(pair: tuple[Answered, AnswerOut]) -> tuple[int, float]:
-                value = pair[0].value
-                return (0, sign * value) if isinstance(value, (int, float)) else (1, 0.0)
+                value = next((v for v in pair[0].values if isinstance(v, (int, float))), None)
+                return (1, 0.0) if value is None else (0, sign * value)
 
             matching.sort(key=rank)
         return AnswersOut(
-            figure=figure,
+            of=of,
+            columns=list(table.columns),
+            paged=table.paged,
+            compared=board is not None,
+            note=table.note,
             total=len(rows),
             matching=len(matching),
-            differing=differing,
-            moved=moved,
+            differing=sum(1 for _, r in rows if r.differs),
+            moved=sum(1 for _, r in rows if r.was is not None),
             answers=[r for _, r in matching[:limit]],
+            scopes=[ScopeOut(subject=k, name=n) for k, n in table.scopes[:500]],
         )
 
     @notebook.get(
         "/ui/api/notebook/runs/{run}/steps", response_model=ExplanationOut, include_in_schema=False
     )
-    async def steps(run: str, figure: str, subject: str) -> ExplanationOut:
+    async def steps(
+        run: str,
+        of: str,
+        subject: str,
+        kind: Kind | None = None,
+        window: str | None = None,
+        scope: str | None = None,
+    ) -> ExplanationOut:
+        """How one answer came about. `kind` names a definition the run rests
+        on, for a row that is itself an answer; without it `of` is one of the
+        run's own targets."""
         found = held(run)
-        plan = found.library.figure(figure)
-        if plan is None:
-            raise HTTPException(status_code=404, detail=f"This run did not compute {figure}")
-        explanation = await explain(
-            found.store, found.facts, found.library, found.schema, found.tenant, plan, subject
-        )
+        if kind is None:
+            target, asked = asked_of(found, of, window, scope)
+        else:
+            target = Target(of, kind, of)
+            asked = Asked(found.at_ms, _window(target, window), scope or None)
+        if scope is None and target.kind in ("projection", "summary"):
+            over = found.library.summary(target.name)
+            scoped = found.library.projection(over.over if over else target.name)
+            if scoped is not None and scoped.scoped_by is not None:
+                listed = await found.table(Target(scoped.name, "projection", scoped.name), asked)
+                if listed.scopes:
+                    asked = dataclasses.replace(asked, scope=listed.scopes[0][0])
+        plan = found.library.figure(target.name) if target.kind == "figure" else None
+        try:
+            if target.kind == "figure":
+                explanation = None if plan is None else await explain(
+                    found.store, found.facts, found.library, found.schema, found.tenant, plan, subject
+                )
+            else:
+                explainer = _Explainer(
+                    found.store, found.facts, found.library, found.schema, found.tenant
+                )
+                explanation = await explain_served(
+                    explainer, target.kind, target.name, subject, asked
+                )
+        except WindowError as refusal:
+            raise HTTPException(status_code=422, detail=str(refusal)) from refusal
         if explanation is None:
             raise HTTPException(
-                status_code=404, detail=f"{figure} has no answer for {subject} in this run"
+                status_code=404, detail=f"{of} has no answer for {subject} in this run"
             )
 
         def home(line: int | None) -> int | None:
@@ -692,11 +902,16 @@ def router(*, edit: bool) -> APIRouter:
         granted()
         sized(body.draft)
         world, _library = ready(state_of(request))
+        taught = world.source or ""
         try:
-            source = merged(world.source or "", body.draft)
+            source = merged(taught, body.draft)
             compile_for_teach(source, world)
+        except DraftError as refusal:
+            return MergeOut(ok=False, refusal=DraftRefusal(message=refusal.message, line=refusal.line))
         except DefinitionError as refusal:
             return MergeOut(ok=False, refusal=DraftRefusal(message=str(refusal), line=None))
-        return MergeOut(ok=True, source=source)
+        except RecursionError:
+            return MergeOut(ok=False, refusal=TOO_DEEP)
+        return MergeOut(ok=True, source=source, fingerprint=fingerprint(taught))
 
     return notebook

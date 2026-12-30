@@ -146,33 +146,43 @@ which is why editing is a per-deployment grant, not a default.
 ## The notebook
 
 Beside the Editor, under the same grant, is the **Notebook**: a place to write
-or change a figure, run it over the tenant's stored facts, and read how every
-answer was reached.
+or change a definition, run it over the tenant's stored facts, and read how
+every answer was reached. It runs everything the language declares except a
+`fact`, which says what a record is rather than answering anything.
 
 - **A run saves nothing.** The draft is compiled beside the taught definitions
   and evaluated by the same engine, in memory, over one read-only snapshot of
   the facts. No definition, value or activity entry is written, and the board
   keeps its own answers throughout.
-- **The steps read from the records to the answer.** Each line of `depends`
-  says what it kept, what it left out and the field that decided it; each
-  count or sum lists its records with a running total; the arithmetic is shown
-  with its numbers written in, and a band shows which rung answered. A figure
-  built from other figures is preceded by the workings of those figures.
-- **It points out what is easy to miss**: records a group files under nobody,
-  records a `!=` keeps because the field is not there at all, and records that
-  add nothing because they carry no number.
+- **The steps read from the records to the answer.** Each is a line of the
+  definition with what it came to. A line of `depends` gives the count before
+  and after, and opens to the records it kept, the ones it left out and the
+  field that decided it. A calculation is open already: its records with a
+  running total, its arithmetic with the numbers written in, its band with the
+  rung that answered. The step's number, or its answer, folds it away.
+- **What is served rather than stored is explained too.** A reading shows the
+  buckets its window covered, then each statistic over them; changing the
+  window asks the same run again. A projection's row shows how its record came
+  to be on the page, its fields and figures, each computed value, and every
+  flag that did or did not fire. A summary counts every row, not the page. A
+  bundle runs as its members, at the windows it fixes.
+- **A part can be run alone.** A draft holding only groups, filters or
+  measures shows what each holds.
+- **It points out what is easy to miss**: records in no group at all, records
+  a `!=` keeps because the field is not there, and records with no number.
 - **A re-run says what moved**, against the previous run and against what the
-  board shows today.
-- **Changing a group or filter is part of it.** "Bring in" copies one the
-  figure reads into the draft, where a change applies to this run only.
+  board answers today. Groups, filters and measures have no answer on the
+  board; a reading over a `carried forward` figure is not compared, because
+  reading one there would write to it.
+- **"Edit here" copies something the draft reads into it**, where a change
+  applies to this run only.
 - **Saving is still the Editor's.** "Review and save" writes the draft into
   the library's text and opens it there, where the difference is shown before
-  anything is stored.
+  anything is stored. It asks first if the Editor holds unsaved changes.
 
-It runs figures, with the groups, filters and measures they read. Readings,
-projections, summaries and bundles are written in the Editor. A run may read
-300,000 records; past that it is refused rather than run on a sample, because
-an answer over some of the records is a wrong one.
+A run may read 300,000 records; past that it is refused rather than run on a
+sample, because an answer over some of the records is a wrong one. Live
+readings are refused, as they are everywhere else.
 
 ## Security posture
 

@@ -2085,6 +2085,7 @@ let draft = null; // { base: fingerprint the draft edits, text }
 // The notebook hands its draft over already written into the library's text;
 // reviewing and saving it is the Editor's job, and stays only the Editor's.
 export function stageDraft(base, text) { draft = { base, text }; }
+export function heldDraft() { return draft === null ? null : draft.text; }
 
 window.addEventListener('beforeunload', (event) => {
   if (draft) event.preventDefault(); // the browser words the warning itself
@@ -2439,8 +2440,9 @@ export function codeSurface({ text, vocab, label, onEdit, onSave, onRun }) {
       event.preventDefault(); completionOpen(true); return;
     }
     if (event.key === 's' && (event.metaKey || event.ctrlKey)) {
-      if (!onSave) return;
-      event.preventDefault(); onSave(); return;
+      event.preventDefault(); // even with nothing to save: the browser would offer to save the page
+      if (onSave) onSave();
+      return;
     }
     if (event.key === 'Escape') {
       // The way out of the trap: Escape arms one focus-moving Tab, so a

@@ -1,19 +1,20 @@
-// The notebook: write a figure, run it over the stored facts, and read how
+// The notebook: write a definition, run it over the stored facts, and read how
 // every answer was reached -- records first, answer last.
 //
 // The same bargain as the rest of the page: this file lays out what the
 // server worked out. Counts, running totals, the sum with its numbers written
 // in, and whether an answer moved all arrive rendered.
 
-import { codeSurface, el, get, problem, send, stageDraft, tenant } from './app.js';
+import { codeSurface, el, get, heldDraft, problem, send, stageDraft, tenant } from './app.js';
 
 const KEPT = 'uratori.notebook.draft';
-const FIRST_ROWS = 8;
 
 // Outlives the view, so a look at the Facts tab does not cost the run.
 const held = {
-  text: null, ran: null, run: null, figure: null, subject: null, uses: [],
-  order: 'name', only: 'all', q: '',
+  text: null, ran: null, tenant: null, run: null, info: null, of: null, subject: null, uses: [],
+  window: null, scope: null, order: 'given', only: 'all', q: '',
+  // Steps opened or shut by hand, so a re-run leaves them as they were.
+  open: new Map(),
 };
 
 function remember(text) {
@@ -27,6 +28,14 @@ function recall() {
 }
 
 const few = (n, one, many) => `${n.toLocaleString('en')} ${n === 1 ? one : many || `${one}s`}`;
+
+const KINDS = [
+  ['figure', 'Figures'], ['reading', 'Readings'], ['projection', 'Projections'],
+  ['summary', 'Summaries'], ['bundle', 'Bundles'], ['group', 'Groups'], ['filter', 'Filters'],
+  ['measure', 'Measures'],
+];
+// Steps that are the working itself, against those that only pick records.
+const CALC = new Set(['read', 'figures', 'fields', 'work', 'check', 'band', 'carry']);
 
 const VERDICTS = {
   matched: 'yes', failed: 'no', unknown: 'can’t tell', 'not-reached': 'not needed',
@@ -45,18 +54,23 @@ export async function notebookView(params) {
     kinds: source.body.kinds,
     names: new Map(source.body.declarations.map((d) => [d.name, d.kind])),
   };
-  const figures = source.body.declarations.filter((d) => d.kind === 'figure').map((d) => d.name);
+  const named = (kind) => source.body.declarations.filter((d) => d.kind === kind).map((d) => d.name);
+  // Another tenant's answers must never sit under this one's name.
+  const elsewhere = held.run !== null && held.tenant !== tenant();
+  if (elsewhere) Object.assign(held, { run: null, info: null, subject: null, scope: null, q: '' });
 
   // ---- the page ----------------------------------------------------------
   const surface = codeSurface({
-    text: recall(), vocab, label: 'the figure being written',
+    text: recall(), vocab, label: 'the definition being written',
     onEdit: () => edited(), onRun: () => run(),
   });
   const runButton = el('button', { class: 'nb-run', onclick: () => run() }, 'Run');
   const picker = el('select', {
-    class: 'nb-open', 'aria-label': 'open a figure', onchange: () => { openFigure(picker.value); },
-  }, el('option', { value: '' }, 'Open a figure…'),
-  figures.map((name) => el('option', { value: name }, name)));
+    class: 'nb-open', 'aria-label': 'open a definition', onchange: () => { open(picker.value); },
+  }, el('option', { value: '' }, 'Open…'),
+  KINDS.map(([kind, label]) => [label, named(kind)]).filter(([, names]) => names.length)
+    .map(([label, names]) => el('optgroup', { label },
+      names.map((name) => el('option', { value: name }, name)))));
   const fault = el('div', { 'aria-live': 'polite' });
   const uses = el('div', { class: 'nb-uses' });
   const reviewButton = el('button', { onclick: () => review() }, 'Review and save…');
@@ -84,15 +98,14 @@ export async function notebookView(params) {
   }
 
   // ---- choosing what to work on -------------------------------------------
-  async function openFigure(name) {
+  async function open(name) {
     picker.value = '';
     if (!name) return;
     const found = await get(`notebook/open/${encodeURIComponent(name)}`);
-    if (!found.ok) { fault.replaceChildren(problem(found, 'That figure could not be opened:')); return; }
+    if (!found.ok) { fault.replaceChildren(problem(found, 'That could not be opened:')); return; }
     setText(found.body.draft);
     held.uses = found.body.uses;
-    held.subject = null;
-    held.q = '';
+    Object.assign(held, { of: null, subject: null, scope: null, window: null, order: 'given', q: '' });
     drawUses();
     run();
   }
@@ -109,7 +122,7 @@ export async function notebookView(params) {
   }
 
   function startNew() {
-    const kind = (figures[0] || 'subject.x').split('.')[0];
+    const kind = (named('figure')[0] || 'subject.x').split('.')[0];
     setText([
       '# Say what this number means, in a sentence.',
       `figure ${kind}.my_figure:`,
@@ -129,7 +142,7 @@ export async function notebookView(params) {
 
   function drawUses() {
     uses.replaceChildren(...(held.uses.length ? [
-      el('p', { class: 'dim' }, 'Also reads these from the library. Bring one in to change it here:'),
+      el('p', { class: 'dim' }, 'Read from the library:'),
       el('ul', {}, held.uses.map((u) => el('li', {},
         el('button', {
           onclick: () => {
@@ -137,15 +150,16 @@ export async function notebookView(params) {
             setText(`${u.source}\n\n${surface.input.value}`);
             drawUses();
           },
-        }, 'Bring in'),
+        }, 'Edit here'),
         el('code', { title: u.source }, u.source.split('\n').filter((l) => !l.startsWith('#'))[0])))),
     ] : []));
   }
 
   // ---- running -------------------------------------------------------------
-  async function run() {
+  // `text` is given when a run the server has let go of is being repeated: that
+  // is a question about what was run, not about what has been typed since.
+  async function run(text = surface.input.value) {
     const mine = ++turn.run;
-    const text = surface.input.value;
     surface.close();
     if (!tenant()) {
       fault.replaceChildren(el('div', { class: 'notice' }, 'No tenant holds any facts yet, so there is nothing to run over.'));
@@ -164,16 +178,16 @@ export async function notebookView(params) {
     fault.replaceChildren();
     surface.setError(null);
     held.run = ran.run;
+    held.tenant = tenant();
     held.ran = text;
     held.uses = ran.uses;
     held.info = ran;
-    // The figure being written is the last one; a tab already chosen stays.
-    if (!ran.figures.some((f) => f.name === held.figure)) {
-      held.figure = ran.figures[ran.figures.length - 1].name;
-      held.subject = null;
+    // What is being written comes last; a tab already chosen stays.
+    if (!ran.targets.some((t) => t.id === held.of)) {
+      Object.assign(held, { of: ran.targets[ran.targets.length - 1].id, subject: null, scope: null });
     }
     held.only = 'all';
-    for (const f of ran.figures) vocab.names.set(f.name, 'figure');
+    for (const t of ran.targets) vocab.names.set(t.name, t.kind);
     drawUses();
     markStale();
     await drawResults();
@@ -196,86 +210,132 @@ export async function notebookView(params) {
     if (held.run === null) {
       results.replaceChildren(el('div', { class: 'nb-empty' },
         el('h2', { class: 'subject' }, 'Nothing has been run yet'),
-        el('p', {}, 'Open a figure, or write one, and press Run. Each answer appears here with '
-          + 'every step behind it, from the records it started with to the number.'),
-        el('p', {}, 'Running saves nothing. The board keeps its own answers until you save.')));
+        el('p', {}, 'Open a definition or write one, then press Run. Running saves nothing.')));
       return;
     }
     const info = held.info;
     results.replaceChildren(
-      ...(info.figures.length > 1 ? [el('div', { class: 'nb-tabs' }, info.figures.map((f) =>
+      ...(info.targets.length > 1 ? [el('div', { class: 'nb-tabs' }, info.targets.map((t) =>
         el('button', {
-          'aria-pressed': f.name === held.figure ? 'true' : 'false',
-          onclick: () => { held.figure = f.name; held.subject = null; drawResults(); },
-        }, f.name)))] : []),
+          'aria-pressed': t.id === held.of ? 'true' : 'false', title: `${t.kind} ${t.name}`,
+          onclick: () => {
+            Object.assign(held, { of: t.id, subject: null, scope: null, window: null, only: 'all', q: '' });
+            drawResults();
+          },
+        }, t.id)))] : []),
       answersBox, stepsBox);
     await drawAnswers();
   }
 
+  const target = () => held.info.targets.find((t) => t.id === held.of);
+
+  function asking(more) {
+    const query = new URLSearchParams(more);
+    if (held.window !== null) query.set('window', held.window);
+    if (held.scope !== null) query.set('scope', held.scope);
+    return query;
+  }
+
   async function drawAnswers() {
     const mine = ++turn.answers;
-    const query = new URLSearchParams({
-      figure: held.figure, order: held.order, only: held.only, q: held.q,
-    });
-    const answer = await get(`notebook/runs/${held.run}/answers?${query}`);
+    const answer = await get(`notebook/runs/${held.run}/answers?${asking({
+      of: held.of, order: held.order, only: held.only, q: held.q,
+    })}`);
     if (mine !== turn.answers || !answersBox.isConnected) return;
-    if (answer.status === 410) { await run(); return; }
+    if (answer.status === 410) { await run(held.ran); return; }
+    if (answer.status === 422) {
+      // The window box stays, with what was typed still in it, to be put right.
+      answersBox.querySelector('.nb-refused')?.remove();
+      answersBox.prepend(el('div', { class: 'nb-refused' }, problem(answer, 'That window cannot be shown:')));
+      stepsBox.replaceChildren();
+      return;
+    }
     if (!answer.ok) { answersBox.replaceChildren(problem(answer, 'The answers could not be read:')); return; }
     const page = answer.body;
-    const live = held.info.figures.find((f) => f.name === held.figure).live;
+    const at = target();
+    if (held.subject === null && page.answers.length) held.subject = page.answers[0].subject;
 
     const search = answersBox.querySelector('input[type="search"]') || el('input', {
-      type: 'search', placeholder: 'Find one', 'aria-label': 'find an answer',
+      type: 'search', placeholder: 'Find', 'aria-label': 'find an answer',
       oninput: () => { held.q = search.value; drawAnswers(); },
     });
     if (search.value !== held.q) search.value = held.q;
     const typing = document.activeElement === search;
-    const order = el('select', {
-      'aria-label': 'order', onchange: () => { held.order = order.value; drawAnswers(); },
-    }, [['name', 'By name'], ['high', 'Highest first'], ['low', 'Lowest first']].map(([value, label]) =>
-      el('option', { value, selected: held.order === value ? '' : undefined }, label)));
+    const choice = (label, value, options, pick) => {
+      const box = el('select', { 'aria-label': label, onchange: () => { pick(box.value); drawAnswers(); } },
+        options.map(([v, text]) => el('option', { value: v, selected: v === value ? '' : undefined }, text)));
+      return box;
+    };
     const narrow = (value, label) => el('button', {
       'aria-pressed': held.only === value ? 'true' : 'false',
       onclick: () => { held.only = held.only === value ? 'all' : value; drawAnswers(); },
     }, label);
+    const single = page.columns.length === 1;
+    const orders = [
+      page.paged ? ['given', 'As the page sorts'] : null, ['name', 'By name'],
+      ['high', single ? 'Highest first' : `Highest ${page.columns[0]}`],
+      ['low', single ? 'Lowest first' : `Lowest ${page.columns[0]}`],
+    ].filter(Boolean);
 
-    if (held.subject === null && page.answers.length) held.subject = page.answers[0].subject;
-    const moved = page.moved > 0;
+    let windows = null;
+    if (at.windowed && at.windows.length) {
+      windows = choice('window', held.window ?? at.windows[0], at.windows.map((w) => [w, `Window ${w}`]),
+        (w) => { held.window = w; });
+    } else if (at.windowed) {
+      const box = el('input', {
+        class: 'nb-window', 'aria-label': 'window', value: held.window ?? (at.kind === 'reading' ? '30' : '1-1'),
+        title: '30 is the last 30; 31-60 is the 30 before them',
+        onchange: () => { held.window = box.value.trim() || null; drawAnswers(); },
+      });
+      windows = el('label', { class: 'faint' }, 'Window ', box);
+    }
+
+    const cell = (text) => text ?? el('span', { class: 'faint' }, '–');
+    // The earlier answer sits under the cell it differs from, so a wide row
+    // does not need three copies of its columns.
+    const row = (a) => el('tr', {
+      class: a.subject === held.subject ? 'chosen' : '', onclick: () => choose(a.subject),
+    },
+    el('td', {}, el('button', {
+      class: 'nb-name', 'aria-pressed': a.subject === held.subject ? 'true' : 'false',
+    }, a.name)),
+    a.cells.map((text, n) => el('td', { class: 'num' }, cell(text),
+      a.was !== null && a.was[n] !== text ? el('div', { class: 'nb-was' }, 'was ', cell(a.was[n])) : null,
+      a.differs && a.live !== null && a.live[n] !== text
+        ? el('div', { class: 'nb-was differs' }, 'board ', cell(a.live[n])) : null)),
+    el('td', {}, a.level ? el('span', { class: 'nb-word' }, a.level) : null,
+      a.differs && a.live === null ? el('span', { class: 'nb-was differs' }, 'not on the board') : null));
+    const words = page.answers.some((a) => a.level || (a.differs && a.live === null));
+
     // Filtered, because replaceChildren prints a null as the word.
     answersBox.replaceChildren(...[
       el('div', { class: 'nb-bar' },
-        el('h2', { class: 'subject' }, few(page.total, 'answer')),
-        el('span', { class: 'faint' },
-          `from ${few(held.info.records, 'record')} in ${held.info.seconds} s`),
-        el('span', { class: 'spacer' }), search, order),
+        el('strong', {}, few(page.total, 'answer')),
+        el('span', { class: 'faint' }, `${few(held.info.records, 'record')}, ${held.info.seconds} s`),
+        el('span', { class: 'spacer' }), windows,
+        page.scopes.length
+          ? choice('subject', held.scope ?? page.scopes[0].subject, page.scopes.map((s) => [s.subject, s.name]),
+            (v) => { held.scope = v; held.subject = null; })
+          : null,
+        page.total > 1 ? search : null,
+        page.total > 1 ? choice('order', held.order === 'given' && !page.paged ? 'name' : held.order, orders,
+          (v) => { held.order = v; }) : null),
       el('div', { class: 'nb-diffs' },
-        moved ? narrow('moved', `${few(page.moved, 'answer')} changed since your last run`) : null,
-        live
-          ? page.differing
-            ? narrow('differing', `${few(page.differing, 'answer differs', 'answers differ')} from the board`)
-            : el('span', { class: 'faint' }, 'All the same as the board.')
-          : el('span', { class: 'faint' }, 'Not on the board yet, so there is nothing to compare with.')),
-      el('div', { class: 'nb-list' }, el('table', {},
-        el('thead', {}, el('tr', {},
-          el('th', {}, 'Name'), el('th', { class: 'num' }, 'Answer'),
-          moved ? el('th', { class: 'num' }, 'Last run') : null,
-          live ? el('th', { class: 'num' }, 'On the board') : null)),
-        el('tbody', {}, page.answers.map((a) => el('tr', {
-          class: a.subject === held.subject ? 'chosen' : '',
-          onclick: () => choose(a.subject),
-        },
-        el('td', {}, el('button', {
-          class: 'nb-name', 'aria-pressed': a.subject === held.subject ? 'true' : 'false',
-        }, a.name)),
-        el('td', { class: 'num strong' }, a.display ?? el('span', { class: 'faint' }, 'no answer'),
-          a.level ? el('span', { class: 'nb-word' }, a.level) : null),
-        moved ? el('td', { class: 'num' }, a.was ?? '') : null,
-        live ? el('td', { class: `num${a.differs ? ' differs' : ''}` }, a.live ?? 'none') : null))))),
+        page.moved ? narrow('moved', `${few(page.moved, 'answer')} changed since the last run`) : null,
+        page.differing
+          ? narrow('differing', `${few(page.differing, 'answer differs', 'answers differ')} from the board`)
+          : el('span', { class: 'faint' }, page.compared ? 'Matches the board' : 'Nothing current on the board to compare with'),
+        page.note ? el('span', { class: 'faint' }, page.note) : null),
+      page.answers.length ? el('div', { class: 'nb-list' }, el('table', {},
+        el('thead', {}, el('tr', {}, el('th', {}, 'Name'),
+          page.columns.map((c) => el('th', { class: 'num' }, c)), el('th', {}, ''))),
+        el('tbody', {}, page.answers.map(row)))) : null,
       page.answers.length < page.matching
-        ? el('p', { class: 'faint' }, `Showing ${few(page.answers.length, 'answer')} of ${page.matching.toLocaleString('en')}. Search to find the others.`)
+        ? el('p', { class: 'faint' }, `First ${page.answers.length} of ${page.matching.toLocaleString('en')}`)
         : null,
       page.matching === 0 ? el('p', { class: 'dim' }, 'No answer matches.') : null,
     ].filter((node) => node !== null));
+    answersBox.classList.toggle('worded', words);
     const chosen = answersBox.querySelector('tr.chosen');
     if (chosen) {
       // The list scrolls inside itself; scrollIntoView would move the page too.
@@ -296,81 +356,106 @@ export async function notebookView(params) {
   async function drawSteps() {
     const mine = ++turn.steps;
     if (held.subject === null) { stepsBox.replaceChildren(); return; }
-    const answer = await fetchSteps(held.figure, held.subject);
+    const answer = await get(`notebook/runs/${held.run}/steps?${asking({ of: held.of, subject: held.subject })}`);
     if (mine !== turn.steps || !stepsBox.isConnected) return;
+    if (answer.status === 410) { await run(held.ran); return; }
     if (answer.status === 404) {
-      stepsBox.replaceChildren(el('p', { class: 'dim' },
-        'The one you were looking at has no answer in this run. Choose another above.'));
+      stepsBox.replaceChildren(el('p', { class: 'dim' }, 'No answer here for the one you were looking at.'));
       return;
     }
     if (!answer.ok) { stepsBox.replaceChildren(problem(answer, 'The steps could not be read:')); return; }
     const found = answer.body;
-    stepsBox.replaceChildren(
-      el('h2', { class: 'subject nb-how' }, 'How ', found.subject_name, ' gets ', found.result ?? 'no answer'),
-      ...workings(found));
-  }
-
-  function fetchSteps(figure, subject) {
-    return get(`notebook/runs/${held.run}/steps?${new URLSearchParams({ figure, subject })}`);
+    stepsBox.replaceChildren(...[
+      el('h2', { class: 'nb-how' }, found.subject_name,
+        found.result !== null ? el('strong', {}, found.result) : null,
+        found.level ? el('span', { class: 'nb-word' }, found.level) : null),
+      found.agrees === false
+        ? el('p', { class: 'nb-warn' }, 'These steps do not add up to the answer in the table. Trust neither until that is explained.')
+        : null,
+      ...workings(found),
+    ].filter((node) => node !== null));
   }
 
   function workings(found) {
     const alone = found.sections.length === 1;
     let number = 0;
     const above = new Set(found.sections.map((s) => s.figure));
-    return found.sections.map((section, at) => {
-      const last = at === found.sections.length - 1;
-      return el('div', { class: `nb-section${last ? ' last' : ''}` },
-        alone ? null : el('div', { class: 'nb-section-head' },
-          el('h3', {}, last ? 'Then, ' : at === 0 ? 'First, ' : 'Next, ', el('code', {}, section.figure)),
-          section.doc ? el('p', { class: 'dim' }, section.doc) : null),
-        el('ol', { class: 'nb-steps' }, section.steps.map((step) => {
-          number += 1;
-          return stepItem(step, number, above);
-        })),
-        el('div', { class: 'nb-answer' },
-          el('span', {}, section.title),
-          el('strong', {}, section.result ?? 'no answer'),
-          section.level ? el('span', { class: 'nb-word' }, section.level) : null));
-    });
+    return found.sections.map((section) => el('div', { class: 'nb-section' },
+      alone ? null : el('h3', { title: section.doc },
+        el('code', {}, section.figure), el('strong', {}, section.result ?? 'no answer')),
+      el('ol', { class: 'nb-steps' }, section.steps.map((step) => {
+        number += 1;
+        return stepItem(step, number, above, section.figure);
+      }))));
   }
 
-  function stepItem(step, number, above) {
+  function stepItem(step, number, above, owner) {
     const point = (on) => surface.mark(on ? step.line : null);
-    const narrows = step.before !== null && step.after !== null;
+    const narrows = step.after !== null && (step.before !== null || step.kind === 'choose');
+    const parts = body(step, above);
+    const key = `${owner} ${step.set ?? ''} ${step.code}`;
+    const shown = parts.length > 0 && (held.open.get(key) ?? CALC.has(step.kind));
+    const box = el('div', { class: 'nb-body', hidden: shown ? undefined : '' });
+    // Built on first opening: a step can hold two hundred rows a side.
+    let built = false;
+    const build = () => { if (!built) { built = true; box.append(...parts.flatMap((part) => part())); } };
+    if (shown) build();
+    const toggles = [];
+    const toggle = () => {
+      build();
+      box.hidden = !box.hidden;
+      held.open.set(key, !box.hidden);
+      for (const button of toggles) button.setAttribute('aria-expanded', String(!box.hidden));
+    };
+    const pressable = (cls, label, ...inside) => {
+      if (!parts.length) return el('span', { class: cls }, ...inside);
+      const button = el('button', {
+        class: cls, 'aria-expanded': String(shown), 'aria-label': label, onclick: toggle,
+      }, ...inside);
+      toggles.push(button);
+      return button;
+    };
+    const code = `${step.set && narrows && step.kind === 'choose' ? `${step.set} = ` : ''}${step.code}`;
+    const said = step.worked ?? step.rule;
     return el('li', {
-      class: `nb-step ${step.kind}`, value: String(number),
-      onmouseenter: () => point(true), onmouseleave: () => point(false),
+      class: `nb-step ${step.kind}`, onmouseenter: () => point(true), onmouseleave: () => point(false),
     },
-    el('div', { class: 'nb-step-head' },
-      el('div', {},
-        el('h4', {}, step.title),
-        step.line !== null
-          ? el('button', {
-            class: 'nb-code', title: `Go to line ${step.line}`,
-            onclick: () => surface.goTo(step.line),
-          }, step.set && narrows ? `${step.set}: ` : '', step.code)
-          : el('span', { class: 'nb-code' }, step.set && narrows ? `${step.set}: ` : '', step.code)),
-      narrows ? funnel(step) : step.result !== null || step.kind === 'read'
-        ? el('strong', { class: 'nb-result' }, step.result ?? 'no answer') : null),
+    pressable('nb-n', `step ${number}`, String(number)),
+    el('div', { class: 'nb-line' },
+      step.line !== null
+        ? el('button', { class: 'nb-code', title: `Line ${step.line}`, onclick: () => surface.goTo(step.line) }, code)
+        : el('span', { class: 'nb-code' }, code),
+      said ? el('span', { class: 'nb-rule' }, said) : null,
+      step.worked !== null && step.rule !== null ? el('span', { class: 'nb-rule' }, step.rule) : null),
+    narrows
+      ? pressable('nb-out', 'records', ...(step.before === null ? [] : [
+        el('span', { class: 'faint' }, `${step.before.toLocaleString('en')} → `)]),
+      el('strong', {}, step.after.toLocaleString('en')))
+      : step.result !== null || step.kind === 'read'
+        ? pressable('nb-out', 'answer', el('strong', {}, step.result ?? 'no answer')) : null,
     step.warnings.map((text) => el('p', { class: 'nb-warn' }, text)),
-    step.written !== null ? el('div', { class: 'nb-sum' },
-      el('div', {}, step.worked, ' = ', el('strong', {}, step.result ?? 'no answer'))) : null,
-    step.checks.length ? checks(step) : null,
-    // A single value whose own workings sit just above needs no table here.
-    step.kind === 'figures' && step.kept.total === 1 && above.has(step.kept.rows[0].figure)
-      ? null : listings(step));
+    box);
   }
 
-  function funnel(step) {
-    const added = step.kind === 'add';
-    const [part, whole] = added ? [step.before, step.after] : [step.after, step.before];
-    return el('div', { class: 'nb-funnel' },
-      el('span', {}, step.before.toLocaleString('en'), el('span', { class: 'faint' }, added ? ' up to ' : ' down to '),
-        el('strong', {}, step.after.toLocaleString('en'))),
-      // Geometry, like the sparkline: both numbers are printed beside it.
-      el('span', { class: 'nb-meter', 'aria-hidden': 'true' },
-        el('span', { style: `width:${whole ? Math.max(part ? 1.5 : 0, (part / whole) * 100) : 0}%` })));
+  // What opens under a step, as builders, so a shut one costs nothing.
+  function body(step, above) {
+    const out = [];
+    if (step.checks.length) out.push(() => [checks(step)]);
+    if (step.left_out && step.left_out.total) {
+      out.push(() => [
+        el('p', { class: 'nb-side' }, `${few(step.left_out.total, 'record')} ${step.unfiled ? 'in no group' : 'out'}`),
+        ledger(step, step.left_out, 'out')]);
+    }
+    // A single value whose own workings sit just above needs no table here.
+    const said = step.kind === 'figures' && step.kept && step.kept.total === 1 && step.columns.length === 0
+      && above.has(step.kept.rows[0].figure);
+    if (step.kept && step.kept.total && !said) {
+      out.push(() => [
+        CALC.has(step.kind) ? null
+          : el('p', { class: 'nb-side' }, `${few(step.kept.total, 'record')} ${step.kind === 'add' ? 'added' : 'in'}`),
+        ledger(step, step.kept, '')].filter((node) => node !== null));
+    }
+    return out;
   }
 
   function checks(step) {
@@ -381,98 +466,50 @@ export async function notebookView(params) {
         el('td', {}, VERDICTS[check.verdict])))));
   }
 
-  function listings(step) {
-    const out = [];
-    if (step.left_out && step.left_out.total) {
-      const label = step.kind === 'choose'
-        ? `${few(step.left_out.total, 'record')} filed under nobody`
-        : `${few(step.left_out.total, 'record')} left out`;
-      out.push(folded(label, step, step.left_out, step.left_out.total <= 40, 'out'));
-    }
-    if (step.kept && step.kept.total) {
-      if (step.kind === 'read' || step.kind === 'figures') {
-        out.push(ledger(step, step.kept, ''));
-      } else {
-        out.push(folded(`${few(step.kept.total, 'record')} ${step.kind === 'add' ? 'added' : 'kept'}`,
-          step, step.kept, false, ''));
-      }
-    }
-    return out;
-  }
-
-  function folded(label, step, listing, open, tone) {
-    // Built on first opening: a step can hold two hundred rows a side, and
-    // most are never looked at.
-    const box = el('details', { class: `nb-fold ${tone}`, open: open ? '' : undefined },
-      el('summary', {}, label));
-    const fill = () => { if (box.children.length === 1) box.append(ledger(step, listing, tone)); };
-    box.addEventListener('toggle', () => { if (box.open) fill(); });
-    if (open) fill();
-    return box;
-  }
-
   function ledger(step, listing, tone) {
-    const reads = tone !== 'out' && (step.kind === 'read' || step.kind === 'figures');
-    const counting = step.kind === 'read' && step.value_column === null;
+    const reads = tone !== 'out' && CALC.has(step.kind);
     const hasValue = reads && step.value_column !== null;
     const running = reads && step.running;
     const width = 1 + step.columns.length + (hasValue ? 1 : 0) + (running ? 1 : 0);
-    const body = el('tbody', {});
-    const more = el('button', { class: 'nb-more' });
-    const foot = el('tbody', {}, el('tr', {}, el('td', { colspan: String(width) }, more)));
-    let shown = 0;
-
+    const blank = () => el('span', { class: 'nb-unset' }, 'not set');
     const row = (r) => {
       const line = el('tr', { class: r.picked ? 'picked' : '' },
         el('td', {}, r.figure
           ? el('button', { class: 'nb-name', onclick: () => nested(line, r, width) }, r.title ?? r.key)
-          : step.record_kind
+          : step.record_kind && step.kind !== 'fields'
             ? el('a', { href: `#/facts/${encodeURIComponent(step.record_kind)}/${encodeURIComponent(r.key)}` }, r.title ?? r.key)
             : (r.title ?? r.key)),
-        r.cells.map((cell) => el('td', { class: 'mono' },
-          cell === null ? el('span', { class: 'nb-unset' }, 'not set') : cell === '' ? '""' : cell)),
-        hasValue ? el('td', { class: 'num mono' }, r.value ?? el('span', { class: 'nb-unset' }, 'not set')) : null,
+        r.cells.map((text) => el('td', { class: 'mono' }, text === null ? blank() : text === '' ? '""' : text)),
+        hasValue ? el('td', { class: 'num mono' }, r.value ?? blank()) : null,
         running ? el('td', { class: 'num mono dim' }, r.running ?? '') : null);
       return line;
     };
-    const reveal = (upTo) => {
-      body.append(...listing.rows.slice(shown, upTo).map(row));
-      shown = Math.min(upTo, listing.rows.length);
-      foot.hidden = shown >= listing.rows.length;
-      more.textContent = `Show ${(listing.rows.length - shown).toLocaleString('en')} more`;
-    };
-    more.addEventListener('click', () => reveal(listing.rows.length));
-    // One row over the fold is shown, not hidden behind a button for itself.
-    reveal(listing.rows.length <= FIRST_ROWS + 2 ? listing.rows.length : FIRST_ROWS);
-
+    // Two short columns need no heading; a tested field or a total does.
+    const headed = step.columns.length > 0 || running;
     return el('div', { class: `nb-ledger ${tone}` },
       el('div', { class: 'nb-scroll' }, el('table', {},
-        el('thead', {}, el('tr', {},
-          el('th', {}, step.kind === 'figures' ? 'From' : 'Record'),
+        headed ? el('thead', {}, el('tr', {},
+          el('th', {}, ''),
           step.columns.map((c) => el('th', {}, c)),
           hasValue ? el('th', { class: 'num' }, step.value_column) : null,
-          running ? el('th', { class: 'num' }, counting ? 'count so far' : 'total so far') : null)),
-        body,
-        foot,
-        reads && step.result !== null && listing.total > 1
-          ? el('tfoot', {}, el('tr', {},
-            el('td', { colspan: String(width - 1) }, few(listing.total, step.kind === 'figures' ? 'value' : 'record')),
-            el('td', { class: 'num mono' }, step.result)))
-          : null)),
+          running ? el('th', { class: 'num' }, 'running') : null)) : null,
+        el('tbody', {}, listing.rows.map(row)))),
       listing.rows.length < listing.total
-        ? el('p', { class: 'faint' }, `The first ${listing.rows.length} of ${listing.total.toLocaleString('en')} are listed; all of them are counted.`)
+        ? el('p', { class: 'faint' }, `First ${listing.rows.length} of ${listing.total.toLocaleString('en')} listed; all are counted.`)
         : null);
   }
 
   async function nested(line, r, width) {
-    // A part worked out by another figure opens under its own row.
+    // A part worked out by another definition opens under its own row.
     if (line.nextSibling && line.nextSibling.classList.contains('nb-nested')) {
       line.nextSibling.remove();
       return;
     }
     const cell = el('td', { colspan: String(width) }, el('p', { class: 'faint' }, 'Loading…'));
     line.after(el('tr', { class: 'nb-nested' }, cell));
-    const answer = await fetchSteps(r.figure, r.subject);
+    const answer = await get(`notebook/runs/${held.run}/steps?${asking({
+      of: r.figure, subject: r.subject, kind: r.of,
+    })}`);
     cell.replaceChildren(...(answer.ok
       ? workings(answer.body)
       : [problem(answer, 'The steps could not be read:')]));
@@ -484,10 +521,16 @@ export async function notebookView(params) {
     const merged = await send('POST', 'notebook/merge', { draft: draftText });
     if (!merged.ok) { fault.replaceChildren(problem(merged, 'This could not be prepared:')); return; }
     if (!merged.body.ok) { showRefusal(merged.body.refusal); return; }
-    const now = await get('source');
-    if (!now.ok) { fault.replaceChildren(problem(now, 'The library could not be read:')); return; }
-    stageDraft(now.body.fingerprint, merged.body.source);
-    location.hash = '#/edit';
+    const hand = () => {
+      stageDraft(merged.body.fingerprint, merged.body.source);
+      location.hash = '#/edit';
+    };
+    const waiting = heldDraft();
+    if (waiting === null || waiting === merged.body.source) { hand(); return; }
+    fault.replaceChildren(el('div', { class: 'notice problem', role: 'alert' },
+      'The Editor holds changes you have not saved. ',
+      el('button', { onclick: () => { location.hash = '#/edit'; } }, 'Go to them'), ' ',
+      el('button', { onclick: hand }, 'Replace them with this')));
   }
 
   drawUses();
@@ -495,9 +538,9 @@ export async function notebookView(params) {
   const asked = params.get('open');
   if (asked) {
     history.replaceState(null, '', '#/notebook'); // a reload must not reopen it over later edits
-    setTimeout(() => openFigure(asked), 0);
+    setTimeout(() => open(asked), 0);
   } else {
-    setTimeout(() => drawResults(), 0);
+    setTimeout(() => (elsewhere ? run() : drawResults()), 0);
   }
 
   return [el('div', { class: 'nb' },
@@ -509,6 +552,6 @@ export async function notebookView(params) {
         runButton),
       surface.shell, fault, uses,
       el('div', { class: 'nb-bar' }, reviewButton,
-        el('span', { class: 'faint' }, 'Shows what would change in the library before anything is saved.'))),
+        el('span', { class: 'faint' }, 'Nothing is saved until you save it in the Editor.'))),
     el('div', { class: 'nb-read' }, stale, results))];
 }
