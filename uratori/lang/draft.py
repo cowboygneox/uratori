@@ -220,21 +220,20 @@ def merged(taught: str, draft: str) -> str:
     figure may only read one declared earlier, so that goes directly above it,
     moved up from further down if that is where it was.
     """
+    assemble(taught, draft)  # refuses a loop, on the line that closes it
     blocks = _blocks(taught, drafted=False)
     drafts = {b.decl.name: b for b in _draft_blocks(draft)}
     stood = {b.decl.name: b for b in blocks}
     now = {**stood, **drafts}
     lines = taught.split("\n")
-    held = set(lines)
     done: set[str] = set()
-
-    def loose(notes: Sequence[str]) -> list[str]:
-        # Already there when the same draft is written in a second time.
-        return [] if held.issuperset(notes) else list(notes)
 
     def written(name: str) -> list[str]:
         block = now[name]
-        notes = loose(block.notes) if block.drafted else []
+        # A banner heads a section, so a taught one stays with the section when
+        # its declaration moves, and one already there is not put in twice.
+        there = stood[name].notes if name in stood else ()
+        notes = [n for n in block.notes if n not in there] if block.drafted else []
         return [*notes, *([""] if notes else []), *block.text]
 
     def first(name: str, path: tuple[str, ...]) -> list[str]:
@@ -277,9 +276,10 @@ def merged(taught: str, draft: str) -> str:
                 source += ("\n\n" if source else "") + "\n".join(written(one))
             done.add(name)
     last = max((b.end for b in drafts.values()), default=0)
-    tail = loose([line for line in draft.split("\n")[last:] if line.startswith("#")])
-    if tail:
-        source += "\n\n" + "\n".join(tail)
+    tail = "\n".join(line for line in draft.split("\n")[last:] if line.startswith("#"))
+    # Already there when the same draft is written in a second time.
+    if tail and f"\n{tail}\n" not in f"\n{taught}\n":
+        source += "\n\n" + tail
     return source + "\n"
 
 

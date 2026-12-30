@@ -1034,3 +1034,20 @@ def test_a_close_comparison_is_written_out() -> None:
     assert apart("5.0h", "5.0h", 18001.0, 18000.0) == ("18001", "18000")
     assert apart("5.0h", "5.0h", 18000.0, 18000.0) == ("5.0h", "5.0h")
     assert apart("5.0h", "6.0h", 18000.0, 21600.0) == ("5.0h", "6.0h")
+
+
+def test_a_banner_is_kept_though_the_same_words_stand_elsewhere() -> None:
+    taught = "# Checked weekly.\n\n\n" + TAUGHT.lstrip("\n")
+    new = (
+        "# Checked weekly.\n\n\n# A spare.\nfigure shop_courier.spare:\n    display \"{value}\"\n"
+        "    unit count\n\n    calculate:\n        shop_courier.carrying + 1\n"
+    )
+    once = merged(taught, new)
+    assert once.count("# Checked weekly.") == 2
+    assert merged(once, new) == once
+
+
+def test_a_loop_is_refused_when_merging_as_it_is_when_running() -> None:
+    draft = extract(TAUGHT, ["shop_courier.carrying"]).replace("count(mine)", "shop_courier.room + 1")
+    with pytest.raises(DraftError, match=r"ends up reading itself, through shop_courier\.room"):
+        merged(TAUGHT, draft)

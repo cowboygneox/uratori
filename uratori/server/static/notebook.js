@@ -301,7 +301,7 @@ export async function notebookView(params) {
     // Everything here is rebuilt, so whoever was on a control is put back on it.
     const at_ = document.activeElement;
     const was = answersBox.contains(at_)
-      ? { name: at_.classList.contains('nb-name'), key: at_.dataset.at ?? at_.getAttribute('aria-label') }
+      ? at_.dataset.at ?? at_.getAttribute('aria-label')
       : null;
     const choice = (label, value, options, pick) => {
       const box = el('select', { 'aria-label': label, onchange: () => { pick(box.value); drawAnswers(); } },
@@ -335,7 +335,8 @@ export async function notebookView(params) {
       class: a.subject === held.subject ? 'chosen' : '', onclick: () => choose(a.subject),
     },
     el('td', {}, el('button', {
-      class: 'nb-name', 'aria-pressed': a.subject === held.subject ? 'true' : 'false',
+      class: 'nb-name', 'data-at': `row ${a.subject}`,
+      'aria-pressed': a.subject === held.subject ? 'true' : 'false',
     }, a.name)),
     a.cells.map((text, n) => el('td', { class: 'num' }, cell(text),
       a.was !== null && a.was[n] !== text ? el('div', { class: 'nb-was' }, 'was ', cell(a.was[n])) : null,
@@ -385,9 +386,8 @@ export async function notebookView(params) {
       list.scrollTop = chosen.offsetTop - list.clientHeight / 2;
     }
     if (was) {
-      const back = was.name ? chosen?.querySelector('button')
-        : [...answersBox.querySelectorAll('[aria-label], [data-at]')]
-          .find((node) => (node.dataset.at ?? node.getAttribute('aria-label')) === was.key);
+      const back = [...answersBox.querySelectorAll('[aria-label], [data-at]')]
+          .find((node) => (node.dataset.at ?? node.getAttribute('aria-label')) === was);
       back?.focus({ preventScroll: true });
     }
     await drawSteps();
@@ -471,7 +471,7 @@ export async function notebookView(params) {
       if (act.falls && act.out) {
         const count = Math.round(act.step.before + (act.step.after - act.step.before) * part);
         act.out.textContent = count.toLocaleString('en');
-        act.item.style.setProperty('--kept', String(count / act.step.before));
+        act.item.style.setProperty('--kept', String(count / Math.max(act.step.before, act.step.after)));
         return;
       }
       if (!act.rows.length) return;
