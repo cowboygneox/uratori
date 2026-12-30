@@ -52,7 +52,7 @@ from ..lang.ast import (
     SubjectField,
     Sum,
 )
-from ..lang.plan import CompiledIndex, CompiledMeasure, FigurePlan, Library
+from ..lang.plan import CompiledIndex, CompiledMeasure, FigurePlan, Library, Value
 from ..results import Ok
 from ..schema import Schema
 from ..store import EngineStore, FactSource
@@ -245,7 +245,11 @@ class _Explainer:
             line = f"{spec.days:g} days" if spec.days is not None else str(spec.read)
             return f"{spec.field} {spec.direction} than {line}"
         parts = (spec.part,) if isinstance(spec, ByField) else spec.parts
-        keys = bucket.split(SEPARATOR) if bucket is not None else [None] * len(parts)
+        keys = (
+            [None] * len(parts) if bucket is None
+            else bucket.split(SEPARATOR) if len(parts) > 1
+            else [bucket]
+        )
         said = [
             await self._part(part, key, plan.scope if at == 0 else plan.across)
             for at, (part, key) in enumerate(zip(parts, keys, strict=False))
@@ -726,6 +730,9 @@ class _Explainer:
                     or "nothing"
                     for side, c in zip(sides, step.children, strict=True)
                 ]
+                if len(shown) == 2:
+                    a, b = (c.raw for c in step.children)
+                    shown = list(apart(shown[0], shown[1], a, b))
                 worked = (
                     f"{shown[0]} {rung.op} {shown[1]}"
                     if len(shown) == 2
@@ -894,6 +901,14 @@ def with_lines(explanation: Explanation, find: Any) -> Explanation:
 
 
 # ------------------------------------------------------------- plain helpers --
+
+
+def apart(left: str, right: str, a: Value, b: Value) -> tuple[str, str]:
+    """Two sides of a comparison as shown, in full where rounding would print
+    different numbers alike: "5.0h > 5.0h, yes" is no explanation."""
+    if left == right and a != b and isinstance(a, (int, float)) and isinstance(b, (int, float)):
+        return f"{a:.12g}", f"{b:.12g}"
+    return left, right
 
 
 def _cell(record: Mapping[str, Any] | None, path: str) -> str | None:

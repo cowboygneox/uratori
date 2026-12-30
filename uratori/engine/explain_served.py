@@ -52,6 +52,7 @@ from .explain import (
     _Explainer,
     _fmt,
     _joined,
+    apart,
     measure_unit,
 )
 from .project import ProjectedRow, _eval, holds, ordered, summarise
@@ -99,10 +100,17 @@ def _climb(
             value_of(rung.left), rung.op, None if rung.right is None else value_of(rung.right)
         )
         stopped = verdict is not False
+        if rung.right is None:
+            worked = _condition(rung, say)
+        else:
+            sides = apart(
+                say(rung.left), say(rung.right), value_of(rung.left), value_of(rung.right)
+            )
+            worked = f"{sides[0]} {rung.op} {sides[1]}"
         checks.append(
             Check(
                 text,
-                _condition(rung, say),
+                worked,
                 "unknown" if verdict is None else "matched" if verdict else "failed",
             )
         )
@@ -151,7 +159,7 @@ class Served:
 
         everything = await buckets(source)
         held = [(label, everything[label]) for label in labels if label in everything]
-        if not held:
+        if not everything:
             return None
         sample = sample_over(held, labels)  # type: ignore[arg-type]
         unmet = unmet_of(plan, sample)
@@ -336,7 +344,7 @@ class Served:
             steps.append(
                 Explained(
                     kind="keep", code=f"scoped by {index}",
-                    rule=await x._rule(x.library.indexes[index].spec, bucket, _stand_in(plan.kind, {})),
+                    rule=await x._rule(x.library.indexes[index].spec, bucket, _stand_in("", {})),
                     line=None, record_kind=plan.kind, before=count, after=len(members),
                     kept=await x._listing(plan.kind, members, x._tested(x.library.indexes[index].spec)),
                 )
@@ -590,7 +598,7 @@ class Served:
         if index.bucketed and not held:
             return None
         node = SetIndex(name, BucketScope("subject") if index.bucketed else BucketAll())
-        step = await x._first(_stand_in(index.kind, {}), "", node, bucket, held)
+        step = await x._first(_stand_in("", {}), "", node, bucket, held)
         step = replace(step, code=name, set=None)
         rule = step.rule or name
         title = rule if index.bucketed else "Kept"
@@ -649,7 +657,8 @@ def _names_in(c: Condition) -> tuple[str, ...]:
 
 def _stand_in(kind: str, sets: Mapping[str, SetIndex | SetRef | SetOp]) -> FigurePlan:
     """A figure's shape around a set that belongs to no figure, so one walker
-    lays out every set in the language."""
+    lays out every set in the language. `kind` is whose key a bucket is named
+    by, and is empty where the definition does not say."""
     return FigurePlan(
         name="", scope=kind, doc="", display="", unit="count", calculate=Count("from"), sets=dict(sets)
     )

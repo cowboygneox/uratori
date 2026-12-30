@@ -13,6 +13,7 @@ What has to be true for a person to trust it:
 
 from __future__ import annotations
 
+import threading
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
@@ -20,6 +21,8 @@ import httpx
 import pytest
 
 from uratori import compile_source
+from uratori.engine.explain import apart
+from uratori.engine.tabulate import Answered, Table, tabulate
 from uratori.lang.draft import DraftError, assemble, extract, merged
 from uratori.schema import Schema
 from uratori.server import notebook
@@ -223,6 +226,7 @@ async def test_changing_a_filter_says_what_moved_and_what_differs(pg_dsn: str) -
             {
                 "subject": "c1", "name": "Aki", "cells": ["1"], "level": None,
                 "live": ["2"], "differs": True, "was": ["2"],
+                "live_level": None, "was_level": None,
             }
         ]
 
@@ -690,8 +694,7 @@ async def test_a_small_change_to_a_big_number_is_still_a_change(pg_dsn: str) -> 
         assert page["moved"] >= 1 and aki["was"] is not None and aki["was"] != aki["cells"]
 
 
-async def test_a_carried_value_names_the_change_it_carries(pg_dsn: str) -> None:
-    taught = """
+CARRIED = """
 # A room.
 fact shop_room:
     name name
@@ -716,21 +719,32 @@ figure shop_room.goal bucketed:
     calculate:
         latest(shop_goal.value over sets) carried forward
 """
-    now = datetime.now(UTC)
-    then = (now.replace(day=1) - timedelta(days=40)).replace(day=5)
+
+
+def _set_on() -> datetime:
+    return (datetime.now(UTC).replace(day=1) - timedelta(days=40)).replace(day=5)
+
+
+async def _room(http: httpx.AsyncClient, taught: str) -> None:
+    then = _set_on()
+    await http.put("/schema", json={})
+    put = await http.put("/definitions", json={"source": taught})
+    assert put.status_code == 200, put.text
+    writes = {
+        "shop_room": {"r1": {"name": "Blue"}},
+        "shop_goal": {
+            "g1": {"room_id": "r1", "value": 30, "set_at": then.isoformat()},
+            "g2": {"room_id": "r1", "value": 20, "set_at": (then - timedelta(days=2)).isoformat()},
+        },
+    }
+    assert (await http.post("/tenants/t1/facts", json={"writes": writes})).status_code == 200
+
+
+async def test_a_carried_value_names_the_change_it_carries(pg_dsn: str) -> None:
+    now, then = datetime.now(UTC), _set_on()
     async with serve(pg_dsn) as http:
-        await http.put("/schema", json={})
-        put = await http.put("/definitions", json={"source": taught})
-        assert put.status_code == 200, put.text
-        writes = {
-            "shop_room": {"r1": {"name": "Blue"}},
-            "shop_goal": {
-                "g1": {"room_id": "r1", "value": 30, "set_at": then.isoformat()},
-                "g2": {"room_id": "r1", "value": 20, "set_at": (then - timedelta(days=2)).isoformat()},
-            },
-        }
-        assert (await http.post("/tenants/t1/facts", json={"writes": writes})).status_code == 200
-        ran = await _run(http, extract(taught, ["shop_room.goal"]))
+        await _room(http, CARRIED)
+        ran = await _run(http, extract(CARRIED, ["shop_room.goal"]))
         found = await _steps(http, ran["run"], "shop_room.goal", f"r1@{now:%Y-%m}")
         steps = found["sections"][0]["steps"]
         assert steps[-1]["kind"] == "carry" and f"{then:%Y-%m}" in steps[-1]["rule"]
@@ -829,3 +843,194 @@ async def test_the_merged_source_is_what_the_editor_would_save(pg_dsn: str) -> N
         now = (await http.get("/ui/api/source")).json()
         assert body["fingerprint"] == now["fingerprint"], "a save in between must be refused"
         assert (await http.get("/ui/notebook.js")).status_code == 200
+
+
+# ------------------------------------------------------- what review caught --
+
+
+async def test_a_summary_over_one_subjects_page_is_about_somebody(pg_dsn: str) -> None:
+    """With nobody chosen it said "All 0 rows" and called that the board's answer."""
+    async with serve(pg_dsn) as http:
+        source = await _served(http)
+        extra = "\n# A month in one row.\nsummarise shop_order.months over shop_order.month:\n    count orders\n"
+        put = await http.put("/definitions", json={"source": source + extra})
+        assert put.status_code == 200, put.text
+        ran = await _run(http, extract(source + extra, ["shop_order.months"]))
+        page = await _answers(http, ran["run"], "shop_order.months")
+        assert [s["subject"] for s in page["scopes"]] == ["c1", "c2"]
+        steps = await _steps(http, ran["run"], "shop_order.months", "all")
+        counted = [s["result"] for s in steps["sections"][0]["steps"] if s["code"] == "count orders"]
+        assert counted == page["answers"][0]["cells"]
+        assert page["differing"] == 0
+        first = await _answers(http, ran["run"], "shop_order.months", scope="c1")
+        assert first["answers"] == page["answers"]
+        assert int(first["answers"][0]["cells"][0]) >= 1
+
+
+@pytest.mark.parametrize("scope", ["nobody", "a@b", "\0"])
+async def test_a_subject_the_page_cannot_be_about_is_not_found(pg_dsn: str, scope: str) -> None:
+    async with serve(pg_dsn) as http:
+        source = await _served(http)
+        ran = await _run(http, extract(source, ["shop_order.month"]))
+        for path, more in (("answers", {}), ("steps", {"subject": "o1"})):
+            got = await http.get(
+                f"/ui/api/notebook/runs/{ran['run']}/{path}",
+                params={"of": "shop_order.month", "scope": scope, **more},
+            )
+            assert got.status_code == 404, got.text
+
+
+async def test_a_bad_window_is_refused_by_the_steps_too(pg_dsn: str) -> None:
+    async with serve(pg_dsn) as http:
+        source = await _served(http)
+        ran = await _run(http, extract(source, ["shop_order.month"]))
+        got = await http.get(
+            f"/ui/api/notebook/runs/{ran['run']}/steps",
+            params={"of": "shop_order.month", "subject": "o1", "window": "soon"},
+        )
+        assert got.status_code == 422, got.text
+
+
+async def test_half_a_character_is_refused(pg_dsn: str) -> None:
+    async with serve(pg_dsn) as http:
+        await _taught(http)
+        for path in ("tenants/t1/notebook", "notebook/merge"):
+            got = await http.post(
+                f"/ui/api/{path}", content=b'{"draft": "# \\ud800"}',
+                headers={"content-type": "application/json"},
+            )
+            assert got.status_code == 422, got.text
+
+
+async def test_a_band_that_moves_says_the_word_it_moved_from(pg_dsn: str) -> None:
+    async with serve(pg_dsn) as http:
+        await _taught(http)
+        draft = extract(TAUGHT, ["shop_courier.room"])
+        first = await _run(http, draft)
+        second = await _run(http, draft.replace("value <= 0", "value <= 100"), first["run"])
+        page = await _answers(http, second["run"], "shop_courier.room")
+        aki = page["answers"][0]
+        assert aki["cells"] == aki["was"] and aki["level"] == "full"
+        assert aki["was_level"] == aki["live_level"] == "has room"
+
+
+async def test_a_reading_over_a_carried_figure_is_not_compared(pg_dsn: str) -> None:
+    taught = CARRIED + """
+# The goal over a window.
+reading shop_room.goals(range):
+    display "{value}"
+
+    depends:
+        goals = shop_room.goal in range
+
+    calculate:
+        sum(goals)
+"""
+    async with serve(pg_dsn) as http:
+        await _room(http, taught)
+        ran = await _run(http, extract(taught, ["shop_room.goals"]))
+        page = await _answers(http, ran["run"], "shop_room.goals", window="3")
+        assert page["answers"] and page["compared"] is False
+
+
+def test_a_comparison_can_only_read() -> None:
+    store = notebook.BoardStore(None, None)  # type: ignore[arg-type]
+    for write in ("save", "save_if_absent", "remove", "set_buckets", "drop_index"):
+        with pytest.raises(notebook.NotHeld):
+            getattr(store, write)
+
+
+def test_what_a_run_remembers_is_bounded(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(notebook, "ROWS_KEPT", 5)
+    row = Answered("s", "s", (1.0,), ("1",))
+    asks = notebook.Asks()
+    for n in range(40):
+        asks.put(("t", str(n), None), Table(("Answer",), (row, row)))
+    assert [asks.get(("t", str(n), None)) is not None for n in (37, 38, 39)] == [False, True, True]
+    for n in range(40):
+        asks.put(("t", str(n), None), None)
+    assert sum(asks.get(("t", str(n), None)) is not None for n in range(40)) == notebook.ASKS_KEPT
+
+
+async def test_a_question_does_not_hold_up_the_server(
+    pg_dsn: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    where: list[bool] = []
+
+    async def watched(*args: Any) -> Table:
+        where.append(threading.current_thread() is threading.main_thread())
+        return await tabulate(*args)
+
+    monkeypatch.setattr(notebook, "tabulate", watched)
+    async with serve(pg_dsn) as http:
+        source = await _served(http)
+        ran = await _run(http, extract(source, ["shop_courier.pace"]))
+        await _answers(http, ran["run"], "shop_courier.pace", window="7")
+    assert len(where) == 3 and not any(where), "the run, the answer, and the board's own"
+
+
+def test_a_figure_now_reading_a_later_one_is_merged_below_it() -> None:
+    later = TAUGHT + """
+# A spare.
+figure shop_courier.spare:
+    display "{value}"
+    unit count
+
+    calculate:
+        shop_courier.carrying + 1
+"""
+    draft = extract(TAUGHT, ["shop_courier.room"]).replace(
+        "shop_courier.max_orders - shop_courier.carrying", "shop_courier.spare - shop_courier.carrying"
+    )
+    source = merged(later, draft)
+    compile_source(source, Schema(kinds=frozenset()))
+    assert source.index("figure shop_courier.spare") < source.index("figure shop_courier.room")
+    assert source.count("figure shop_courier.spare") == source.count("# A spare.") == 1
+
+
+def test_merging_keeps_a_closing_comment_once() -> None:
+    draft = extract(TAUGHT, ["shop_courier.room"]) + "\n# Ask Aki about the cap.\n"
+    once = merged(TAUGHT, draft)
+    assert once.endswith("\n\n# Ask Aki about the cap.\n")
+    assert merged(once, draft) == once
+
+
+async def test_a_fault_found_in_merging_points_at_the_drafts_line(pg_dsn: str) -> None:
+    async with serve(pg_dsn) as http:
+        await _taught(http)
+        draft = "\n" + extract(TAUGHT, ["shop_courier.room"]).replace("max_orders", "nothing_here")
+        got = (await http.post("/ui/api/notebook/merge", json={"draft": draft})).json()
+        assert got["ok"] is False and got["refusal"]["elsewhere"] is None
+        assert "nothing_here" in draft.split("\n")[got["refusal"]["line"] - 1]
+        ran = await _run(http, draft)
+        assert ran["refusal"]["line"] == got["refusal"]["line"]
+
+
+async def test_a_group_keyed_by_an_address_shows_all_of_it(pg_dsn: str) -> None:
+    async with serve(pg_dsn) as http:
+        await _taught(http)
+        writes = {"shop_order": {
+            "e1": {"courier_id": "a@one.test"}, "e2": {"courier_id": "b@two.test"},
+        }}
+        assert (await http.post("/tenants/t1/facts", json={"writes": writes})).status_code == 200
+        ran = await _run(http, extract(TAUGHT, ["shop_order.carried_by"]))
+        page = await _answers(http, ran["run"], "shop_order.carried_by")
+        assert {"a@one.test", "b@two.test"} <= {a["name"] for a in page["answers"]}
+        found = await _steps(http, ran["run"], "shop_order.carried_by", "a@one.test")
+        assert found["sections"][0]["steps"][0]["rule"] == "courier_id = a@one.test"
+
+
+async def test_a_group_does_not_borrow_a_record_of_its_own_kinds_name(pg_dsn: str) -> None:
+    async with serve(pg_dsn) as http:
+        await _taught(http)
+        writes = {"shop_order": {"c1": {"ref": "WRONG", "courier_id": "c2"}}}
+        assert (await http.post("/tenants/t1/facts", json={"writes": writes})).status_code == 200
+        ran = await _run(http, extract(TAUGHT, ["shop_order.carried_by"]))
+        found = await _steps(http, ran["run"], "shop_order.carried_by", "c1")
+        assert found["sections"][0]["steps"][0]["rule"] == "courier_id = c1"
+
+
+def test_a_close_comparison_is_written_out() -> None:
+    assert apart("5.0h", "5.0h", 18001.0, 18000.0) == ("18001", "18000")
+    assert apart("5.0h", "5.0h", 18000.0, 18000.0) == ("5.0h", "5.0h")
+    assert apart("5.0h", "6.0h", 18000.0, 21600.0) == ("5.0h", "6.0h")

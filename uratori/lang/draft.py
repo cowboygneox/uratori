@@ -215,55 +215,88 @@ def merged(taught: str, draft: str) -> str:
     """The taught source with the draft written into it, for the Editor.
 
     A redefinition lands where the original stood, so the diff a reader
-    reviews is the lines that changed. A new declaration goes at the end --
-    unless a redefinition now reads it, when it goes directly above the first
-    one that does, because a figure may only read one declared earlier.
+    reviews is the lines that changed. A new declaration goes at the end. The
+    exception to both is something a redefinition now reads and did not: a
+    figure may only read one declared earlier, so that goes directly above it,
+    moved up from further down if that is where it was.
     """
-    drafts = {b.decl.name: b for b in _draft_blocks(draft)}
-    lines = taught.split("\n")
     blocks = _blocks(taught, drafted=False)
-    replaced = [b for b in blocks if b.decl.name in drafts]
-    fresh = {n: b for n, b in drafts.items() if n not in {b.decl.name for b in replaced}}
+    drafts = {b.decl.name: b for b in _draft_blocks(draft)}
+    stood = {b.decl.name: b for b in blocks}
+    now = {**stood, **drafts}
+    lines = taught.split("\n")
+    held = set(lines)
+    done: set[str] = set()
 
-    above: dict[str, int] = {}
-    for block in replaced:
-        for name in drafts[block.decl.name].names & fresh.keys():
-            above[name] = min(above.get(name, block.start), block.start)
-    moving = True
-    while moving:
-        moving = False
-        for user in list(above):
-            for name in fresh[user].names & fresh.keys():
-                if above.get(name, len(lines) + 1) > above[user]:
-                    above[name] = above[user]
-                    moving = True
+    def loose(notes: Sequence[str]) -> list[str]:
+        # Already there when the same draft is written in a second time.
+        return [] if held.issuperset(notes) else list(notes)
 
-    ordered: list[_Block] = []
+    def written(name: str) -> list[str]:
+        block = now[name]
+        notes = loose(block.notes) if block.drafted else []
+        return [*notes, *([""] if notes else []), *block.text]
 
-    def place(block: _Block) -> None:
-        if block in ordered:
-            return
-        for name in sorted(block.names & fresh.keys()):
-            place(fresh[name])
-        ordered.append(block)
+    def first(name: str, path: tuple[str, ...]) -> list[str]:
+        """What `name` needs above it that is not there yet, in order."""
+        out: list[str] = []
+        was = stood.get(name)
+        for below in sorted(now[name].names & now.keys()):
+            if below in done or below in path:
+                continue
+            old = stood.get(below)
+            if was is not None and old is not None and below in was.names:
+                # It was read from up here before, so it may stay down there.
+                continue
+            out += first(below, (*path, below))
+            done.add(below)
+            out.append(below)
+        return out
 
-    for block in fresh.values():
-        place(block)
+    edits: list[tuple[_Block, list[str]]] = []
+    for block in blocks:
+        name = block.decl.name
+        if name in done:
+            edits.append((block, []))
+            continue
+        if name in drafts:
+            put: list[str] = []
+            for above in first(name, (name,)):
+                put += [*written(above), ""]
+            edits.append((block, [*put, *written(name)]))
+        done.add(name)
+    for block, text in reversed(edits):
+        end = block.end
+        if not text and end < len(lines) and not lines[end].strip():
+            end += 1
+        lines[block.start - 1 : end] = text
+    source = "\n".join(lines).rstrip("\n")
+    for name in drafts:
+        if name not in done:
+            for one in [*first(name, (name,)), name]:
+                source += ("\n\n" if source else "") + "\n".join(written(one))
+            done.add(name)
+    last = max((b.end for b in drafts.values()), default=0)
+    tail = loose([line for line in draft.split("\n")[last:] if line.startswith("#")])
+    if tail:
+        source += "\n\n" + "\n".join(tail)
+    return source + "\n"
 
-    def written(block: _Block) -> list[str]:
-        return [*block.notes, *([""] if block.notes else []), *block.text]
 
-    for block in reversed(replaced):
-        put: list[str] = []
-        for new in ordered:
-            if above.get(new.decl.name) == block.start:
-                put += [*written(new), ""]
-        lines[block.start - 1 : block.end] = [*put, *written(drafts[block.decl.name])]
-    text = "\n".join(lines).rstrip("\n")
-    for block in ordered:
-        if block.decl.name not in above:
-            text += ("\n\n" if text else "") + "\n".join(written(block))
-    return text + "\n"
+def locate(source: str, draft: str, line: int | None) -> Origin | None:
+    """Where a line of a merged source was written: in the draft or not."""
+    try:
+        drafts = {b.decl.name: b for b in _draft_blocks(draft)}
+        block = next(
+            b for b in _blocks(source, drafted=False) if line and b.start <= line <= b.end
+        )
+    except (DefinitionError, StopIteration):
+        return None
+    assert line is not None
+    mine = drafts.get(block.decl.name)
+    if mine is None:
+        return Origin(block.decl.name, line, False)
+    return Origin(block.decl.name, mine.decl.line + line - block.decl.line, True)
 
 
 def extract(taught: str, names: Sequence[str]) -> str:

@@ -205,7 +205,7 @@ async def tabulate(
     if target.kind == "summary":
         summary = library.summary(target.name)
         assert summary is not None
-        return await _summary(store, facts, library, tenant, summary, asked)
+        return await _summary(store, facts, library, schema, tenant, summary, asked)
     if target.kind == "measure":
         return await _measure(facts, schema, tenant, library.measures[target.name], asked)
     return await _index(store, facts, schema, tenant, library.indexes[target.name])
@@ -290,6 +290,30 @@ async def _reading(
     )
 
 
+async def _scopes(
+    store: EngineStore,
+    facts: FactSource,
+    library: Library,
+    schema: Schema,
+    tenant: str,
+    plan: ProjectPlan,
+    asked: Asked,
+) -> tuple[tuple[tuple[str, str], ...], Asked]:
+    """Who a `scoped by` page can be about, and the question with one chosen:
+    a page about nobody would read as a page that is empty."""
+    if plan.scoped_by is None:
+        return (), asked
+    spec = library.indexes[plan.scoped_by].spec
+    assert isinstance(spec, ByComposite)
+    part = spec.parts[0]
+    named = await names(facts, schema, tenant, part.through.kind if part.through else None)
+    held = {subject_of(key) for key in await store.bucket_keys(tenant, plan.scoped_by)}
+    scopes = tuple(sorted(((k, named.get(k, k)) for k in held), key=lambda s: (s[1].lower(), s[0])))
+    if asked.scope is None and scopes:
+        asked = dataclasses.replace(asked, scope=scopes[0][0])
+    return scopes, asked
+
+
 async def _projection(
     store: EngineStore,
     facts: FactSource,
@@ -299,16 +323,7 @@ async def _projection(
     plan: ProjectPlan,
     asked: Asked,
 ) -> Table:
-    scopes: tuple[tuple[str, str], ...] = ()
-    if plan.scoped_by is not None:
-        spec = library.indexes[plan.scoped_by].spec
-        assert isinstance(spec, ByComposite)
-        part = spec.parts[0]
-        named = await names(facts, schema, tenant, part.through.kind if part.through else None)
-        held = {subject_of(key) for key in await store.bucket_keys(tenant, plan.scoped_by)}
-        scopes = tuple(sorted(((k, named.get(k, k)) for k in held), key=lambda s: s[1].lower()))
-        if asked.scope is None and scopes:
-            asked = dataclasses.replace(asked, scope=scopes[0][0])
+    scopes, asked = await _scopes(store, facts, library, schema, tenant, plan, asked)
     page = await page_of(store, facts, library, tenant, plan, asked)
     columns = (
         # `name` is what the row is already called; see `row_name`.
@@ -342,12 +357,14 @@ async def _summary(
     store: EngineStore,
     facts: FactSource,
     library: Library,
+    schema: Schema,
     tenant: str,
     plan: SummarisePlan,
     asked: Asked,
 ) -> Table:
     over = library.projection(plan.over)
     assert over is not None
+    scopes, asked = await _scopes(store, facts, library, schema, tenant, over, asked)
     page = await page_of(store, facts, library, tenant, over, asked)
     columns = (
         *(name for name, *_ in plan.counts),
@@ -355,7 +372,7 @@ async def _summary(
         *(name for name, *_ in plan.values),
     )
     if isinstance(page.state, Unavailable):
-        return Table(columns, (), note=page.state.detail)
+        return Table(columns, (), note=page.state.detail, scopes=scopes)
     found = summarise(plan, page.rows, asked.at_ms)
     return Table(
         columns,
@@ -368,6 +385,7 @@ async def _summary(
                 level=", ".join(f.label for f in found.flags) or None,
             ),
         ),
+        scopes=scopes,
     )
 
 
@@ -383,7 +401,8 @@ async def _index(
     rows = []
     for bucket, members in (await store.all_buckets(tenant, index.name)).items():
         if members:
-            keys = bucket.split(SEPARATOR)
+            # A key of one part is whole, whatever is in it: an email is.
+            keys = bucket.split(SEPARATOR) if len(parts) > 1 else [bucket]
             label = ", ".join(n.get(k, k) for n, k in zip(named, keys, strict=False))
             rows.append(Answered(bucket, label, (float(len(members)),), (f"{len(members):,}",)))
     return Table(("records",), tuple(rows))

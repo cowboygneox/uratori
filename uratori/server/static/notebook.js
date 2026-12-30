@@ -199,7 +199,10 @@ export async function notebookView(params) {
     held.info = ran;
     // What is being written comes last; a tab already chosen stays.
     if (!ran.targets.some((t) => t.id === held.of)) {
-      Object.assign(held, { of: ran.targets[ran.targets.length - 1].id, subject: null, scope: null });
+      Object.assign(held, {
+        of: ran.targets[ran.targets.length - 1].id,
+        subject: null, scope: null, window: null, order: 'given', q: '',
+      });
     }
     held.only = 'all';
     for (const t of ran.targets) vocab.names.set(t.name, t.kind);
@@ -251,6 +254,17 @@ export async function notebookView(params) {
     return query;
   }
 
+  function windowBox(at) {
+    const box = el('input', {
+      class: 'nb-window', 'aria-label': 'window', value: held.window ?? (at.kind === 'reading' ? '30' : '1-1'),
+      title: '30 is the last 30; 31-60 is the 30 before them',
+      onchange: () => { held.window = box.value.trim() || null; drawAnswers(); },
+    });
+    return el('label', { class: 'faint' }, 'Window ', box);
+  }
+
+  let pause = 0;
+
   async function drawAnswers() {
     const mine = ++turn.answers;
     const answer = await get(`notebook/runs/${held.run}/answers?${asking({
@@ -259,10 +273,15 @@ export async function notebookView(params) {
     if (mine !== turn.answers || !answersBox.isConnected) return;
     if (answer.status === 410) { await run(held.ran); return; }
     if (answer.status === 422) {
-      // The window box stays, with what was typed still in it, to be put right.
-      answersBox.querySelector('.nb-refused')?.remove();
-      answersBox.prepend(el('div', { class: 'nb-refused' }, problem(answer, 'That window cannot be shown:')));
+      // The box stays, with what was typed still in it, to be put right.
+      const typing = document.activeElement?.classList.contains('nb-window');
+      const box = windowBox(target());
+      settle();
+      answersBox.replaceChildren(
+        el('div', { class: 'nb-bar' }, box),
+        el('div', { class: 'nb-refused' }, problem(answer, 'That window cannot be shown:')));
       stepsBox.replaceChildren();
+      if (typing) box.querySelector('input').focus();
       return;
     }
     if (!answer.ok) { answersBox.replaceChildren(problem(answer, 'The answers could not be read:')); return; }
@@ -272,16 +291,25 @@ export async function notebookView(params) {
 
     const search = answersBox.querySelector('input[type="search"]') || el('input', {
       type: 'search', placeholder: 'Find', 'aria-label': 'find an answer',
-      oninput: () => { held.q = search.value; drawAnswers(); },
+      oninput: () => {
+        held.q = search.value;
+        clearTimeout(pause);
+        pause = setTimeout(drawAnswers, 150);
+      },
     });
     if (search.value !== held.q) search.value = held.q;
-    const typing = document.activeElement === search;
+    // Everything here is rebuilt, so whoever was on a control is put back on it.
+    const at_ = document.activeElement;
+    const was = answersBox.contains(at_)
+      ? { name: at_.classList.contains('nb-name'), key: at_.dataset.at ?? at_.getAttribute('aria-label') }
+      : null;
     const choice = (label, value, options, pick) => {
       const box = el('select', { 'aria-label': label, onchange: () => { pick(box.value); drawAnswers(); } },
         options.map(([v, text]) => el('option', { value: v, selected: v === value ? '' : undefined }, text)));
       return box;
     };
     const narrow = (value, label) => el('button', {
+      'data-at': value,
       'aria-pressed': held.only === value ? 'true' : 'false',
       onclick: () => { held.only = held.only === value ? 'all' : value; drawAnswers(); },
     }, label);
@@ -297,12 +325,7 @@ export async function notebookView(params) {
       windows = choice('window', held.window ?? at.windows[0], at.windows.map((w) => [w, `Window ${w}`]),
         (w) => { held.window = w; });
     } else if (at.windowed) {
-      const box = el('input', {
-        class: 'nb-window', 'aria-label': 'window', value: held.window ?? (at.kind === 'reading' ? '30' : '1-1'),
-        title: '30 is the last 30; 31-60 is the 30 before them',
-        onchange: () => { held.window = box.value.trim() || null; drawAnswers(); },
-      });
-      windows = el('label', { class: 'faint' }, 'Window ', box);
+      windows = windowBox(at);
     }
 
     const cell = (text) => text ?? el('span', { class: 'faint' }, '–');
@@ -319,6 +342,10 @@ export async function notebookView(params) {
       a.differs && a.live !== null && a.live[n] !== text
         ? el('div', { class: 'nb-was differs' }, 'board ', cell(a.live[n])) : null)),
     el('td', {}, a.level ? el('span', { class: 'nb-word' }, a.level) : null,
+      a.was !== null && a.was_level !== a.level
+        ? el('div', { class: 'nb-was' }, 'was ', cell(a.was_level)) : null,
+      a.differs && a.live !== null && a.live_level !== a.level
+        ? el('div', { class: 'nb-was differs' }, 'board ', cell(a.live_level)) : null,
       a.differs && a.live === null ? el('span', { class: 'nb-was differs' }, 'not on the board') : null));
     const words = page.answers.some((a) => a.level || (a.differs && a.live === null));
 
@@ -357,7 +384,12 @@ export async function notebookView(params) {
       const list = answersBox.querySelector('.nb-list');
       list.scrollTop = chosen.offsetTop - list.clientHeight / 2;
     }
-    if (typing) search.focus();
+    if (was) {
+      const back = was.name ? chosen?.querySelector('button')
+        : [...answersBox.querySelectorAll('[aria-label], [data-at]')]
+          .find((node) => (node.dataset.at ?? node.getAttribute('aria-label')) === was.key);
+      back?.focus({ preventScroll: true });
+    }
     await drawSteps();
   }
 
@@ -532,11 +564,11 @@ export async function notebookView(params) {
       said ? el('span', {}, said) : null,
       step.worked !== null && step.rule !== null ? el('span', { class: 'nb-note' }, step.rule) : null),
     narrows
-      ? pressable('nb-out', 'records', ...(step.before === null ? [] : [
+      ? pressable('nb-out', null, ...(step.before === null ? [] : [
         el('span', { class: 'faint' }, `${step.before.toLocaleString('en')} → `)]),
       el('strong', {}, step.after.toLocaleString('en')))
       : step.result !== null || step.kind === 'read'
-        ? pressable('nb-out', 'answer', el('strong', {}, step.result ?? 'no answer')) : null,
+        ? pressable('nb-out', null, el('strong', {}, step.result ?? 'no answer')) : null,
     step.warnings.map((text) => el('p', { class: 'nb-warn' }, text)),
     box);
   }

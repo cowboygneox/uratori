@@ -15,6 +15,8 @@ Decisions a reader should not have to rediscover:
   request for as long as it took. The facts are still fetched on the server's
   loop, where the connection lives, and decoded in the thread. A caller who
   goes away does not stop it, so the turn is held until the thread is done.
+- **So does every question about a run**, one at a time per run: laying out
+  the answers of two hundred thousand subjects is a second of Python too.
 - **What is served rather than stored is worked out on asking.** A reading's
   window is an argument, so changing it re-reads the run and never repeats it.
   Every question about one run is answered at the instant the run was made.
@@ -35,15 +37,15 @@ import math
 import secrets
 import time
 from collections import OrderedDict
-from collections.abc import Coroutine, Sequence
+from collections.abc import Callable, Coroutine, Sequence
 from dataclasses import dataclass, field
-from typing import Annotated, Any, Literal
+from typing import Annotated, Any, Literal, cast
 
 import asyncpg
 from fastapi import APIRouter, HTTPException, Query, Request
 from pydantic import BaseModel, ConfigDict
 
-from ..engine.explain import _Explainer, explain, with_lines
+from ..engine.explain import Explanation, _Explainer, explain, with_lines
 from ..engine.explain_served import explain_served
 from ..engine.serve import now_ms
 from ..engine.tabulate import (
@@ -57,11 +59,11 @@ from ..engine.tabulate import (
 )
 from ..facade import Uratori
 from ..lang.check import compile_source
-from ..lang.draft import Assembled, DraftError, assemble, extract, merged
+from ..lang.draft import Assembled, DraftError, Origin, assemble, extract, locate, merged
 from ..lang.lex import DefinitionError
 from ..lang.plan import FigurePlan, Library, ProjectPlan, ReadingPlan, SummarisePlan, Value
 from ..schema import Schema
-from ..store.base import FactRow
+from ..store.base import EngineStore, FactRow
 from ..store.memory import MemoryEngineStore
 from ..store.postgres import PostgresEngineStore, PostgresFactStore
 from ..windows import WindowError, window_token
@@ -73,6 +75,13 @@ RUNS_KEPT = 12
 RECORDS_KEPT = 900_000
 """Runs are let go oldest first past either: small ones are cheap to hold, and
 one person's three must not push out another's."""
+ROWS_KEPT = 200_000
+ASKS_KEPT = 16
+"""What a run remembers of the questions already asked of it. The window and
+the subject are the caller's, so there is no end to the different ones."""
+BOARD_FOR = 10.0
+"""Seconds a board answer stands for the ones after it: typing in the search
+box asks again with every letter, and the board has not moved."""
 WAITING = 4
 """How many runs may queue behind the one going. Past it the answer is "busy":
 a page that was closed leaves its run in the line."""
@@ -89,7 +98,64 @@ class TooMuch(Exception):
 
 
 class NotHeld(Exception):
-    """A question about a run needs records the run never read."""
+    """A question about a run needs something the run may not have."""
+
+
+class BoardStore:
+    """The tenant's stored answers, read from a run's thread.
+
+    Each call hops to the server's loop, where the pool lives. Only reading is
+    passed on: a comparison has no business changing what it compares with.
+    """
+
+    READS = frozenset({
+        "pointer", "pointers", "index_stamps", "legacy_index_set", "buckets_holding", "members",
+        "all_buckets", "bucket_keys", "index_has_rows", "value", "values", "values_under",
+        "values_citing", "values_in_range", "subjects",
+    })
+
+    def __init__(self, store: PostgresEngineStore, loop: asyncio.AbstractEventLoop) -> None:
+        self._store = store
+        self._loop = loop
+
+    def __getattr__(self, name: str) -> Callable[..., Coroutine[Any, Any, Any]]:
+        if name not in self.READS:
+            raise NotHeld(name)
+        method = getattr(self._store, name)
+
+        async def call(*args: Any, **more: Any) -> Any:
+            return await asyncio.wrap_future(
+                asyncio.run_coroutine_threadsafe(method(*args, **more), self._loop)
+            )
+
+        return call
+
+
+Question = tuple[str, str, str | None]
+"""(target, window, scope)."""
+
+
+class Asks:
+    """The latest answers, by question, within a bound."""
+
+    def __init__(self) -> None:
+        self._held: OrderedDict[Question, tuple[float, Table | None]] = OrderedDict()
+
+    def get(self, question: Question, within: float = math.inf) -> tuple[Table | None] | None:
+        found = self._held.get(question)
+        if found is None or time.monotonic() - found[0] > within:
+            return None
+        self._held.move_to_end(question)
+        return (found[1],)
+
+    def put(self, question: Question, table: Table | None) -> None:
+        self._held[question] = (time.monotonic(), table)
+        self._held.move_to_end(question)
+        while len(self._held) > 1 and (
+            len(self._held) > ASKS_KEPT
+            or sum(len(t.rows) for _, t in self._held.values() if t is not None) > ROWS_KEPT
+        ):
+            self._held.popitem(last=False)
 
 
 class Snapshot:
@@ -159,8 +225,11 @@ class Run:
     assembled: Assembled
     targets: tuple[Target, ...] = ()
     at_ms: float = 0.0
-    tables: dict[tuple[str, str, str | None], Table] = field(default_factory=dict)
-    """What has been asked of this run so far: (target, window, scope) -> answer."""
+    tables: Asks = field(default_factory=Asks)
+    boards: Asks = field(default_factory=Asks)
+    turn: asyncio.Lock = field(default_factory=asyncio.Lock)
+    """One question at a time: reading a carried figure fills it in, in this
+    run's own store, and two threads must not do that at once."""
 
     before: Run | None = None
     """The run this one replaced, so an answer can say what moved."""
@@ -168,13 +237,31 @@ class Run:
     def target(self, name: str) -> Target | None:
         return next((t for t in self.targets if t.id == name), None)
 
+    async def work_out(self, target: Target, asked: Asked) -> Table:
+        """From a thread of the run's own: see `table`."""
+        question = (target.id, asked.window, asked.scope)
+        known = self.tables.get(question)
+        if known is not None and known[0] is not None:
+            return known[0]
+        table = await tabulate(
+            self.store, self.facts, self.library, self.schema, self.tenant, target, asked
+        )
+        self.tables.put(question, table)
+        return table
+
+    async def ask[T](self, work: Callable[[], Coroutine[Any, Any, T]]) -> T:
+        async def alone() -> T:
+            async with self.turn:
+                return await asyncio.to_thread(lambda: asyncio.run(work()))
+
+        # Shielded for the reason a run is: the thread goes on regardless.
+        return await asyncio.shield(asyncio.create_task(alone()))
+
     async def table(self, target: Target, asked: Asked) -> Table:
-        key = (target.id, asked.window, asked.scope)
-        if key not in self.tables:
-            self.tables[key] = await tabulate(
-                self.store, self.facts, self.library, self.schema, self.tenant, target, asked
-            )
-        return self.tables[key]
+        known = self.tables.get((target.id, asked.window, asked.scope))
+        if known is not None and known[0] is not None:
+            return known[0]
+        return await self.ask(lambda: self.work_out(target, asked))
 
 
 class Runs:
@@ -195,10 +282,14 @@ class Runs:
     def keep(self, run: Run) -> None:
         self._held[run.id] = run
         while len(self._held) > RUNS_KEPT or (
-            len(self._held) > 1
-            and sum(r.facts.held for r in self._held.values()) > RECORDS_KEPT
+            len(self._held) > 1 and self._records() > RECORDS_KEPT
         ):
             self._held.popitem(last=False)
+
+    def _records(self) -> int:
+        """Counting what a held run still compares itself with."""
+        every = {r.id: r for run in self._held.values() for r in (run, run.before) if r}
+        return sum(run.facts.held for run in every.values())
 
 
 # -------------------------------------------------------------------- wire --
@@ -269,6 +360,10 @@ class AnswerOut(BaseModel):
 
     was: list[str | None] | None
     """The previous run's answer, when it is not this one's."""
+
+    live_level: str | None = None
+    was_level: str | None = None
+    """The words that went with those. A band can move with every number still."""
 
 
 class ScopeOut(BaseModel):
@@ -387,12 +482,15 @@ OpenOut.model_rebuild()
 # ------------------------------------------------------------------ the run --
 
 
-def _refused(refusal: DefinitionError, assembled: Assembled | None) -> DraftRefusal:
+def _refused(
+    refusal: DefinitionError, home: Callable[[int | None], Origin | None] | None
+) -> DraftRefusal:
+    """`home` finds the reader's own line; None when the line is theirs already."""
     message = getattr(refusal, "message", None) or str(refusal)
     line = getattr(refusal, "line", None)
-    if assembled is None:
+    if home is None:
         return DraftRefusal(message=message, line=line)
-    origin = assembled.origin(line)
+    origin = home(line)
     if origin is None:
         return DraftRefusal(message=message, line=None)
     if origin.drafted:
@@ -500,17 +598,28 @@ def _kinds(library: Library) -> set[str]:
 async def _live(s: State, world: World, run: Run, target: Target, asked: Asked) -> Table | None:
     """The board's own answer to the same question, at the same instant and
     over the same records, or None where it has none that is current."""
-    if world.library is None:
+    library = world.library
+    if library is None or target.kind in ("group", "filter", "measure"):
         return None
-    store = PostgresEngineStore(s.pool)
-    schema = world.schema.taught_by(world.library)
-    try:
-        if not await comparable(store, world.library, run.tenant, target):
+    question = (target.id, asked.window, asked.scope)
+    known = run.boards.get(question, BOARD_FOR)
+    if known is not None:
+        return known[0]
+    store = cast(EngineStore, BoardStore(PostgresEngineStore(s.pool), asyncio.get_running_loop()))
+    schema = world.schema.taught_by(library)
+
+    async def compare() -> Table | None:
+        try:
+            if not await comparable(store, library, run.tenant, target):
+                return None
+            return await tabulate(store, run.facts, library, schema, run.tenant, target, asked)
+        except (NotHeld, WindowError):
+            # It reads something the draft no longer does.
             return None
-        return await tabulate(store, run.facts, world.library, schema, run.tenant, target, asked)
-    except (NotHeld, WindowError):
-        # It reads something the draft no longer does.
-        return None
+
+    table = await run.ask(compare)
+    run.boards.put(question, table)
+    return table
 
 
 def _same(a: Value, b: Value) -> bool:
@@ -541,6 +650,69 @@ def _beside(old: Answered, new: Answered) -> list[str | None]:
         for n, (cell, was) in enumerate(zip(old.cells, old.values, strict=False))
         if n < len(new.cells)
     ]
+
+
+def _page(
+    of: str, table: Table, board: Table | None, before: Table | None,
+    *, order: str, only: str, q: str, limit: int,
+) -> AnswersOut:
+    live = {a.subject: a for a in board.rows} if board is not None else {}
+    was = {a.subject: a for a in before.rows} if before is not None else {}
+    differing = {
+        a.subject for a in table.rows
+        if board is not None and ((b := live.get(a.subject)) is None or not _alike(a, b))
+    }
+    moved = {
+        a.subject for a in table.rows if (b := was.get(a.subject)) is not None and not _alike(a, b)
+    }
+    wanted = q.strip().lower()
+    matching = [
+        a
+        for a in table.rows
+        if (not wanted or wanted in a.label.lower() or wanted in a.subject.lower())
+        and (only != "differing" or a.subject in differing)
+        and (only != "moved" or a.subject in moved)
+    ]
+    if order != "given" or not table.paged:
+        matching.sort(key=lambda a: (a.label.lower(), a.subject))
+    if order in ("high", "low"):
+        # Stable over the name order, and an absent answer is last either
+        # way: it is neither the highest nor the lowest of anything.
+        sign = -1.0 if order == "high" else 1.0
+
+        def rank(a: Answered) -> tuple[int, float]:
+            value = next((v for v in a.values if isinstance(v, (int, float))), None)
+            return (1, 0.0) if value is None else (0, sign * value)
+
+        matching.sort(key=rank)
+
+    def out(a: Answered) -> AnswerOut:
+        now, old = live.get(a.subject), was[a.subject] if a.subject in moved else None
+        return AnswerOut(
+            subject=a.subject,
+            name=a.label,
+            cells=list(a.cells),
+            level=a.level,
+            live=_beside(now, a) if now is not None else None,
+            live_level=now.level if now is not None else None,
+            differs=a.subject in differing,
+            was=_beside(old, a) if old is not None else None,
+            was_level=old.level if old is not None else None,
+        )
+
+    return AnswersOut(
+        of=of,
+        columns=list(table.columns),
+        paged=table.paged,
+        compared=board is not None,
+        note=table.note,
+        total=len(table.rows),
+        matching=len(matching),
+        differing=len(differing),
+        moved=len(moved),
+        answers=[out(a) for a in matching[:limit]],
+        scopes=[ScopeOut(subject=k, name=n) for k, n in table.scopes[:500]],
+    )
 
 
 async def _evaluate(
@@ -580,7 +752,7 @@ async def _evaluate(
             for kind in sorted(_kinds(library)):
                 await facts.of_kind(tenant, kind)
             for target in targets:
-                await run.table(target, Asked(run.at_ms, _window(target, None)))
+                await run.work_out(target, Asked(run.at_ms, _window(target, None)))
 
         await asyncio.to_thread(lambda: asyncio.run(work()))
         facts.close()
@@ -657,12 +829,37 @@ def router(*, edit: bool) -> APIRouter:
                 status_code=413,
                 detail=f"A notebook draft may be {DRAFT_LIMIT:,} characters at most.",
             )
+        try:
+            draft.encode()
+        except UnicodeEncodeError as fault:
+            raise HTTPException(
+                status_code=422, detail="This draft holds half a character, and cannot be read."
+            ) from fault
 
-    def asked_of(found: Run, name: str, window: str | None, scope: str | None) -> tuple[Target, Asked]:
+    def target_of(found: Run, name: str) -> Target:
         target = found.target(name)
         if target is None:
             raise HTTPException(status_code=404, detail=f"This run did not compute {name}")
-        return target, Asked(found.at_ms, _window(target, window), scope or None)
+        return target
+
+    async def asked_of(
+        found: Run, target: Target, window: str | None, scope: str | None
+    ) -> Asked:
+        """The question, with what this target takes no notice of left out and
+        a subject chosen where it needs one and none was."""
+        scoped = _scoped(found.library, target)
+        asked = Asked(
+            found.at_ms, _window(target, window if scoped or target.kind == "reading" else None)
+        )
+        if not scoped:
+            return asked
+        try:
+            scopes = [subject for subject, _ in (await found.table(target, asked)).scopes]
+        except WindowError as refusal:
+            raise HTTPException(status_code=422, detail=str(refusal)) from refusal
+        if scope and scope not in scopes:
+            raise HTTPException(status_code=404, detail=f"{target.name} has nothing for {scope!r}")
+        return dataclasses.replace(asked, scope=scope or next(iter(scopes), None))
 
     @notebook.get("/ui/api/notebook/open/{name}", response_model=OpenOut, include_in_schema=False)
     async def open_declaration(name: str, request: Request) -> OpenOut:
@@ -697,7 +894,7 @@ def router(*, edit: bool) -> APIRouter:
                 )
             library = compile_source(assembled.source, world.schema)
         except DefinitionError as refusal:
-            return RunOut(ok=False, refusal=_refused(refusal, assembled))
+            return RunOut(ok=False, refusal=_refused(refusal, assembled.origin if assembled else None))
         except RecursionError:
             return RunOut(ok=False, refusal=TOO_DEEP)
         if "\0" in tenant or not await db.tenant_exists(s.pool, tenant):
@@ -724,7 +921,7 @@ def router(*, edit: bool) -> APIRouter:
             # must not hand the turn, or the connection, to anybody else.
             run = await asyncio.shield(asyncio.create_task(turn()))
         except DefinitionError as refusal:
-            return RunOut(ok=False, refusal=_refused(refusal, assembled))
+            return RunOut(ok=False, refusal=_refused(refusal, assembled.origin if assembled else None))
         except RecursionError:
             return RunOut(ok=False, refusal=TOO_DEEP)
         except TooMuch as refusal:
@@ -777,7 +974,8 @@ def router(*, edit: bool) -> APIRouter:
         limit: Annotated[int, Query(ge=1, le=500)] = 200,
     ) -> AnswersOut:
         found = held(run)
-        target, asked = asked_of(found, of, window, scope)
+        target = target_of(found, of)
+        asked = await asked_of(found, target, window, scope)
         s = state_of(request)
         world, _library = ready(s)
         try:
@@ -794,58 +992,8 @@ def router(*, edit: bool) -> APIRouter:
             before = await found.before.table(old, then)
             if before.columns != table.columns:
                 before = None
-        live = {a.subject: a for a in board.rows} if board is not None else {}
-        was = {a.subject: a for a in before.rows} if before is not None else {}
-        rows: list[tuple[Answered, AnswerOut]] = []
-        for a in table.rows:
-            now, then_ = live.get(a.subject), was.get(a.subject)
-            moved_from = then_ if then_ is not None and not _alike(a, then_) else None
-            rows.append(
-                (
-                    a,
-                    AnswerOut(
-                        subject=a.subject,
-                        name=a.label,
-                        cells=list(a.cells),
-                        level=a.level,
-                        live=_beside(now, a) if now is not None else None,
-                        differs=board is not None and (now is None or not _alike(a, now)),
-                        was=_beside(moved_from, a) if moved_from is not None else None,
-                    ),
-                )
-            )
-        wanted = q.strip().lower()
-        matching = [
-            (a, r)
-            for a, r in rows
-            if (not wanted or wanted in r.name.lower() or wanted in r.subject.lower())
-            and (only != "differing" or r.differs)
-            and (only != "moved" or r.was is not None)
-        ]
-        if order != "given" or not table.paged:
-            matching.sort(key=lambda pair: (pair[1].name.lower(), pair[1].subject))
-        if order in ("high", "low"):
-            # Stable over the name order, and an absent answer is last either
-            # way: it is neither the highest nor the lowest of anything.
-            sign = -1.0 if order == "high" else 1.0
-
-            def rank(pair: tuple[Answered, AnswerOut]) -> tuple[int, float]:
-                value = next((v for v in pair[0].values if isinstance(v, (int, float))), None)
-                return (1, 0.0) if value is None else (0, sign * value)
-
-            matching.sort(key=rank)
-        return AnswersOut(
-            of=of,
-            columns=list(table.columns),
-            paged=table.paged,
-            compared=board is not None,
-            note=table.note,
-            total=len(rows),
-            matching=len(matching),
-            differing=sum(1 for _, r in rows if r.differs),
-            moved=sum(1 for _, r in rows if r.was is not None),
-            answers=[r for _, r in matching[:limit]],
-            scopes=[ScopeOut(subject=k, name=n) for k, n in table.scopes[:500]],
+        return await asyncio.to_thread(
+            _page, of, table, board, before, order=order, only=only, q=q, limit=limit
         )
 
     @notebook.get(
@@ -863,31 +1011,22 @@ def router(*, edit: bool) -> APIRouter:
         on, for a row that is itself an answer; without it `of` is one of the
         run's own targets."""
         found = held(run)
-        if kind is None:
-            target, asked = asked_of(found, of, window, scope)
-        else:
-            target = Target(of, kind, of)
-            asked = Asked(found.at_ms, _window(target, window), scope or None)
-        if scope is None and target.kind in ("projection", "summary"):
-            over = found.library.summary(target.name)
-            scoped = found.library.projection(over.over if over else target.name)
-            if scoped is not None and scoped.scoped_by is not None:
-                listed = await found.table(Target(scoped.name, "projection", scoped.name), asked)
-                if listed.scopes:
-                    asked = dataclasses.replace(asked, scope=listed.scopes[0][0])
-        plan = found.library.figure(target.name) if target.kind == "figure" else None
-        try:
+        target = target_of(found, of) if kind is None else Target(of, kind, of)
+        asked = await asked_of(found, target, window, scope)
+
+        async def work() -> Explanation | None:
             if target.kind == "figure":
-                explanation = None if plan is None else await explain(
+                plan = found.library.figure(target.name)
+                return None if plan is None else await explain(
                     found.store, found.facts, found.library, found.schema, found.tenant, plan, subject
                 )
-            else:
-                explainer = _Explainer(
-                    found.store, found.facts, found.library, found.schema, found.tenant
-                )
-                explanation = await explain_served(
-                    explainer, target.kind, target.name, subject, asked
-                )
+            explainer = _Explainer(
+                found.store, found.facts, found.library, found.schema, found.tenant
+            )
+            return await explain_served(explainer, target.kind, target.name, subject, asked)
+
+        try:
+            explanation = await found.ask(work)
         except WindowError as refusal:
             raise HTTPException(status_code=422, detail=str(refusal)) from refusal
         if explanation is None:
@@ -909,13 +1048,19 @@ def router(*, edit: bool) -> APIRouter:
         sized(body.draft)
         world, _library = ready(state_of(request))
         taught = world.source or ""
+        source: str | None = None
         try:
             source = merged(taught, body.draft)
             compile_for_teach(source, world)
-        except DraftError as refusal:
-            return MergeOut(ok=False, refusal=DraftRefusal(message=refusal.message, line=refusal.line))
         except DefinitionError as refusal:
-            return MergeOut(ok=False, refusal=DraftRefusal(message=str(refusal), line=None))
+            written = source
+            return MergeOut(
+                ok=False,
+                refusal=_refused(
+                    refusal,
+                    None if written is None else lambda line: locate(written, body.draft, line),
+                ),
+            )
         except RecursionError:
             return MergeOut(ok=False, refusal=TOO_DEEP)
         return MergeOut(ok=True, source=source, fingerprint=fingerprint(taught))
