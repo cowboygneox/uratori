@@ -20,7 +20,7 @@ Decisions a reader should not have to rediscover:
   Every question about one run is answered at the instant the run was made.
 - **A run is refused past `RECORD_LIMIT`, never sampled.** An answer over some
   of the records is a wrong answer that looks like a right one.
-- **Runs are a cache, not a record.** The last few are kept so that choosing
+- **Runs are a cache, not a record.** The last several are kept so that choosing
   another subject costs nothing and a re-run can say what moved. One that has
   been dropped answers 410 and the page runs it again.
 - **It needs the edit grant**, like the dry-run check: it stores nothing, but
@@ -69,7 +69,10 @@ from . import db
 from .runtime import State, World, compile_for_teach, fingerprint, ready, state_of
 
 RECORD_LIMIT = 300_000
-RUNS_KEPT = 3
+RUNS_KEPT = 12
+RECORDS_KEPT = 900_000
+"""Runs are let go oldest first past either: small ones are cheap to hold, and
+one person's three must not push out another's."""
 WAITING = 4
 """How many runs may queue behind the one going. Past it the answer is "busy":
 a page that was closed leaves its run in the line."""
@@ -191,7 +194,10 @@ class Runs:
 
     def keep(self, run: Run) -> None:
         self._held[run.id] = run
-        while len(self._held) > RUNS_KEPT:
+        while len(self._held) > RUNS_KEPT or (
+            len(self._held) > 1
+            and sum(r.facts.held for r in self._held.values()) > RECORDS_KEPT
+        ):
             self._held.popitem(last=False)
 
 

@@ -160,6 +160,11 @@ every answer was reached. It runs everything the language declares except a
   field that decided it. A calculation is open already: its records with a
   running total, its arithmetic with the numbers written in, its band with the
   rung that answered. The step's number, or its answer, folds it away.
+- **A run plays its steps back.** They arrive in order, counts falling and
+  totals adding up, with the line each came from marked in the draft. It is
+  the finished work shown again rather than live progress, takes a few seconds
+  at most, and can be skipped or replayed. It does not play for somebody whose
+  system asks for reduced motion.
 - **What is served rather than stored is explained too.** A reading shows the
   buckets its window covered, then each statistic over them; changing the
   window asks the same run again. A projection's row shows how its record came

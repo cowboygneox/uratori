@@ -37,6 +37,8 @@ const KINDS = [
 // Steps that are the working itself, against those that only pick records.
 const CALC = new Set(['read', 'figures', 'fields', 'work', 'check', 'band', 'carry']);
 
+const STILL = matchMedia('(prefers-reduced-motion: reduce)');
+
 const VERDICTS = {
   matched: 'yes', failed: 'no', unknown: 'can’t tell', 'not-reached': 'not needed',
 };
@@ -82,8 +84,18 @@ export async function notebookView(params) {
   // Every request that repaints is numbered against its own kind: a slow
   // answer about an earlier choice must not land over a later one.
   const turn = { run: 0, answers: 0, steps: 0 };
+  // Set by a run somebody asked for, so its steps play once; `settle` ends a
+  // playing one with everything in place.
+  let fresh = false;
+  let settle = () => {};
+
+  // Reaching for a step means the reader is done watching.
+  stepsBox.addEventListener('click', (event) => {
+    if (!event.target.closest('.nb-again')) settle();
+  }, true);
 
   function edited() {
+    settle();
     remember(surface.input.value);
     surface.setError(null);
     fault.replaceChildren();
@@ -158,8 +170,10 @@ export async function notebookView(params) {
   // ---- running -------------------------------------------------------------
   // `text` is given when a run the server has let go of is being repeated: that
   // is a question about what was run, not about what has been typed since.
-  async function run(text = surface.input.value) {
+  async function run(again = null) {
+    const text = again ?? surface.input.value;
     const mine = ++turn.run;
+    settle();
     surface.close();
     if (!tenant()) {
       fault.replaceChildren(el('div', { class: 'notice' }, 'No tenant holds any facts yet, so there is nothing to run over.'));
@@ -177,6 +191,7 @@ export async function notebookView(params) {
     if (!ran.ok) { showRefusal(ran.refusal); return; }
     fault.replaceChildren();
     surface.setError(null);
+    fresh = again === null;
     held.run = ran.run;
     held.tenant = tenant();
     held.ran = text;
@@ -355,25 +370,112 @@ export async function notebookView(params) {
   // ---- the steps -------------------------------------------------------------
   async function drawSteps() {
     const mine = ++turn.steps;
-    if (held.subject === null) { stepsBox.replaceChildren(); return; }
+    if (held.subject === null) { settle(); stepsBox.replaceChildren(); return; }
     const answer = await get(`notebook/runs/${held.run}/steps?${asking({ of: held.of, subject: held.subject })}`);
     if (mine !== turn.steps || !stepsBox.isConnected) return;
     if (answer.status === 410) { await run(held.ran); return; }
+    const playing = fresh;
+    fresh = false;
+    settle();
     if (answer.status === 404) {
       stepsBox.replaceChildren(el('p', { class: 'dim' }, 'No answer here for the one you were looking at.'));
       return;
     }
     if (!answer.ok) { stepsBox.replaceChildren(problem(answer, 'The steps could not be read:')); return; }
     const found = answer.body;
+    const again = el('button', { class: 'nb-again', onclick: () => {
+      if (stepsBox.classList.contains('playing')) settle(); else play(found, again);
+    } }, 'Replay');
     stepsBox.replaceChildren(...[
       el('h2', { class: 'nb-how' }, found.subject_name,
         found.result !== null ? el('strong', {}, found.result) : null,
-        found.level ? el('span', { class: 'nb-word' }, found.level) : null),
+        found.level ? el('span', { class: 'nb-word' }, found.level) : null,
+        el('span', { class: 'spacer' }), STILL.matches ? null : again),
       found.agrees === false
         ? el('p', { class: 'nb-warn' }, 'These steps do not add up to the answer in the table. Trust neither until that is explained.')
         : null,
       ...workings(found),
     ].filter((node) => node !== null));
+    if (playing && !STILL.matches) play(found, again);
+  }
+
+  // Plays the steps back in order: a count falls to what was kept, and a
+  // calculation goes through its records with the server's own running total.
+  // It is the finished work shown again, not progress -- a run is over in less
+  // time than this takes -- and whatever stops it leaves the real page.
+  function play(found, button) {
+    const steps = found.sections.flatMap((section) => section.steps);
+    const items = [...stepsBox.querySelectorAll(':scope > .nb-section > .nb-steps > .nb-step')];
+    const acts = items.map((item, n) => {
+      const step = steps[n];
+      const out = item.querySelector(':scope > .nb-out strong');
+      const rows = [...item.querySelectorAll(':scope > .nb-body:not([hidden]) > .nb-ledger tbody tr')];
+      const falls = step.before !== null && step.after !== null && step.before !== step.after;
+      return {
+        item, step, out, rows, falls, final: out ? out.textContent : null,
+        takes: CALC.has(step.kind) && rows.length > 1 ? Math.min(300 + rows.length * 25, 1100) : falls ? 420 : 240,
+      };
+    });
+    // However many steps there are, nobody waits long for them.
+    const speed = Math.max(1, acts.reduce((sum, act) => sum + act.takes, 0) / 5000);
+    let at = 0;
+    let began = null;
+    let frame = 0;
+
+    const finish = () => {
+      settle = () => {};
+      cancelAnimationFrame(frame);
+      stepsBox.classList.remove('playing');
+      for (const act of acts) {
+        act.item.classList.remove('done', 'now');
+        act.item.style.removeProperty('--kept');
+        for (const row of act.rows) row.classList.remove('ahead');
+        if (act.out) act.out.textContent = act.final;
+      }
+      surface.mark(null);
+      button.textContent = 'Replay';
+    };
+    const show = (act, part) => {
+      if (act.falls && act.out) {
+        const count = Math.round(act.step.before + (act.step.after - act.step.before) * part);
+        act.out.textContent = count.toLocaleString('en');
+        act.item.style.setProperty('--kept', String(count / act.step.before));
+        return;
+      }
+      if (!act.rows.length) return;
+      const upto = Math.max(1, Math.ceil(act.rows.length * part));
+      act.rows.forEach((row, n) => row.classList.toggle('ahead', n >= upto));
+      const scroll = act.rows[0].closest('.nb-scroll');
+      const last = act.rows[upto - 1];
+      scroll.scrollTop = last.offsetTop + last.offsetHeight - scroll.clientHeight;
+      const total = act.step.running ? act.step.kept?.rows[upto - 1]?.running : null;
+      if (act.out && total) act.out.textContent = total;
+    };
+    const tick = (now) => {
+      if (!stepsBox.isConnected) { finish(); return; }
+      const act = acts[at];
+      if (began === null) {
+        began = now;
+        act.item.classList.add('now');
+        surface.mark(act.step.line);
+      }
+      const part = Math.min(1, (now - began) * speed / act.takes);
+      show(act, part);
+      if (part === 1) {
+        if (act.out) act.out.textContent = act.final;
+        act.item.classList.replace('now', 'done');
+        at += 1;
+        began = null;
+      }
+      if (at === acts.length) finish(); else frame = requestAnimationFrame(tick);
+    };
+
+    settle();
+    if (!acts.length) return;
+    settle = finish;
+    button.textContent = 'Skip';
+    stepsBox.classList.add('playing');
+    frame = requestAnimationFrame(tick);
   }
 
   function workings(found) {
@@ -418,15 +520,17 @@ export async function notebookView(params) {
     const code = `${step.set && narrows && step.kind === 'choose' ? `${step.set} = ` : ''}${step.code}`;
     const said = step.worked ?? step.rule;
     return el('li', {
-      class: `nb-step ${step.kind}`, onmouseenter: () => point(true), onmouseleave: () => point(false),
+      // A step that let everything through is quieter than one that decided something.
+      class: `nb-step ${step.kind}${CALC.has(step.kind) ? ' calc' : ''}${narrows && step.before === step.after ? ' same' : ''}`,
+      onmouseenter: () => point(true), onmouseleave: () => point(false),
     },
     pressable('nb-n', `step ${number}`, String(number)),
-    el('div', { class: 'nb-line' },
-      step.line !== null
-        ? el('button', { class: 'nb-code', title: `Line ${step.line}`, onclick: () => surface.goTo(step.line) }, code)
-        : el('span', { class: 'nb-code' }, code),
-      said ? el('span', { class: 'nb-rule' }, said) : null,
-      step.worked !== null && step.rule !== null ? el('span', { class: 'nb-rule' }, step.rule) : null),
+    step.line !== null
+      ? el('button', { class: 'nb-code', title: `Line ${step.line}`, onclick: () => surface.goTo(step.line) }, code)
+      : el('span', { class: 'nb-code' }, code),
+    el('div', { class: 'nb-vals' },
+      said ? el('span', {}, said) : null,
+      step.worked !== null && step.rule !== null ? el('span', { class: 'nb-note' }, step.rule) : null),
     narrows
       ? pressable('nb-out', 'records', ...(step.before === null ? [] : [
         el('span', { class: 'faint' }, `${step.before.toLocaleString('en')} → `)]),

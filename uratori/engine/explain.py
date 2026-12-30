@@ -41,6 +41,7 @@ from ..lang.ast import (
     IndexField,
     Ladder,
     ListOf,
+    Number,
     Part,
     Pick,
     SetExpr,
@@ -713,7 +714,16 @@ class _Explainer:
                 shown = [
                     # A band's operands are thresholds already read, not nodes
                     # of this calculation, and arrive in their own units.
-                    (c.display if kind == "band" else self._shown(plan, side, c)) or "nothing"
+                    # A number written in the band is in the figure's: 45.0%, not
+                    # 0.45, beside a share.
+                    (
+                        self._shown(plan, side, c)
+                        if kind == "work"
+                        else _fmt(side.value, plan.unit)
+                        if isinstance(side, Number)
+                        else c.display
+                    )
+                    or "nothing"
                     for side, c in zip(sides, step.children, strict=True)
                 ]
                 worked = (
