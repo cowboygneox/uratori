@@ -880,3 +880,162 @@ tr.expansion li > .expansion {
 /* The statistic a reading's band judges: quietly marked, so the band column
    beside it reads as its verdict and nobody else's. */
 th.banded-stat { text-decoration: underline dotted; text-underline-offset: 3px; }
+
+/* ------------------------------------------------------------ notebook --- */
+
+/* Two panes: what is being written, and what it answers. The writing pane
+   stays put while the steps scroll, because a step names a line in it. */
+#view.wide { max-width: 118rem; }
+
+.ed-line.marked { background: rgba(217, 166, 98, 0.2); }
+
+.nb { display: grid; grid-template-columns: minmax(24rem, 6fr) minmax(0, 7fr); gap: 2rem; }
+.nb-write { position: sticky; top: 4.2rem; align-self: start; max-height: calc(100vh - 5rem); overflow-y: auto; }
+.nb-write .ed-shell { height: min(54vh, 34rem); margin: 0.75rem 0; }
+.nb-read { min-width: 0; }
+
+.nb-bar { display: flex; flex-wrap: wrap; align-items: center; gap: 0.6rem; }
+.nb-bar h2 { margin: 0; }
+.nb-bar input[type="search"] { width: 11rem; }
+.nb select {
+  background: var(--surface-2); color: var(--ink); border: 1px solid var(--line);
+  border-radius: 4px; padding: 0.3rem 0.5rem; font: inherit; font-size: 0.85rem; max-width: 17rem;
+}
+.nb-run {
+  background: var(--accent); border-color: var(--accent); color: #0c131d;
+  font-weight: 600; padding: 0.35rem 1.3rem;
+}
+.nb-run:hover:not(:disabled) { background: #a5cbe8; }
+.nb-key { font-size: 0.8rem; }
+
+.nb-uses { font-size: 0.86rem; margin: 0.5rem 0 1rem; }
+.nb-uses p { margin: 0 0 0.4rem; }
+.nb-uses ul { list-style: none; margin: 0; padding: 0; display: grid; gap: 0.3rem; }
+.nb-uses li { display: flex; align-items: baseline; gap: 0.6rem; min-width: 0; }
+.nb-uses li button { flex: none; font-size: 0.78rem; padding: 0.1rem 0.5rem; }
+.nb-uses code { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--ink-dim); }
+
+.nb-stale {
+  position: sticky; top: 3.4rem; z-index: 3; margin: 0 0 1rem; padding: 0.55rem 0.9rem;
+  background: #2b2415; color: #ecc98f; border-radius: 4px;
+}
+.nb-results.old { opacity: 0.55; }
+.nb-empty { max-width: 34rem; padding-top: 1rem; color: var(--ink-dim); }
+
+.nb-tabs { display: flex; flex-wrap: wrap; gap: 0.4rem; margin-bottom: 1rem; }
+.nb-tabs button { font-family: var(--mono); }
+.nb button[aria-pressed="true"]:not(.nb-name) { border-color: var(--accent); color: var(--accent); }
+
+.nb-diffs { display: flex; flex-wrap: wrap; gap: 0.5rem; align-items: center; margin: 0.6rem 0; font-size: 0.86rem; }
+.nb table { font-size: 0.88rem; }
+.nb th { text-transform: none; letter-spacing: normal; font-size: 0.8rem; font-weight: 500; }
+.nb th, .nb td { padding: 0.3rem 1rem 0.3rem 0.6rem; }
+.nb .num { text-align: right; white-space: nowrap; }
+.nb .strong { font-weight: 600; }
+.nb-list { max-height: 15.5rem; overflow: auto; border: 1px solid var(--line); border-radius: 4px; }
+.nb-list thead th { position: sticky; top: 0; background: var(--surface-2); }
+.nb-list tbody tr { cursor: pointer; }
+.nb-list tbody tr:hover td { background: var(--surface); }
+.nb-list tbody tr.chosen td { background: rgba(138, 184, 221, 0.14); }
+.nb-list .differs { color: var(--warm); }
+button.nb-name, td button.nb-name {
+  background: none; border: 0; padding: 0; color: inherit; font-size: inherit; text-align: left;
+}
+td button.nb-name { color: var(--accent); }
+.nb-list td button.nb-name { color: var(--ink); }
+.nb-word {
+  margin-left: 0.6rem; padding: 0.05rem 0.5rem; border-radius: 999px; font-weight: 500;
+  font-size: 0.8rem; background: var(--surface-2); color: var(--ink); white-space: nowrap;
+}
+
+/* The steps: one line each, the definition's own text on the left and what
+   it came to on the right. The number and the answer both open the working. */
+h2.nb-how strong { font-size: 2rem; line-height: 1.1; }
+h2.nb-how { text-transform: none; letter-spacing: normal; color: var(--ink); display: flex; flex-wrap: wrap; align-items: baseline; gap: 0.7rem; font-size: 1.15rem; margin: 1.3rem 0 0.4rem; }
+h2.nb-how::after { display: none; }
+.nb-section h3 {
+  display: flex; justify-content: space-between; font-size: 0.88rem; font-weight: 600;
+  margin: 0.9rem 0 0; padding: 0 0.5rem 0.2rem 0;
+}
+/* One set of columns for every step, so the eye can run down any of them:
+   what was written (quiet), what it was with the values in, what it came to. */
+.nb-steps {
+  list-style: none; margin: 0; padding: 0; border-top: 1px solid var(--line);
+  display: grid; grid-template-columns: 1.7rem fit-content(52%) minmax(0, 1fr) auto; column-gap: 0.9rem;
+}
+.nb-step {
+  display: grid; grid-template-columns: subgrid; grid-column: 1 / -1;
+  align-items: baseline; padding: 0.2rem 0.5rem 0.2rem 0; border-bottom: 1px solid var(--line);
+}
+.nb-step:hover { background: rgba(138, 184, 221, 0.05); }
+.nb-n, .nb-out { background: none; border: 0; padding: 0; font: inherit; color: inherit; }
+.nb-n { grid-column: 1; text-align: right; font-size: 0.82rem; color: var(--ink-faint); font-variant-numeric: tabular-nums; }
+button.nb-n { color: var(--accent); }
+.nb-code {
+  grid-column: 2; font-family: var(--mono); font-size: 0.8rem; color: var(--ink-dim); background: none;
+  border: 0; padding: 0; text-align: left; overflow-wrap: anywhere;
+}
+button.nb-code:hover { color: var(--warm); }
+.nb-vals { grid-column: 3; min-width: 0; font-family: var(--mono); font-size: 0.88rem; color: var(--ink); overflow-wrap: anywhere; }
+.nb-vals > span { display: block; }
+.nb-note { font-family: var(--sans, inherit); font-size: 0.82rem; color: var(--ink-dim); }
+.nb-out { grid-column: 4; text-align: right; white-space: nowrap; font-variant-numeric: tabular-nums; font-size: 0.82rem; }
+.nb-out strong { font-size: 1.1rem; font-weight: 600; color: var(--ink); }
+.nb-step.calc .nb-out strong { font-size: 1.4rem; font-weight: 700; line-height: 1.25; }
+/* A band's answer is a word; it does not need a number's size to be seen. */
+.nb-step.band .nb-out strong { font-size: 1.1rem; font-weight: 600; }
+.nb-step.same .nb-out strong { color: var(--ink-faint); font-weight: 400; }
+button.nb-out:hover strong, button.nb-n:hover { text-decoration: underline; text-underline-offset: 3px; }
+.nb-again { font-size: 0.8rem; font-weight: 400; align-self: center; }
+/* While the steps play back. Opacity, not display: nothing below moves as each
+   arrives, and a long table runs through a short window until the end. */
+.playing .nb-how strong, .playing .nb-how .nb-word, .playing .nb-section > h3 strong { opacity: 0; }
+.playing > .nb-section > .nb-steps > .nb-step { opacity: 0; position: relative; }
+.playing > .nb-section > .nb-steps > .nb-step.now, .playing > .nb-section > .nb-steps > .nb-step.done { opacity: 1; transition: opacity 120ms; }
+.playing .nb-step.now { background: rgba(138, 184, 221, 0.08); }
+.playing .nb-step.now .nb-out strong { color: var(--accent); }
+.playing .nb-step.now::after {
+  content: ''; position: absolute; left: 0; bottom: -1px; height: 2px; width: 100%;
+  background: var(--accent); transform: scaleX(var(--kept, 0)); transform-origin: right;
+}
+.playing .nb-scroll { max-height: 8.5rem; overflow: hidden; position: relative; }
+.playing tr.ahead { visibility: hidden; }
+.nb-warn { grid-column: 2 / -1; margin: 0.1rem 0; color: #ecc98f; font-size: 0.82rem; }
+.nb-body { grid-column: 2 / -1; min-width: 0; padding: 0.15rem 0 0.35rem; }
+.nb-side { margin: 0.3rem 0 0; font-size: 0.8rem; color: var(--ink-dim); }
+
+.nb-ledger .nb-scroll { overflow-x: auto; }
+.nb-ledger table, .nb-checks { width: auto; margin: 0; font-size: 0.8rem; }
+.nb-ledger th, .nb-ledger td, .nb-checks td { padding: 0.06rem 1.4rem 0.06rem 0; border-bottom: 0; line-height: 1.45; }
+.nb-ledger th { font-size: 0.76rem; color: var(--ink-faint); }
+.nb-ledger .num, .nb-ledger th { white-space: nowrap; }
+.nb-ledger tr.picked td { color: var(--accent); font-weight: 600; }
+.nb-ledger.out td:first-child a { text-decoration: line-through; color: var(--ink-dim); }
+.nb-ledger p { margin: 0.2rem 0 0; font-size: 0.8rem; }
+.nb-unset { color: var(--warm); font-style: italic; }
+.nb-checks .matched td { color: var(--ink); }
+.nb-checks .matched td:last-child { color: var(--fact); font-weight: 600; }
+.nb-checks .not-reached td, .nb-checks .failed td { color: var(--ink-faint); }
+.nb-nested > td { background: var(--surface); padding: 0.2rem 0.8rem 0.6rem; }
+
+.nb-was { font-size: 0.76rem; color: var(--ink-dim); font-weight: 400; }
+.nb-was.differs { color: var(--warm); }
+.nb-window {
+  width: 4.5rem; background: var(--surface-2); color: var(--ink); border: 1px solid var(--line);
+  border-radius: 4px; padding: 0.3rem 0.5rem; font: inherit; font-size: 0.85rem;
+}
+.nb-list td:first-child { white-space: nowrap; }
+.nb-refused { margin-bottom: 0.5rem; }
+
+@media (max-width: 68rem) {
+  .nb { grid-template-columns: minmax(0, 1fr); }
+  .nb-write { position: static; max-height: none; }
+  .nb-write .ed-shell { height: 19rem; min-height: 0; }
+}
+@media (max-width: 40rem) {
+  .nb-key { display: none; }
+  .nb-steps { grid-template-columns: 1.4rem minmax(0, 1fr) auto; column-gap: 0.6rem; }
+  .nb-out { grid-column: 3; }
+  .nb-vals { grid-column: 2 / -1; grid-row: 2; }
+  .nb-bar input[type="search"] { width: 100%; }
+}

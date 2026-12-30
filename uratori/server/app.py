@@ -48,6 +48,7 @@ from ..store.postgres import PostgresFactStore
 from ..verify import FactError
 from ..windows import WindowError, WindowSpec, expand_window_args
 from . import db
+from . import notebook as builtin_notebook
 from . import ui as builtin_ui
 from .contract import (
     Ack,
@@ -777,6 +778,7 @@ def create_app(
             await s.hub.leave(client)
 
     if resolved_ui:
+        app.include_router(builtin_notebook.router(edit=resolved_edit))
         app.include_router(builtin_ui.router(resolved_ancestors, edit=resolved_edit))
 
     return app

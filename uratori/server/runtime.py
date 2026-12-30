@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import asyncio
 import dataclasses
+import hashlib
 import logging
 from dataclasses import dataclass
 from typing import Any
@@ -271,3 +272,9 @@ async def push_pass(
         )
 
     await s.hub.serve_entries(tenant, report.moved, evaluate)
+
+
+def fingerprint(source: str) -> str:
+    """Names a source text, for the editor's edited-since-loaded check. The
+    same twelve-hex convention as declaration versions, over the raw text."""
+    return hashlib.sha256(source.encode()).hexdigest()[:12]

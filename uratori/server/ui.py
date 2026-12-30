@@ -33,7 +33,6 @@ Decisions a reader should not have to rediscover:
 
 from __future__ import annotations
 
-import hashlib
 import time
 from collections.abc import Mapping, Sequence
 from pathlib import Path
@@ -44,11 +43,12 @@ from fastapi.responses import FileResponse, RedirectResponse
 from pydantic import BaseModel, ConfigDict
 
 from ..engine.buckets import SEPARATOR, measure_of, subject_of, tail_of
+from ..engine.explain import measure_unit
 from ..engine.project import format_value
 from ..engine.serve import _citing_spaces, _label_of, serve_figure
 from ..engine.serve import availability as figure_availability
 from ..facade import DEFAULT_TRAILING
-from ..lang.ast import ByAge, ByComposite, ByField, FigureUnit, IndexBy, IndexField
+from ..lang.ast import ByAge, ByComposite, ByField, IndexBy, IndexField
 from ..lang.lex import DefinitionError, lex
 from ..lang.plan import (
     CompiledFactField,
@@ -77,6 +77,7 @@ from .runtime import (
     World,
     compile_for_teach,
     facade_for,
+    fingerprint,
     known_names,
     push_pass,
     ready,
@@ -90,10 +91,11 @@ STATIC = Path(__file__).parent / "static"
 
 _ASSETS = {
     "app.js": "text/javascript; charset=utf-8",
+    "notebook.js": "text/javascript; charset=utf-8",
     "style.css": "text/css; charset=utf-8",
 }
 """Servable files, by allowlist. A directory-walking static mount would serve
-whatever lands beside these; two known names cannot."""
+whatever lands beside these; known names cannot."""
 
 
 DeclarationKind = Literal[
@@ -910,7 +912,7 @@ def router(frame_ancestors: str, *, edit: bool = False) -> APIRouter:
         text = held.source or ""
         return SourceOut(
             source=text,
-            fingerprint=_fingerprint(text),
+            fingerprint=fingerprint(text),
             editable=edit,
             refusal=held.refusal,
             kinds=_kind_fields(held),
@@ -964,7 +966,7 @@ def router(frame_ancestors: str, *, edit: bool = False) -> APIRouter:
             if s.world is None:
                 raise HTTPException(status_code=409, detail="No schema has been declared yet")
             held = s.world
-            if body.expected != _fingerprint(held.source or ""):
+            if body.expected != fingerprint(held.source or ""):
                 raise HTTPException(
                     status_code=409,
                     detail=(
@@ -996,7 +998,7 @@ def router(frame_ancestors: str, *, edit: bool = False) -> APIRouter:
         await s.hub.retire_entries(known_names(library))
         return SaveOut(
             ok=True,
-            fingerprint=_fingerprint(body.source),
+            fingerprint=fingerprint(body.source),
             adoption=_ADOPTION if adopted else None,
             stale=stale,
             declarations=changes,
@@ -1803,7 +1805,7 @@ def router(frame_ancestors: str, *, edit: bool = False) -> APIRouter:
         return MeasuredPageOut(
             name=name,
             fact_kind=measure.kind,
-            unit=_measure_unit(measure),
+            unit=measure_unit(measure),
             records=measured_rows,
             more=more,
             total=total,
@@ -2047,17 +2049,6 @@ def _not_a_measure(library: Library, name: str) -> str:
     )
 
 
-def _measure_unit(measure: CompiledMeasure) -> FigureUnit:
-    """What a measurement *is*, for the renderer: a duration measure produces
-    seconds, a moment measure epoch milliseconds, and a field measure carries
-    its declared unit (a bare field is a count)."""
-    if measure.shape == "duration":
-        return "duration"
-    if measure.shape == "moment":
-        return "moment"
-    return measure.unit or "count"
-
-
 def _measured_display(
     measure: CompiledMeasure,
     record: Mapping[str, Any],
@@ -2068,7 +2059,7 @@ def _measured_display(
     held = measure_of(measure, record, at_ms)
     if held is None:
         return None
-    return format_value(held, _measure_unit(measure))
+    return format_value(held, measure_unit(measure))
 
 
 def _cited_row(stored: Any, unit: Any) -> CitedRowOut:
@@ -2448,12 +2439,6 @@ def _within_reason(source: str) -> None:
                 "taught through PUT /definitions."
             ),
         )
-
-
-def _fingerprint(source: str) -> str:
-    """Names a source text, for the editor's edited-since-loaded check. The
-    same twelve-hex convention as declaration versions, over the raw text."""
-    return hashlib.sha256(source.encode()).hexdigest()[:12]
 
 
 def _refusal_out(refusal: DefinitionError) -> RefusalOut:
