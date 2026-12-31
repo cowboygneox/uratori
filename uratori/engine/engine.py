@@ -910,12 +910,11 @@ class Engine:
         - **A dimensioned figure takes its subjects from the index, never from a
           cross product.** Crossing every person with every source would write a
           nought against connections that categorically cannot hold the record.
-          The consequence is that a pair reads nought once it has *ever*
-          appeared and is absent until then. The index alone cannot say that:
-          it forgets a pair when its last record leaves, so the pairs already
-          answered for are asked too. Without them a full pass never revisits
-          an emptied pair, and it goes on reporting the records it used to
-          have.
+          So a pair is here while a record is in it and goes with the last
+          one, as a day or a month does. Kept as a nought it was an answer
+          that depended on where records used to be: `courier.limit -
+          count(*)` left a whole limit behind at every depot a courier had
+          ever had an order at, and a total over them added it up.
         - **A rollup has no index at all**, so its subjects are the roster
           unioned with whatever its parts are stored under.
         """
@@ -929,9 +928,7 @@ class Engine:
             alive = await self._roster(tenant, plan.scope)
             dimension = await self._roster(tenant, plan.across)
             out: list[str] = []
-            pairs = set(await self._store.bucket_keys(tenant, plan.scope_index))
-            pairs |= set(await self._store.subjects(tenant, plan.name, plan.version))
-            for key in pairs:
+            for key in await self._store.bucket_keys(tenant, plan.scope_index):
                 base, _, tail = key.partition(SEPARATOR)
                 if base in alive and tail in dimension:
                     out.append(key)

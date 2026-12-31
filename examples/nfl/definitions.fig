@@ -456,7 +456,7 @@ figure nfl_player.scrimmage_yards:
 
 # Touchdowns this player accounted for -- thrown or scored -- split by
 # opponent: one value per (player, franchise) pair, career-deep. A pair
-# exists once it has ever appeared; nobody gets a nought against a team
+# exists while there is a game in it; nobody gets a nought against a team
 # they never faced. A touchdown pass is credited to its thrower and its
 # catcher alike, which is how the league talks about production.
 figure nfl_player.tds_versus:

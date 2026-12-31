@@ -707,9 +707,11 @@ record and a name of its own; without it every row would be headed by a raw id.
 It must have a name field, and may not be the figure's own kind. A `group by`
 takes the subject and one more thing, which is a time or a kind and never both.
 
-**A pair exists once a record has.** Crossing every person with every source
-would write a nought against pairs that cannot hold a record. So a pair reads a
-real `0` once it has *ever* appeared, and is absent until then.
+**A pair exists while a record is in it.** Crossing every person with every
+source would write a nought against pairs that cannot hold a record. So a pair
+appears with its first record and goes with its last, as a day or a month does.
+What `where` leaves out still counts as being there: a person whose records from
+one source are all closed has a real `0` open ones from it.
 
 Because `@` joins the two halves of a key, a record of a kind that figures are
 about may not have `@` in its key: the write is refused, naming the record. A

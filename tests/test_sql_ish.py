@@ -275,7 +275,7 @@ async def test_a_query_answers_what_it_says_through_every_edit(seed: int) -> Non
         stored = {(k[1].split(".")[1], k[3]): v.value for k, v in store._values.items()}
         right = _expected(list(held["order"].values()), held["courier"], held["depot"], now)
         # A row that says nothing or counts nothing, and no row, are one answer
-        # here: a pair keeps its row once it has appeared.
+        # here: `_expected` lists only what has a record in it.
         differ = {
             key: (stored.get(key), right.get(key))
             for key in stored.keys() | right.keys()

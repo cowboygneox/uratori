@@ -317,6 +317,23 @@ figure courier.all_depots:
     display "x"
     select sum(courier.by_depot)
 
+# Parts that say something with nothing in them, added up: a whole limit for a
+# depot nothing is at would be one too many.
+figure courier.room_everywhere:
+    display "x"
+    select sum(courier.room_there)
+
+# Arithmetic over one split figure, and that added up.
+figure courier.room_and_one:
+    display "x"
+    unit count
+    select courier.room_there + 1
+
+# See above.
+figure courier.rooms_and_ones:
+    display "x"
+    select sum(courier.room_and_one)
+
 # One value a day.
 figure courier.daily:
     display "x"
@@ -838,28 +855,11 @@ async def check(
         )
         after = await world.stored()
 
-        # One: from nothing, the same answers and the same filing. A pair
-        # keeps its row once it has ever appeared, which a new store cannot
-        # know, so a pair no record is filed under any more is the one thing
-        # left out. (Its value is still held to the fourth thing below.)
+        # One: from nothing, the same answers and the same filing. Nothing is
+        # left out: an answer may not depend on what was here before.
         new = MemoryEngineStore()
         await world.over(new).execute(world.tenant, full=True, at_ms=world.now)
-        fresh = await world.stored(new)
-        filed = {
-            (plan.name, key)
-            for plan in world.library.figures
-            if plan.across is not None and plan.scope_index is not None
-            for key in await new.bucket_keys(world.tenant, plan.scope_index)
-        }
-        for plan in world.library.figures:
-            # One over figures alone has the pairs they have, and is listed
-            # after every one of them.
-            if plan.across is not None and plan.scope_index is None:
-                filed |= {(plan.name, key) for name, key in filed if name in plan.reads}
-        pairs = {plan.name for plan in world.library.figures if plan.across is not None}
-        updated = {k: v for k, v in after.items() if k[0] not in pairs or k in filed}
-        wrong = differing(updated, fresh)
-        wrong = {k: v for k, v in wrong.items() if not _only_empty_parts(world.library, k, v)}
+        wrong = differing(after, await world.stored(new))
         assert not wrong, f"{edits}: (updated, from nothing) {wrong}"
         assert not differing(await world.filed(world.store), await world.filed(new)), edits
 
@@ -893,13 +893,6 @@ async def check(
         again = await world.engine.execute(world.tenant, full=True, at_ms=world.now)
         assert not again.changes, f"{edits}: a full pass then moved {again.changes}"
         assert not differing(after, await world.stored()), edits
-
-
-def _only_empty_parts(library: Library, key: tuple[str, str], rows: tuple[Any, Any]) -> bool:
-    """A total over pairs cites its parts, so it cites the empty ones too."""
-    plan = library.figure(key[0])
-    assert plan is not None
-    return bool(plan.combines) and None not in rows and rows[0][0] == rows[1][0]
 
 
 @pytest.fixture(autouse=True)
@@ -1328,15 +1321,28 @@ async def test_a_part_that_arrives_late_reaches_the_total_already_there() -> Non
     assert board.value("courier.all_depots") == {"c1": 1.0}
 
 
-async def test_a_full_pass_empties_a_pair_whose_last_record_left() -> None:
+@pytest.mark.parametrize("full", [True, False])
+async def test_a_pair_leaves_with_its_last_record(full: bool) -> None:
     board = Board()
     await board.write("courier", "c1", name="Aki")
     await board.write("depot", "d1", name="North")
     await board.write("order", "o1", ref="A", courier="c1", status="open", depot="d1")
     assert board.value("courier.by_depot") == {"c1@d1": 1.0}
-    await board.write("order", "o1", full=True, ref="A", courier="c1", status="open", depot=None)
-    assert board.value("courier.by_depot") == {"c1@d1": 0.0}
+    await board.write("order", "o1", full=full, ref="A", courier="c1", status="open", depot=None)
+    assert board.value("courier.by_depot") == {}
     assert board.value("courier.all_depots") == {"c1": 0.0}
+
+
+async def test_a_total_does_not_remember_where_a_record_used_to_be() -> None:
+    board = Board()
+    await board.write("courier", "c1", name="Aki", limit=3)
+    for depot in ("d1", "d2"):
+        await board.write("depot", depot, name=depot)
+    for depot in ("d1", "d2"):
+        await board.write("order", "o1", ref="A", courier="c1", status="open", depot=depot)
+        assert board.value("courier.room_there") == {f"c1@{depot}": 2.0}
+        assert board.value("courier.room_everywhere") == {"c1": 2.0}
+        assert board.value("courier.rooms_and_ones") == {"c1": 3.0}
 
 
 async def test_a_bucket_a_source_loses_is_lost_above_it_too() -> None:
