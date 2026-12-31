@@ -23,6 +23,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass, field, replace
 from typing import Any, Literal
 
+from ..lang import written
 from ..lang.ast import (
     Arith,
     BucketAll,
@@ -343,7 +344,7 @@ def _measure_noun(name: str) -> str:
     """The measure's own name, the way a reader would ask for it: the part
     after the kind, because "no estimate" reads like an answer and "no
     work_issue.estimate" reads like a stack trace."""
-    return name.split(".", 1)[1] if "." in name else name
+    return written.measure(name)
 
 
 def _article(noun: str) -> str:
@@ -430,6 +431,9 @@ def _spine(expr: SetExpr) -> list[SetExpr]:
 
 
 def _calc_label(e: CalcExpr, ctx: _Ctx) -> str:
+    said = written.aggregate(e, ctx.plan)
+    if said is not None:
+        return said
     if isinstance(e, Count):
         return f"count({e.set})"
     if isinstance(e, ListOf):
@@ -507,9 +511,13 @@ def _set_operand_step(node: SetExpr, members: frozenset[str], ctx: _Ctx) -> Step
         )
         return Step(
             op="set-index",
-            label=_set_leaf_label(node, ctx.subject_name),
+            label=(
+                written.first(node)
+                if written.is_query(ctx.plan)
+                else _set_leaf_label(node, ctx.subject_name)
+            ),
             display=f"{len(members)} records",
-            definition=node.index,
+            definition=written.declared(node.index),
             bucket=ctx.subject if isinstance(node.bucket, BucketScope) else None,
             record_kind=kind,
             records=lines,
@@ -527,8 +535,14 @@ def _set_step(name: str, ctx: _Ctx) -> Step:
     if expr is None or isinstance(expr, SetRef):
         return Step(op="set", label=name, display=f"{len(members)} records")
 
+    query = written.is_query(ctx.plan)
     label = f"{name} = {_set_expr_label(expr, ctx.subject_name)}"
     spine = _spine(expr)
+    if query:
+        label = written.grouping(ctx.plan.scope_index or "")
+        if len(spine) > 1:
+            source, _, grouped = label.partition(" group by ")
+            label = f"{source} where {written.condition(expr)} group by {grouped}"
     children = [_set_operand_step(spine[0], _traced_set(ctx.trace, spine[0]), ctx)]
     for node in spine[1:]:
         assert isinstance(node, SetOp)
@@ -537,6 +551,10 @@ def _set_step(name: str, ctx: _Ctx) -> Step:
         removed = before - after if node.op != "union" else frozenset()
         sym = _OP_SYMBOL[node.op]
         operand_label = _set_expr_label(node.right, ctx.subject_name)
+        if query:
+            sym, operand_label = written.joining(node), written.condition(node.right)
+            if isinstance(node.right, SetOp):
+                operand_label = f"({operand_label})"
         lines, total, more = _record_lines(
             ctx,
             None,
@@ -605,7 +623,7 @@ def _step_body(e: CalcExpr, ctx: _Ctx) -> Step:
         lines, total, more = _record_lines(ctx, kind, members, displays, roles, notes)
         return Step(
             op="list", label=_calc_label(e, ctx), display=_fmt(value, unit),
-            definition=e.measure, record_kind=kind, records=lines, records_total=total,
+            definition=written.declared(e.measure), record_kind=kind, records=lines, records_total=total,
             records_more=more, children=(_set_step(e.set, ctx),),
         )
 
@@ -647,7 +665,7 @@ def _step_body(e: CalcExpr, ctx: _Ctx) -> Step:
         note = " ".join(x for x in (summary, cap_note) if x)
         return Step(
             op="sum-measure", label=_calc_label(e, ctx), display=_fmt(value, unit), note=note,
-            definition=e.measure, record_kind=kind, records=lines, records_total=total,
+            definition=written.declared(e.measure), record_kind=kind, records=lines, records_total=total,
             records_more=more, children=(_set_step(e.set, ctx),),
         )
 
@@ -698,7 +716,7 @@ def _step_body(e: CalcExpr, ctx: _Ctx) -> Step:
         lines, total, more = _record_lines(ctx, kind, members, displays, roles, {})
         return Step(
             op="extreme", label=_calc_label(e, ctx), display=_fmt(value, unit), note=note,
-            definition=e.measure, record_kind=kind, records=lines, records_total=total,
+            definition=written.declared(e.measure), record_kind=kind, records=lines, records_total=total,
             records_more=more, children=(_set_step(e.set, ctx),),
         )
 
@@ -726,7 +744,7 @@ def _step_body(e: CalcExpr, ctx: _Ctx) -> Step:
         lines, total, more = _record_lines(ctx, kind, members, displays, roles, {})
         return Step(
             op="stat", label=_calc_label(e, ctx), display=_fmt(value, unit), note=note,
-            definition=e.measure, record_kind=kind, records=lines, records_total=total,
+            definition=written.declared(e.measure), record_kind=kind, records=lines, records_total=total,
             records_more=more, children=(_set_step(e.set, ctx),),
         )
 

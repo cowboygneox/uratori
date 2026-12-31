@@ -67,6 +67,8 @@ class _Bare:
     """Names in a projection stand for themselves; `_code` asks a plan."""
 
     combines: Mapping[str, Any] = {}
+    sets: Mapping[str, Any] = {}
+    scope_index: str | None = None
 
 
 def _written(e: Any) -> str:

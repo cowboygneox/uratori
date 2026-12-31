@@ -1252,6 +1252,82 @@ class NamedSet:
 
 
 @dataclass(frozen=True)
+class Agg:
+    """`count(*)`, `sum(points_for)`, `list(kickoff - previous_kickoff)`: one
+    number, or one list, from the records a query kept.
+
+    Written by the parser and gone before the checker: `lower` turns it into
+    one of the reads above, which it can do only once the `from` is known. Not
+    in `CalcExpr`, so that nothing past `lower` has to say what it would do
+    with one.
+    """
+
+    fn: Literal[
+        "count", "sum", "list", "mean", "median", "worst", "latest", "earliest", "spread"
+    ]
+    field: str | None = None
+    """A field of the record, or another figure. `None` for `count(*)`."""
+
+    minus: str | None = None
+    """The earlier moment, where what is read is the time between two."""
+
+    line: int = 0
+
+
+@dataclass(frozen=True)
+class Named:
+    """A bare word in a `where`: a declared filter, or a yes-or-no field."""
+
+    name: str
+    line: int = 0
+
+
+@dataclass(frozen=True)
+class Test:
+    spec: IndexBy
+    line: int = 0
+
+
+@dataclass(frozen=True)
+class And:
+    left: Cond
+    right: Cond
+    line: int = 0
+
+
+@dataclass(frozen=True)
+class Or:
+    left: Cond
+    right: Cond
+    line: int = 0
+
+
+@dataclass(frozen=True)
+class Not:
+    """Every record the condition does not hold for, a record that never says
+    included. SQL's third answer, neither yes nor no, does not exist here."""
+
+    of: Cond
+    line: int = 0
+
+
+Cond: TypeAlias = Named | Test | And | Or | Not
+
+
+@dataclass(frozen=True)
+class Query:
+    """`from`, `where` and `group by`. The `select` is the figure's `calculate`."""
+
+    kind: str | None = None
+    where: Cond | None = None
+    group: tuple[IndexField, ...] = ()
+    dimension: str | None = None
+    """The kind a second, untimed part names: `season as nfl_season`."""
+
+    line: int = 0
+
+
+@dataclass(frozen=True)
 class FigureDecl:
     name: str
     doc: str
@@ -1364,6 +1440,9 @@ class FigureDecl:
       compute a second number here, which is the thing `combine` and a separate
       figure are for.
     """
+
+    query: Query | None = None
+    """How it was written, until `lower` has put it in the engine's terms."""
 
     line: int = 0
 

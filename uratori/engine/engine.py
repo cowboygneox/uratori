@@ -968,15 +968,16 @@ class Engine:
                 if subject_of(key) in roster
             )
         if plan.scope_index is None:
-            held: set[str] = set() if plan.grain is not None else set(roster)
+            keyed = plan.grain is not None or plan.across is not None
+            held: set[str] = set() if keyed else set(roster)
             for source, _ in plan.combines.values():
                 source_plan = self._library.figure(source)
                 if source_plan is None:
                     continue
                 for stored in await self._store.values(tenant, source, source_plan.version):
-                    if plan.grain is not None:
-                        # A figure built on sequenced sources is keyed by
-                        # coordinate, so its subjects are the coordinates its
+                    if keyed:
+                        # A figure built on sources split by time, or across
+                        # another kind, is keyed by coordinate, so its subjects are the coordinates its
                         # sources actually hold -- never the bare roster,
                         # which would write one row per site under a key that
                         # names no bucket. The union across sources is

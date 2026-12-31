@@ -140,16 +140,14 @@ export async function notebookView(params) {
       `figure ${kind}.my_figure:`,
       '    display "{value}"',
       '',
-      '    depends:',
-      '        mine = ',
-      '',
-      '    calculate:',
-      '        count(mine)',
+      '    select count(*)',
+      '    from ',
+      '    group by ',
       '',
     ].join('\n'));
     held.uses = [];
     drawUses();
-    surface.goTo(6, 15);
+    surface.goTo(6, 9);
   }
 
   function drawUses() {

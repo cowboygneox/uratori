@@ -2046,7 +2046,8 @@ async function activityView(params) {
 const FIG_DECLS = ['fact', 'group', 'filter', 'measure', 'figure', 'reading', 'projection', 'summarise', 'bundle'];
 const FIG_SECTIONS = {
   fact: ['name', 'url', 'one', 'many'],
-  figure: ['display', 'unit', 'depends', 'combine', 'calculate', 'band'],
+  figure: ['display', 'unit', 'select', 'from', 'where', 'group by', 'band',
+    'depends', 'combine', 'calculate'],
   reading: ['display', 'band', 'depends', 'requires', 'calculate'],
   projection: ['from', 'field', 'read', 'value', 'flag', 'omit', 'sort', 'limit'],
   summarise: ['count', 'total', 'value', 'flag'],
@@ -2057,6 +2058,7 @@ const FIG_FIELD_TYPES = ['text', 'date', 'number', 'flag'];
 const FIG_WORDS = new Set([
   ...FIG_DECLS.filter((word) => word !== 'fact'),
   ...Object.values(FIG_SECTIONS).flat(),
+  'group', 'and', 'or',
   'from', 'where', 'keyed', 'as', 'through', 'by', 'in', 'label', 'is', 'set', 'not',
   'older', 'younger', 'than', 'against', 'on', 'at', 'least', 'values', 'over',
   'when', 'then', 'otherwise', 'now', 'days', 'moment', 'ascending', 'descending',
@@ -2265,6 +2267,16 @@ export function codeSurface({ text, vocab, label, onEdit, onSave, onRun }) {
     return out;
   }
 
+  // The kind a figure's `from` names, wherever in the block it is written.
+  function queriedKind(lineNo, at) {
+    const lines = input.value.split('\n');
+    for (let n = at + 1; n < lines.length && !/^\S/.test(lines[n]); n += 1) {
+      const found = /^\s+from\s+([A-Za-z0-9_]+)/.exec(lines[n]);
+      if (found) return found[1];
+    }
+    return null;
+  }
+
   // What may be written here. Deliberately modest: it reads one line and one
   // enclosing block, offers the closed lists the parser will accept, and
   // leaves being *right* to the compiler running underneath.
@@ -2283,6 +2295,7 @@ export function codeSurface({ text, vocab, label, onEdit, onSave, onRun }) {
     const prev = (/([A-Za-z0-9_.]+)\s+$/.exec(head)
       || /([&|(=])\s*$/.exec(head) || [])[1] || null;
 
+    const clause = (/^\s+(select|where|group)\b/.exec(head) || [])[1] || null;
     let list = null;
     if (head.trim() === '' && !/^\s/.test(head + prefix) ) {
       list = FIG_DECLS.map((word) => [word, 'kw']);
@@ -2291,6 +2304,26 @@ export function codeSurface({ text, vocab, label, onEdit, onSave, onRun }) {
       if (decl.kw === 'fact') list.push(...FIG_FACT_TYPES.map((w) => [w, 'kw']));
     } else if (prev === 'through') {
       list = kindPaths();
+    } else if (decl && decl.kw === 'figure' && prev === 'from') {
+      list = Object.keys(vocab.kinds).map((kind) => [kind, 'fact']);
+    } else if (decl && decl.kw === 'figure' && clause) {
+      const from = queriedKind(lineNo, decl.at);
+      const inside = /\(\s*$/.test(head);
+      list = from ? [...fieldsOf(from), ...namesOf('figure')] : namesOf('figure');
+      if (clause === 'where' && from) {
+        list.push(...namesOf('filter').filter(([name]) => name.startsWith(`${from}.`))
+          .map(([name, kind]) => [name.slice(from.length + 1), kind]),
+        ['and', 'kw'], ['or', 'kw'], ['not', 'kw'], ['is set', 'kw'], ['is not set', 'kw'],
+        ['older than', 'kw'], ['younger than', 'kw'], ['in', 'kw']);
+      }
+      if (clause === 'select' && !inside) {
+        list = [['count(*)', 'kw'], ...['sum', 'list', 'mean', 'median', 'worst', 'latest',
+          'earliest', 'spread', 'max', 'min', 'when'].map((word) => [word, 'kw']), ...list];
+      }
+      if (clause === 'group' && !inside) {
+        list.push(...['day', 'week', 'month', 'quarter', 'hour', 'through', 'as']
+          .map((word) => [word, 'kw']));
+      }
     } else if (prev === 'where') {
       list = kindOf ? fieldsOf(kindOf) : [];
     } else if (prev === 'when') {

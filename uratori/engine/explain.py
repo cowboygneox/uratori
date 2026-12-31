@@ -21,6 +21,7 @@ from dataclasses import dataclass, field, replace
 from types import SimpleNamespace
 from typing import Any, Literal
 
+from ..lang import written
 from ..lang.ast import (
     Arith,
     BucketScope,
@@ -328,7 +329,8 @@ class _Explainer:
                 if isinstance(op.right, SetOp):
                     # A bracketed part is a set of its own, so it is worked
                     # out first and then named by what is in the brackets.
-                    await lay_out(f"({_set_code(op.right)})", op.right)
+                    said = written.condition if written.is_query(plan) else _set_code
+                    await lay_out(f"({said(op.right)})", op.right)
             held = await members(node)
             out.append(await self._first(plan, name, node, subject, held))
             for op in reversed(spine):
@@ -357,7 +359,7 @@ class _Explainer:
                 kind="choose",
                 code=node.name,
                 line=node.line or None,
-                set=name,
+                set=None if written.is_query(plan) else name,
                 after=len(held),
             )
         assert isinstance(node, SetIndex)
@@ -381,11 +383,11 @@ class _Explainer:
             left_out = await self._listing(index.kind, frozenset(everything) - held, columns)
         return Explained(
             kind="choose",
-            code=_index_code(node, index),
+            code=written.first(node) if written.is_query(plan) else _index_code(node, index),
             rule=await self._rule(index.spec, bucket, plan),
             unfiled=index.bucketed,
             line=node.line or None,
-            set=name,
+            set=None if written.is_query(plan) else name,
             record_kind=index.kind,
             before=len(everything),
             after=len(held),
@@ -433,16 +435,25 @@ class _Explainer:
             code = _set_code(operand)
             if isinstance(operand, SetOp):
                 code = f"({code})"
+        before_it = {"intersect": "&", "union": "|", "difference": "-"}[op.op]
+        if written.is_query(plan):
+            before_it = written.joining(op)
+            code = written.condition(operand)
+            if isinstance(operand, SetOp):
+                code = f"({code})"
+            elif isinstance(operand, SetIndex) and ".where(" in operand.index:
+                # Said in full already: the code is the rule.
+                rule = None
         line = operand.line or op.line or None
         gone = before - after
         added = after - before
         if op.op == "union":
             return Explained(
                 kind="add",
-                code=f"| {code}",
+                code=f"{before_it} {code}",
                 rule=rule,
                 line=line,
-                set=name,
+                set=None if written.is_query(plan) else name,
                 record_kind=kind,
                 before=len(before),
                 after=len(after),
@@ -452,9 +463,9 @@ class _Explainer:
         return Explained(
             kind="keep" if op.op == "intersect" else "drop",
             rule=rule,
-            code=f"{'&' if op.op == 'intersect' else '-'} {code}",
+            code=f"{before_it} {code}",
             line=line,
-            set=name,
+            set=None if written.is_query(plan) else name,
             record_kind=kind,
             before=len(before),
             after=len(after),
@@ -539,7 +550,7 @@ class _Explainer:
             column = e.field
         elif not isinstance(e, Count):
             measure = self.library.measures[e.measure]
-            column = e.measure.split(".", 1)[1]
+            column = written.measure(e.measure)
             if measure.shape == "duration":
                 columns = tuple(
                     c for c in (measure.later, measure.earlier) if c is not None and c != "now"
@@ -605,7 +616,7 @@ class _Explainer:
             kind="read",
             code=_code(e, plan),
             line=e.line or None,
-            set=e.set,
+            set=None if written.is_query(plan) else e.set,
             record_kind=kind,
             after=len(members),
             columns=columns,
@@ -980,6 +991,9 @@ _BINDS = {"+": 1, "-": 1, "*": 2, "/": 2}
 
 def _code(e: Any, plan: FigurePlan) -> str:
     """The expression as somebody would write it, brackets included."""
+    said = written.aggregate(e, plan)
+    if said is not None:
+        return said
     if isinstance(e, Arith):
         return _joined(e, _code(e.left, plan), _code(e.right, plan))
     if isinstance(e, Pick):

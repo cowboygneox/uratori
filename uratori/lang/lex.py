@@ -46,6 +46,15 @@ class DefinitionError(Exception):
     crash straight through the boot path it thought it had guarded."""
 
 
+class CheckError(DefinitionError):
+    """A definition that reads and does not mean anything that can be kept."""
+
+    def __init__(self, message: str, line: int) -> None:
+        super().__init__(f"line {line}: {message}")
+        self.message = message
+        self.line = line
+
+
 class SyntaxError_(DefinitionError):
     """A definition that does not lex. Named with a trailing underscore so it
     cannot be confused with the builtin, which means something else entirely."""

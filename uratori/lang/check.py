@@ -85,7 +85,8 @@ from .ast import (
     ValueDecl,
 )
 from .hash import version_of
-from .lex import DefinitionError
+from .lex import CheckError as CheckError
+from .lower import lower
 from .parse import parse
 from .plan import (
     BundleMemberPlan,
@@ -100,13 +101,6 @@ from .plan import (
     ReadingPlan,
     SummarisePlan,
 )
-
-
-class CheckError(DefinitionError):
-    def __init__(self, message: str, line: int) -> None:
-        super().__init__(f"line {line}: {message}")
-        self.message = message
-        self.line = line
 
 
 class WorldConflict(CheckError):
@@ -141,7 +135,7 @@ class _Checker:
     def __init__(self, source: str, schema: Schema) -> None:
         self._source = source
         self._schema = schema
-        self._decls: list[Decl] = list(parse(source).decls)
+        self._decls: list[Decl] = lower(list(parse(source).decls))
         self.facts: dict[str, CompiledFact] = {}
         self.indexes: dict[str, CompiledIndex] = {}
         self.measures: dict[str, CompiledMeasure] = {}
