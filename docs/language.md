@@ -417,8 +417,10 @@ a clock measure rather than by the same rule: a clock measure decays every
 second, but membership does not -- a record crosses this line once, on a
 knowable day, and until it does the answer is unchanged. The question is not
 "is this value decaying" but "how long may the crossing go unnoticed", and the
-answer is *until the next full pass*. That only holds because the threshold is
-in days; the unit is fixed precisely so the unsafe version cannot be written.
+answer is *until the first pass of the next day*: age is judged as of midnight
+UTC, and the first pass after one refiles the filter and recalculates whatever
+reads it. That only holds because the threshold is in days; the unit is fixed
+precisely so the unsafe version cannot be written.
 A record whose moment cannot be read is in **no** age bucket -- an absent
 timestamp is not evidence of age.
 

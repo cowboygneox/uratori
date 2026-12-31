@@ -13,9 +13,10 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Mapping, Sequence
+from dataclasses import dataclass, field
 from typing import Any
 
-from ..lang.ast import ByAge, Zone
+from ..lang.ast import BucketScope, ByAge, SetExpr, SetIndex, SetRef, Zone
 from ..lang.plan import CompiledIndex, FigurePlan, Library
 from ..lang.source import declaration_source
 from ..schema import Schema
@@ -34,10 +35,25 @@ from .buckets import (
     tail_of,
 )
 from .carry import CarryReachExceeded, materialise
-from .change import Change, Outcome
+from .change import Change, Moved, Outcome
 from .evaluate import Parts, Readers, evaluate, same_value
 
 log = logging.getLogger("uratori.engine")
+
+
+@dataclass
+class _Walk:
+    """What one pass still has to do, and what it has done."""
+
+    touched: dict[str, set[str]]
+    """figure -> the subjects something they read has moved for."""
+
+    whole: set[str]
+    """Figures to recompute for everybody."""
+
+    changes: list[Change] = field(default_factory=list)
+    carried: set[str] = field(default_factory=set)
+    reached: set[str] = field(default_factory=set)
 
 
 class Engine:
@@ -83,8 +99,7 @@ class Engine:
         if not lib.figures and not lib.indexes:
             return Outcome(changes=(), covered=frozenset(), reindexed=(), rebuilt=())
 
-        pending = await self._pending(tenant)
-        cold = bool(pending) or full
+        pending = {plan.name for plan in await self._pending(tenant)}
 
         # A figure notices its indexes changed because their specs are hashed
         # into its version and the stale pointer forces a cold pass. An index
@@ -139,11 +154,7 @@ class Engine:
                 # debt, cleaned by the row's tenant being removed.)
                 await self._store.drop_index(tenant, name)
 
-        changes: list[Change] = []
-        rebuilt: tuple[str, ...] = ()
-        reindexed: tuple[str, ...] = ()
-
-        if cold:
+        if pending or full:
             for plan in lib.figures:
                 await self._store.ensure_definition(
                     plan.version,
@@ -154,206 +165,75 @@ class Engine:
                     declaration_source(lib, plan.name) or "",
                     {"unit": plan.unit, "scope": plan.scope, "depth": plan.depth},
                 )
-            if full:
-                await self._reindex(tenant, now_ms=now)
-                reindexed = tuple(sorted(lib.indexes))
-            elif stale:
-                await self._reindex(tenant, only=stale, now_ms=now)
-                reindexed = tuple(sorted(stale))
-            changes.extend(await self._remove_departed(tenant))
-            only = None if full else {p.name for p in pending}
-            # A cold pass **recomputes** rather than fills gaps: the reason it is
-            # cold is that a definition or a dial moved, so the values that
-            # already exist are exactly the ones that may now be wrong.
-            changes.extend(await self._backfill(tenant, only=only))
-            rebuilt = tuple(sorted(only)) if only is not None else tuple(p.name for p in lib.figures)
-            for plan in lib.figures:
-                await self._store.set_pointer(
-                    tenant,
-                    plan.name,
-                    _pointer_for(plan),
-                )
+
+        # **What was written is filed whatever else this pass is doing.** A
+        # pass with a changed definition to build used to build it and nothing
+        # more, so the first facts after a deploy reached the figures that had
+        # changed and none of the others, for good: the next pass was told
+        # about the next facts.
+        #
+        # Before the groupings below are rebuilt, because the difference
+        # between a record's old buckets and its new ones is what says whose
+        # numbers moved, and a rebuild leaves no old half to compare.
+        touched: dict[str, set[str]] = {}
+        kinds = set(written or {}) | set(deleted or {})
+        refiled = {
+            name for name, idx in lib.indexes.items()
+            if full or name in stale or idx.kind in kinds
+        }
+        held = await self._collected(tenant, refiled)
+        if full:
+            await self._reindex(tenant, now_ms=now)
+            stale = set(lib.indexes)
         else:
             if written or deleted:
-                # Not just an optimisation of a no-op: `_apply` builds the
-                # full through-hop resolver up front, scanning every hop kind
-                # in the library, and a definition-only pass would pay those
-                # scans to apply an empty batch.
-                changes.extend(
-                    await self._apply(tenant, written or {}, deleted or {}, now_ms=now)
+                touched = await self._apply(
+                    tenant, written or {}, deleted or {}, now_ms=now
                 )
             if stale:
-                # A grouping moved with no figure pointer moving -- an index
-                # only a `from` reads arrived or changed, a stamp is missing
-                # (a retired filter reinstated), or a bucket dial moved.
-                # Rebuild it now rather than waiting for the next full pass:
-                # until it is built, every projection filtering through it
-                # serves whichever records the deltas since the deploy
-                # happened to touch. After `_apply`, deliberately -- `_apply`
-                # diffs a record's old buckets against its new ones to decide
-                # whose figures moved, and a rebuild beforehand would erase
-                # the "old" half of that comparison and silence the stream.
                 await self._reindex(tenant, only=stale, now_ms=now)
-                reindexed = tuple(sorted(stale))
-                # A wholesale rebuild is diffless -- `replace_index` cannot
-                # say whose buckets moved -- so every figure reading a
-                # rebuilt grouping recomputes outright. Without this, the
-                # deltas above were applied against the pre-rebuild rows: a
-                # reinstated filter was empty when `_apply` counted through
-                # it, and the figures it feeds would keep that narrowed
-                # count until a full pass -- the cardinal sin, permanent.
-                healed = {
-                    plan.name for plan in lib.figures if set(plan.indexes) & stale
-                }
-                # Closed over the rollups: a figure combining a healed one
-                # totals the very values the heal is about to rewrite.
-                # Figures are compiled in depth order, so one forward walk
-                # closes the set.
-                for plan in lib.figures:
-                    sources = set(plan.reads) | {
-                        src for src, _ in plan.combines.values()
-                    }
-                    if sources & healed:
-                        healed.add(plan.name)
-                if healed:
-                    changes.extend(
-                        await self._backfill(tenant, only=healed)
-                    )
-                    rebuilt = tuple(sorted(healed))
-                    changes.extend(
-                        await self._remove_departed(tenant, only=healed)
-                    )
-                # **A rebuild retires buckets as well as filling them**, and
-                # only the removal half needs saying here: the backfill above
-                # writes every coordinate the grouping now has, and a
-                # coordinate it no longer has is not in that set, so nothing
-                # above can reach the row left behind. It keeps its number,
-                # its version and its currency, and every reader believes it.
-                #
-                # Cheap to have missed: until a grouping's buckets could
-                # *depart*, this could not happen on the warm path. A merge
-                # stays in its day for ever, and a record moving between
-                # buckets went through `_apply`, which diffs the old set
-                # against the new. A wholesale rebuild is diffless, and a
-                # clipped span retires a bucket every period by design -- so
-                # without this the first column of a forward chart is last
-                # week's, permanently.
-                #
-                # Scoped to the figures the rebuild reached, and run only when
-                # there are any: this walks a figure's scope kind, and a
-                # grouping nothing reads has no rows to retire. Unscoped it
-                # turned a one-grouping rebuild into a scan per figure in the
-                # library -- fixed work no change could reach, which
-                # `test_a_change_that_reaches_nothing_serves_nothing` exists to
-                # catch and did.
-            if deleted:
-                # A departed *subject* is not a moved bucket, and the warm path
-                # is driven by bucket movement -- so without this a person
-                # deleted between reconciles keeps every value they had, and the
-                # change stream says nothing. The scan is skipped entirely when
-                # nothing was deleted, which is every ordinary sync.
-                changes.extend(await self._remove_departed(tenant))
-            if written is not None or deleted is not None:
-                # The gap sweep runs on every pass through the facts door --
-                # `is not None`, the same rule the facade's sync gate uses,
-                # so an empty scheduled batch still repairs what a crashed
-                # earlier pass may have left half-written. A definition-only
-                # pass skips it: it wrote no facts, so it can have opened no
-                # gap, and everything it invalidated was recomputed above.
-                # This moves crash repair from every pass to every facts
-                # pass; an embedding host that mutates its FactSource out of
-                # band and polls a bare run() must reconcile with `written=`
-                # or `full` -- see `Uratori.run`.
-                changes.extend(await self._recompute(tenant, {}, fill_gaps=True))
 
-        # **Extension on every pass.** The pass is the event that notices
-        # time -- the clock itself never is one, which is the whole reason a
-        # stored value may not read it. So a carried figure reaches the
-        # bucket containing *this pass's* instant here, whatever else the
-        # pass did, and a tenant that syncs daily gets a new bucket a day
-        # after it exists rather than never.
-        #
-        # After the recomputes above, deliberately: the anchors this reads
-        # are the values those just wrote, and carrying from a bucket whose
-        # own value is still stale would spread the stale number forward.
-        carried: list[str] = []
-        downstream: dict[str, set[str]] = {}
-        # The same per-pass bucket index `_recompute` keeps, for the same
-        # reason: a carry can land many buckets, and each asks which of a
-        # reader's own rows they make stale.
-        carried_buckets: dict[str, tuple[dict[str, list[str]], dict[str, list[str]]]] = {}
+        # A rebuilt grouping cannot say whose buckets moved, so everything
+        # over it is recomputed outright, and everything over that: figures
+        # are in dependency order, so one walk forward closes the set.
+        whole = {plan.name for plan in lib.figures} if full else set(pending)
         for plan in lib.figures:
-            if not plan.carried or plan.scope_index is None:
-                continue
-            # Everybody here, not only whoever has a bucket: somebody whose
-            # one change has just gone has rows to retire and no bucket left
-            # to say so.
-            alive = {row.key for row in await self._facts.of_kind(tenant, plan.scope)}
-            zone = zone_ref(lib, plan)
-            try:
-                rows = await materialise(
-                    self._store,
-                    plan,
-                    tenant,
-                    alive,
-                    at_ms=now,
-                    zones=await subject_zones(self._facts, tenant, zone),
-                    written=zone.named if zone is not None else None,
-                    trigger="pass",
-                )
-            except CarryReachExceeded as refused:  # pragma: no cover - belt
-                # `materialise` contains a reach refusal to the subject that
-                # caused it, so this is the belt: whatever gets past that must
-                # still not take every unrelated figure in the library down,
-                # write no run report and push nothing -- identically on every
-                # pass after, with no recovery short of editing the definition.
-                log.warning("%s: %s", plan.name, refused)
-                continue
-            if rows:
-                carried.append(plan.name)
-            for subject, before, after in rows:
-                changes.append(
-                    Change(
-                        figure=plan.name,
-                        subject=subject,
-                        kind="moved" if after is not None else "removed",
-                        before=before,
-                        after=after,
-                        label=await self._label(tenant, plan, subject),
-                        display=plan.display,
-                    )
-                )
-                # **A carried bucket is a part like any other, so its totals
-                # are stale the moment it lands.** The carry necessarily runs
-                # after the ordinary recomputes -- it reads the anchor values
-                # those just wrote -- so a figure reading a carried source at
-                # `:{bucket}` would otherwise see anchor-only rows and answer
-                # an absence at exactly the carried coordinates, healing on
-                # the *next* pass. That is the worst shape a bug can have:
-                # right in every test that runs twice, and wrong on every
-                # first build.
-                #
-                # **Seeded in the reader's own subject space**, through the
-                # same resolution the ordinary recompute uses. Seeded with the
-                # carried figure's own coordinate it was right for a reader
-                # sequenced in the same scope and wrong for the other two
-                # shapes: a roster-keyed reader was handed a coordinate it has
-                # no row for, and a cross-scope total was handed `s1@2026-02`
-                # for a figure whose rows are `r1@2026-02`. Both then healed at
-                # the next full reconcile -- which is this comment's own "wrong
-                # on every first build" in the one place it was still true.
-                for other in lib.figures:
-                    if plan.name not in other.reads:
-                        continue
-                    for key in await self._reader_keys(
-                        tenant, other, plan, subject, carried_buckets
-                    ):
-                        downstream.setdefault(key, set()).add(other.name)
+            if set(plan.indexes) & stale or set(plan.reads) & whole:
+                whole.add(plan.name)
+            elif _shared_kinds(lib, plan) & kinds:
+                # It counts records that are not the subject's own, so one of
+                # them moving moves everybody, and nothing filed under anybody
+                # would say so.
+                whole.add(plan.name)
 
-        if downstream:
-            # Depth order is `_recompute`'s own, so a total is never computed
-            # before the part it reads -- including a chain of them.
-            changes.extend(await self._recompute(tenant, downstream))
+        # A definition put back to what it once was finds its old rows where it
+        # left them, so what changed on the screen is not a change to a row.
+        walk = _Walk(touched=touched, whole=whole, reached=set(pending))
+        await self._recalculate(
+            tenant,
+            walk,
+            now_ms=now,
+            # `is not None`: an empty scheduled batch still repairs what a
+            # crashed pass left half-written. A definition-only pass wrote no
+            # facts, so it can have opened no gap, and one that reaches
+            # nothing should cost nothing.
+            sweep=full or written is not None or deleted is not None,
+            written=written or {},
+        )
+        # A figure over groupings holding nothing at all is served as "nothing
+        # collected", not as a nought, so the first record to arrive in one
+        # changes the answer even when it changes no number, and so does the
+        # last one to leave.
+        first_or_last = held ^ await self._collected(tenant, refiled)
+        told: set[str] = set()
+        for plan in lib.figures:
+            if set(plan.indexes) & first_or_last or set(plan.reads) & told:
+                told.add(plan.name)
+        walk.reached |= told
+
+        if pending or full:
+            for plan in lib.figures:
+                await self._store.set_pointer(tenant, plan.name, _pointer_for(plan))
 
         # `covered` is what the host re-dates evidence on, so it must name
         # the kinds this pass *read*, not the kinds the batch happened to
@@ -366,12 +246,16 @@ class Engine:
         if full:
             covered |= _kinds_read(lib)
         return Outcome(
-            changes=tuple(changes),
+            changes=tuple(walk.changes),
             covered=covered,
-            reindexed=reindexed,
-            rebuilt=rebuilt,
-            carried=tuple(sorted(carried)),
+            reindexed=tuple(sorted(stale)),
+            rebuilt=tuple(sorted(whole)),
+            carried=tuple(sorted(walk.carried)),
+            touched=frozenset(walk.reached),
         )
+
+    async def _collected(self, tenant: str, indexes: set[str]) -> set[str]:
+        return {name for name in indexes if await self._store.index_has_rows(tenant, name)}
 
     # -------------------------------------------------------------- pending --
 
@@ -508,12 +392,14 @@ class Engine:
         deleted: Mapping[str, Sequence[str]],
         *,
         now_ms: float,
-    ) -> list[Change]:
+    ) -> dict[str, set[str]]:
+        """File what was written, and say which subjects of which figures it
+        could have moved."""
         resolve, owners, calendars = await self._resolver(tenant)
         touched: dict[str, set[str]] = {}
 
         def touch(subject: str, figure: str) -> None:
-            touched.setdefault(subject, set()).add(figure)
+            touched.setdefault(figure, set()).add(subject)
 
         # Deletions first, and before any reindex: the buckets that held the key
         # are what say whose numbers move, and removing the rows first would
@@ -564,61 +450,36 @@ class Engine:
             # *fields*: a subject marked whose measure did not move costs a
             # recompute that reports nothing, and getting it wrong the other way
             # costs a stale number nobody can see.
+            #
+            # Two questions, and a figure can need both. Its subjects' **own
+            # records** are read by a bare field, and the written keys are the
+            # subjects themselves. Its **members** are read by a measure or a
+            # field over a set, and the subjects are whoever's bucket holds
+            # them. An issue that totals its children's estimates is scoped to
+            # the kind it also counts, so a child's estimate moves its
+            # parent's number: asked only the first question, it did not.
+            subjects_written = set(keys)
             for plan in self._library.figures:
-                reads_kind = any(
-                    self._library.measures[m].kind == kind for m in plan.measures
-                ) or kind in _field_kinds(plan)
-                if not reads_kind:
-                    continue
-                if kind == plan.scope:
-                    # The written record IS the subject, so the figure to
-                    # recompute is that subject's own -- it is not a *member*
-                    # of the grouping that fans the figure out, so asking
-                    # which buckets hold it would find none and the change
-                    # would be missed entirely. This is the shape a threshold
-                    # read off the subject's record has: raise a courier's
-                    # allowance and nothing about their orders moves.
-                    #
-                    # Sequenced or dimensioned, the subjects are *coordinates*
-                    # and the bare key is not one of this figure's rows.
-                    # Touched anyway it was evaluated, found no bucket, and
-                    # the arithmetic over an empty set was stored: a row
-                    # claiming the courier had room for nine more on no day at
-                    # all, reported as a movement and served with no dimension.
-                    # So it is one branch or the other, never both.
+                own, members = _field_kinds(plan)
+                members |= {self._library.measures[m].kind for m in plan.measures}
+                if kind in own:
                     if plan.grain is None and plan.across is None:
                         for key in keys:
                             touch(key, plan.name)
-                        continue
-                    # Hoisted out of the key loop: the same index scan for
-                    # every written record turned a roster sync into one full
-                    # pass over the bucket keys per subject.
-                    #
-                    # A figure built only on other figures has no grouping,
-                    # and used to be skipped before it got here: raise the
-                    # allowance under `max_orders - carrying` and the room
-                    # left kept its old number until a full pass. With no
-                    # grouping to list, its coordinates are the ones its
-                    # sources hold.
-                    subjects_written = set(keys)
-                    coordinates = (
-                        await self._store.bucket_keys(tenant, plan.scope_index)
-                        if plan.scope_index is not None
-                        else await self._scopes_of(tenant, plan)
-                    )
-                    for bucket in coordinates:
-                        if subject_of(bucket) in subjects_written:
+                    else:
+                        # Sequenced or dimensioned, the subjects are
+                        # coordinates and the bare key is not one of them.
+                        for subject in await self._scopes_of(tenant, plan):
+                            if subject_of(subject) in subjects_written:
+                                touch(subject, plan.name)
+                if kind in members and plan.scope_index is not None:
+                    for key in keys:
+                        for bucket in await self._store.buckets_holding(
+                            tenant, plan.scope_index, key
+                        ):
                             touch(bucket, plan.name)
-                    continue
-                if plan.scope_index is None:
-                    continue
-                for key in keys:
-                    for bucket in await self._store.buckets_holding(
-                        tenant, plan.scope_index, key
-                    ):
-                        touch(bucket, plan.name)
 
-        return await self._recompute(tenant, touched)
+        return touched
 
     async def _mark(
         self,
@@ -669,121 +530,187 @@ class Engine:
             for bucket in await self._store.buckets_holding(tenant, plan.scope_index, member):
                 touch(bucket, plan.name)
 
-    async def _existing(
-        self, tenant: str, plan: FigurePlan, subjects: set[str]
-    ) -> set[str]:
-        """The subjects whose own records are held, on both sides of a pair.
-
-        A group files a record under whatever it names, whether or not anybody
-        has collected that subject yet. A full pass answers for the roster and
-        nobody else, so an update that answered for a name alone would store a
-        number about somebody who is not here -- and keep it until the next
-        full pass took it away.
-        """
-        bases = {subject_of(s) for s in subjects}
-        alive = {r.key for r in await self._facts.some(tenant, plan.scope, sorted(bases))}
-        if plan.across is None:
-            return {s for s in subjects if subject_of(s) in alive}
-        tails = {tail for s in subjects if (tail := tail_of(s)) is not None}
-        dimension = {
-            r.key for r in await self._facts.some(tenant, plan.across, sorted(tails))
-        }
-        return {s for s in subjects if subject_of(s) in alive and tail_of(s) in dimension}
-
-    async def _recompute(
+    async def _recalculate(
         self,
         tenant: str,
-        touched: Mapping[str, set[str]],
+        walk: _Walk,
         *,
-        fill_gaps: bool = False,
-    ) -> list[Change]:
-        """Recompute in `depth` order so a part is never computed after its total.
+        now_ms: float,
+        sweep: bool,
+        written: Mapping[str, Sequence[str]],
+    ) -> None:
+        """Every figure that has to move, once each, parts before totals.
 
-        Declaration order is not dependency order, and on a cold build the wrong
-        order stores a nought for everybody and never revisits it.
+        **One walk, and it is the only thing that writes a figure.** There
+        were four -- what a write touched, what a cold pass rebuilt, who had
+        gone, what was carried forward -- run one after another, and each
+        moved values the ones before it had already read. A total kept the
+        share of a week that had just been retired; a word was reported as
+        true from a sum nobody had computed yet. In one walk a figure's turn
+        comes after everything it reads is final, so there is nothing for it
+        to be wrong about and nothing to go back for.
 
-        `fill_gaps` also computes every subject that should have a value and
-        has none: somebody who joined since the last sync. It is part of this
-        walk rather than one of its own because a filled gap is a movement like
-        any other -- a depot whose record arrives late gives a courier a part
-        they did not have, and the total over the parts already has a value, so
-        nothing but the part's own movement can say it is now wrong.
+        A figure's turn answers, from the same two lists -- who should have a
+        value and who has one -- everything those four asked: compute whoever
+        was touched, whoever is missing, or everybody where the figure is
+        being rebuilt; remove whoever should no longer be here. Then every
+        row that moved touches its readers, whichever of those moved it.
         """
-        changes: list[Change] = []
-        by_depth = sorted(self._library.figures, key=lambda p: p.depth)
-        pending: dict[str, set[str]] = {k: set(v) for k, v in touched.items()}
-        # One bucket listing per grouping for the whole pass, read lazily and
-        # only by the readers that need one. See `_reader_keys`.
+        lib = self._library
         held_buckets: dict[str, tuple[dict[str, list[str]], dict[str, list[str]]]] = {}
+        names: dict[str, dict[str, str]] = {}
 
-        for plan in by_depth:
-            subjects: set[str] = set()
-            for subject, figures in pending.items():
-                if plan.name in figures:
-                    subjects.add(subject)
-            if subjects:
-                subjects = await self._existing(tenant, plan, subjects)
-            if fill_gaps:
-                have = set(await self._store.subjects(tenant, plan.name, plan.version))
-                subjects |= set(await self._scopes_of(tenant, plan)) - have
-            if not subjects:
+        for plan in sorted(lib.figures, key=lambda p: p.depth):
+            touched = walk.touched.get(plan.name, set())
+            whole = plan.name in walk.whole
+            if not (touched or whole or sweep or plan.carried):
                 continue
-            # One reader context per figure per pass, not per subject. Nothing
-            # a reader serves moves while this figure's subjects recompute:
-            # buckets were rebuilt before any recompute began, facts do not
-            # move mid-pass, and depth order means every part a rollup reads
-            # was written before the rollup's turn. Per-subject rebuilding is
-            # the quadratic shape that turned a season-sized bulk load into
-            # tens of minutes -- tests/test_pass_cost.py holds the line.
-            readers = await self._readers(tenant, plan)
-            # **Which buckets the grouping still has**, fetched once per
-            # figure alongside the readers rather than once per subject, for
-            # the same reason. A sparse sequenced figure has a row exactly
-            # where its group has a bucket, so a subject recomputed here that
-            # is no longer one is a bucket that emptied -- and the row has to
-            # go rather than be recomputed to a nought. The population is what
-            # says so; the number the population produced cannot, because
-            # `count()` of nothing and a genuinely-nought bucket are the same
-            # `0.0`. Carried figures are exempt: their rows exist precisely
-            # where no record does.
-            #
-            # One built only on other figures has a row exactly where they do,
-            # so it is asked of them: they come first in this walk, and a
-            # bucket one of them lost a moment ago is already gone.
-            live: set[str] | None = None
-            if plan.grain is not None and not plan.carried:
-                live = set(
-                    await self._store.bucket_keys(tenant, plan.scope_index)
-                    if plan.scope_index is not None
-                    else await self._scopes_of(tenant, plan)
+
+            moves: list[Moved] = []
+            if touched or whole or sweep:
+                want = set(await self._scopes_of(tenant, plan))
+                have = set(await self._store.subjects(tenant, plan.name, plan.version))
+                gone = have - want
+                if plan.carried:
+                    # Its rows stand where no record does, so having no
+                    # bucket is not being gone. `materialise` decides those.
+                    here = await self._roster(tenant, plan.scope)
+                    gone = {s for s in gone if subject_of(s) not in here}
+                for subject in sorted(gone):
+                    moves += await self._drop(tenant, plan, subject)
+                todo = want if whole else (touched & want) | (want - have)
+                if todo:
+                    # One reader context per figure per pass, not per subject.
+                    # Per-subject rebuilding is the quadratic shape that
+                    # turned a season-sized bulk load into tens of minutes --
+                    # tests/test_pass_cost.py holds the line.
+                    readers = await self._readers(tenant, plan)
+                    for subject in sorted(todo):
+                        moves += await self._answer(tenant, plan, subject, readers)
+
+            if plan.carried and plan.scope_index is not None:
+                carried = await self._carry(tenant, plan, now_ms)
+                if carried:
+                    walk.carried.add(plan.name)
+                moves += carried
+
+            if written.get(plan.scope):
+                if plan.scope not in names:
+                    names[plan.scope] = await self._names(
+                        tenant, plan.scope, written[plan.scope]
+                    )
+                if await self._rename(tenant, plan, names[plan.scope]):
+                    walk.reached.add(plan.name)
+
+            for move in moves:
+                walk.reached.add(plan.name)
+                # An absence that became a stored absence is somebody new on
+                # the board and no movement: nothing was known before, and
+                # nothing is now.
+                if not same_value(move.before, move.after):
+                    walk.changes.append(
+                        Change(
+                            figure=plan.name,
+                            subject=move.subject,
+                            kind="moved" if move.stands else "removed",
+                            before=move.before,
+                            after=move.after,
+                            label=move.label,
+                            display=plan.display,
+                        )
+                    )
+                for other in lib.figures:
+                    if plan.name in _totalled(other) and _shared(other):
+                        walk.whole.add(other.name)
+                    elif plan.name in other.reads:
+                        walk.touched.setdefault(other.name, set()).update(
+                            await self._reader_keys(
+                                tenant, other, plan, move.subject, held_buckets
+                            )
+                        )
+
+    async def _drop(self, tenant: str, plan: FigurePlan, subject: str) -> list[Moved]:
+        """Somebody, or some bucket, this figure no longer answers for.
+
+        A change like any other. A departed subject that vanished silently
+        would leave a screen counting somebody who is gone, and a total
+        holding their part.
+        """
+        held = await self._store.value(tenant, plan.name, plan.version, subject)
+        await self._store.remove(tenant, plan.name, plan.version, subject)
+        if held is None:
+            return []
+        return [Moved(subject, held.value, None, held.label, stands=False)]
+
+    async def _carry(self, tenant: str, plan: FigurePlan, now_ms: float) -> list[Moved]:
+        """Bring a carried figure up to the bucket this pass runs in.
+
+        The pass is the event that notices time -- the clock itself never is
+        one, which is the whole reason a stored value may not read it -- so
+        this happens on every pass, whatever else it did, and a tenant that
+        syncs daily gets a new bucket a day after it exists rather than never.
+
+        For everybody here, not only whoever has a bucket: somebody whose one
+        change has just gone has rows to retire and no bucket left to say so.
+        """
+        zone = zone_ref(self._library, plan)
+        try:
+            return await materialise(
+                self._store,
+                plan,
+                tenant,
+                await self._roster(tenant, plan.scope),
+                at_ms=now_ms,
+                zones=await subject_zones(self._facts, tenant, zone),
+                written=zone.named if zone is not None else None,
+                trigger="pass",
+            )
+        except CarryReachExceeded as refused:  # pragma: no cover - belt
+            # `materialise` contains a reach refusal to the subject that
+            # caused it, so this is the belt: whatever gets past that must
+            # still not take every unrelated figure in the library down, write
+            # no run report and push nothing -- identically on every pass
+            # after, with no recovery short of editing the definition.
+            log.warning("%s: %s", plan.name, refused)
+            return []
+
+    async def _names(
+        self, tenant: str, kind: str, keys: Sequence[str]
+    ) -> dict[str, str]:
+        """What each of these records is called now, for a kind that has names."""
+        field = self._schema.name_fields.get(kind)
+        if field is None:
+            return {}
+        return {
+            row.key: _name_of(row.value, field, row.key)
+            for row in await self._facts.some(tenant, kind, list(keys))
+        }
+
+    async def _rename(
+        self, tenant: str, plan: FigurePlan, names: Mapping[str, str]
+    ) -> bool:
+        """Head this figure's rows with what their subjects are called now.
+
+        The name is stored beside the number and is read off a record like
+        the number is, so a record that is written has to reach it whether or
+        not the number moved. Left to the recompute, a renamed courier had two
+        names on one card until the next full pass. Not a change in the
+        stream: nobody's number did anything.
+        """
+        if not names:
+            return False
+        moved = False
+        for row in await self._store.values(tenant, plan.name, plan.version):
+            name = names.get(subject_of(row.subject))
+            if name is not None and name != row.label:
+                await self._store.save(
+                    tenant, plan.name, plan.version, row.subject, row.value, row.members, name
                 )
-            for subject in sorted(subjects):
-                change = await self._recompute_one(tenant, plan, subject, readers, live)
-                if change is None:
-                    continue
-                changes.append(change)
-                # A part that moved makes its totals stale. Keyed off the
-                # *movement* rather than the attempt, so an unchanged recompute
-                # propagates nothing.
-                #
-                # **In the reader's own subject space, not the writer's.** A
-                # roster-keyed total is one value per subject, so a moved
-                # coordinate makes the total for its *base* stale. A
-                # sequenced reader is one value per coordinate, and handing
-                # it the base asks it for a subject it does not have --
-                # `evaluate` then finds every coordinate row under that base
-                # and aborts rather than pick one, taking the whole pass with
-                # it. Both shapes existed before carried figures; only a
-                # sequenced figure reading another sequenced figure reaches
-                # the second, which `:{bucket}` is what made writable.
-                for other in self._library.figures:
-                    if plan.name not in other.reads:
-                        continue
-                    for reader_subject in await self._reader_keys(
-                        tenant, other, plan, subject, held_buckets
-                    ):
-                        pending.setdefault(reader_subject, set()).add(other.name)
-        return changes
+                moved = True
+        return moved
+
+    async def _roster(self, tenant: str, kind: str) -> set[str]:
+        return {row.key for row in await self._facts.of_kind(tenant, kind)}
 
     async def _reader_keys(
         self,
@@ -822,6 +749,32 @@ class Engine:
           so the only thing a narrower answer would buy is a second place for
           set membership to be decided.
         """
+        if writer.name in _totalled(reader):
+            # `sum(<figure> over <set>)`: the writer's subject is a *member*
+            # of the reader's set and never the reader's own subject, whatever
+            # their scopes -- an account over its campaigns, and as much an
+            # issue over the issues beneath it. Whoever holds the member, at
+            # the member's own coordinate where there is one.
+            assert reader.scope_index is not None
+            holding = await self._store.buckets_holding(
+                tenant, reader.scope_index, subject_of(subject)
+            )
+            tail = tail_of(subject)
+            found = [b for b in holding if tail is None or tail_of(b) == tail]
+            if writer.name not in _named(reader):
+                return found
+            return [*found, *await self._own_keys(tenant, reader, writer, subject, held)]
+        return await self._own_keys(tenant, reader, writer, subject, held)
+
+    async def _own_keys(
+        self,
+        tenant: str,
+        reader: FigurePlan,
+        writer: FigurePlan,
+        subject: str,
+        held: dict[str, tuple[dict[str, list[str]], dict[str, list[str]]]],
+    ) -> list[str]:
+        """The readers of a figure at their own subject, or a part of it."""
         if reader.grain is None:
             return [subject_of(subject)]
         if writer.grain is not None and reader.scope == writer.scope:
@@ -858,56 +811,23 @@ class Engine:
         tail = tail_of(subject)
         return [] if tail is None else by_tail.get(tail, [])
 
-    async def _recompute_one(
-        self,
-        tenant: str,
-        plan: FigurePlan,
-        subject: str,
-        readers: Readers,
-        live: set[str] | None = None,
-    ) -> Change | None:
+    async def _answer(
+        self, tenant: str, plan: FigurePlan, subject: str, readers: Readers
+    ) -> list[Moved]:
+        """One subject's value, stored if anything about it moved."""
         result = evaluate(plan, subject, readers)
         held = await self._store.value(tenant, plan.name, plan.version, subject)
 
-        label = await self._label(tenant, plan, subject)
-
-        # **The bucket left the grouping.** Distinct from "no member could be
-        # measured", which is a real bucket answering an honest absence: here
-        # there is nothing in the bucket at all. Only an empty *list* used to
-        # be caught, so `count()` of nothing stored the scalar `0.0` and a day
-        # that lost its last record kept a row holding a measured nought --
-        # stored, versioned and current, so every reader believed it. A window
-        # counted the day as covered, dragging its mean down and overstating
-        # its own coverage, and the change stream pushed 1 -> 0 to every
-        # screen. The sweep that catches this runs on a full pass, and a
-        # corrected timestamp arrives as an ordinary write.
-        emptied = live is not None and subject not in live
-        if plan.grain is not None and (
-            emptied or (isinstance(result.value, list) and not result.value)
-        ):
+        if plan.grain is not None and isinstance(result.value, list) and not result.value:
             # A bucket every member was gated off is a bucket nothing happened
             # in, and a time-keyed figure's subjects are the buckets something
             # happened in -- so the subject is absent, not an empty list.
-            # Removing a held value keeps that true when a record leaves; *not
-            # writing one* keeps the cold pass in agreement -- it used to store
-            # the empty list, so the next full run removed what the previous
-            # run wrote and the two reported that difference at each other for
-            # ever. Time-keyed only: a roster-scoped subject exists regardless
-            # of its population, so its empty list is a measured "none of it"
-            # and is stored like any other nought.
-            if held is None:
-                return None
-            await self._store.remove(tenant, plan.name, plan.version, subject)
-            return Change(
-                figure=plan.name,
-                subject=subject,
-                kind="removed",
-                before=held.value,
-                after=None,
-                label=label,
-                display=plan.display,
-            )
+            # Time-keyed only: a roster-scoped subject exists regardless of
+            # its population, so its empty list is a measured "none of it" and
+            # is stored like any other nought.
+            return [] if held is None else await self._drop(tenant, plan, subject)
 
+        label = await self._label(tenant, plan, subject)
         if (
             held is not None
             and same_value(held.value, result.value)
@@ -917,25 +837,20 @@ class Engine:
             # **An unchanged recompute reports nothing and writes nothing.** A
             # sync in which nothing happened filling the log is how the log stops
             # being read.
-            return None
+            return []
 
         await self._store.save(
             tenant, plan.name, plan.version, subject, result.value, result.members, label
         )
-        if held is not None and same_value(held.value, result.value):
-            # Membership or the rendered name moved and the number did not. Worth
-            # storing (the evidence changed) and not worth reporting as a
-            # movement, which is what a reader would take it for.
-            return None
-        return Change(
-            figure=plan.name,
-            subject=subject,
-            kind="moved",
-            before=held.value if held is not None else None,
-            after=result.value,
-            label=label,
-            display=plan.display,
-        )
+        return [
+            Moved(
+                subject,
+                held.value if held is not None else None,
+                result.value,
+                label,
+                stands=True,
+            )
+        ]
 
     # -------------------------------------------------------------- roster --
 
@@ -979,7 +894,7 @@ class Engine:
                     out.append(key)
             return sorted(out)
 
-        roster = [row.key for row in await self._facts.of_kind(tenant, plan.scope)]
+        roster = await self._roster(tenant, plan.scope)
         if plan.grain is not None and plan.scope_index is not None:
             # A time-keyed figure's subjects are the buckets something happened
             # in -- there is no roster of days or quarter-hours, and writing a
@@ -987,11 +902,10 @@ class Engine:
             # roster for the reason the pair case is: the index goes on holding
             # a departed person's days, and the backfill would put them back
             # immediately after the removal pass took them out.
-            live = set(roster)
             return sorted(
                 key
                 for key in await self._store.bucket_keys(tenant, plan.scope_index)
-                if key.partition(SEPARATOR)[0] in live
+                if subject_of(key) in roster
             )
         if plan.scope_index is None:
             held: set[str] = set() if plan.grain is not None else set(roster)
@@ -1030,130 +944,7 @@ class Engine:
         rows = await self._facts.some(tenant, plan.scope, [base])
         if not rows:
             return base
-        # `read_path`, not `read_values`, and load-bearing: the fallback to
-        # `base` above is what makes printing the raw id honest where a name
-        # is missing, and a name field holding `""` is missing in exactly the
-        # sense this docstring means. Swap the reader and a cleared name field
-        # returns `""` here instead of falling through, and the label renders
-        # blank instead of the id it was worth showing.
-        found = read_path(rows[0].value, field)
-        return found[0] if found else base
-
-    # --------------------------------------------------------------- departed --
-
-    async def _remove_departed(
-        self, tenant: str, only: set[str] | None = None
-    ) -> list[Change]:
-        """Delete values whose subject no longer exists, **and report each one**.
-
-        This is the half v1 lost. `remove_departed` there returned nothing, so a
-        departed subject vanished with no trace in the change stream -- which is
-        precisely why the socket could not be fed from it, and why a
-        re-read-everything step existed instead.
-
-        `only` narrows it to named figures, for the warm path's use after a
-        grouping was rebuilt: the sweep costs a scan of each figure's scope
-        kind, and a rebuild of one grouping can only orphan rows in the figures
-        that read it. Unnarrowed there, a one-grouping rebuild paid a scan per
-        figure in the library -- fixed work the change could not reach.
-        """
-        changes: list[Change] = []
-        for plan in self._library.figures:
-            if only is not None and plan.name not in only:
-                continue
-            alive = {row.key for row in await self._facts.of_kind(tenant, plan.scope)}
-            dimension = (
-                {row.key for row in await self._facts.of_kind(tenant, plan.across)}
-                if plan.across is not None
-                else None
-            )
-            # **A bucket the grouping no longer has.** A sparse sequenced
-            # figure has a row exactly where its group has a bucket, so a
-            # record that moved between buckets -- a corrected timestamp, or
-            # a subject whose calendar changed and refiled their whole history
-            # -- leaves the old row behind holding a number about a day that
-            # no longer has anything in it. Every reader believes it: the
-            # figure is stored, versioned and current.
-            #
-            # Carried figures are exempt, and that is the whole distinction
-            # between them: their rows exist precisely where no record does,
-            # and their own retirement rule is the one that governs them.
-            # A **derived** sequenced figure -- one keyed by a grain with no
-            # group of its own, built from other figures at `:{bucket}` -- has
-            # its rows exactly where its sources have theirs, so its retirement
-            # question is the same one asked of the coordinates it was built
-            # over. Without this arm the branch above simply skipped it, and a
-            # source retiring a bucket left the derived row behind holding a
-            # number about a period nothing is in: stored, versioned, current,
-            # and believed. It survived a *full* pass, because a full pass
-            # rebuilds what exists rather than removing what does not.
-            #
-            # Latent until now, and no longer: a clipped span retires a bucket
-            # every period by design, so what used to need a corrected
-            # timestamp to reproduce is now a certainty on a schedule.
-            #
-            # `_scopes_of` already answers "which coordinates should this
-            # figure have", for both shapes, and is what the backfill writes
-            # against -- so asking it here is what keeps the two halves of the
-            # same question from drifting apart.
-            buckets = (
-                set(await self._scopes_of(tenant, plan))
-                if plan.grain is not None and not plan.carried
-                else None
-            )
-            for stored in await self._store.values(tenant, plan.name, plan.version):
-                base = subject_of(stored.subject)
-                tail = stored.subject.split(SEPARATOR, 1)[1] if SEPARATOR in stored.subject else None
-                gone = base not in alive
-                if not gone and dimension is not None and tail is not None:
-                    gone = tail not in dimension
-                if not gone and buckets is not None:
-                    gone = stored.subject not in buckets
-                if not gone:
-                    continue
-                await self._store.remove(tenant, plan.name, plan.version, stored.subject)
-                changes.append(
-                    Change(
-                        figure=plan.name,
-                        subject=stored.subject,
-                        kind="removed",
-                        before=stored.value,
-                        after=None,
-                        label=stored.label,
-                        display=plan.display,
-                    )
-                )
-        return changes
-
-    # ------------------------------------------------------------- backfill --
-
-    async def _backfill(
-        self,
-        tenant: str,
-        only: set[str] | None = None,
-    ) -> list[Change]:
-        """Compute every subject outright, for a pass that cannot say what moved.
-
-        The values that already exist are recomputed too, because they are the
-        ones a moved definition has just invalidated. Filling in only what is
-        missing is the ordinary pass's job: `_recompute` with `fill_gaps`.
-        """
-        changes: list[Change] = []
-        for plan in sorted(self._library.figures, key=lambda p: p.depth):
-            if only is not None and plan.name not in only:
-                continue
-            subjects = await self._scopes_of(tenant, plan)
-            if not subjects:
-                continue
-            # Hoisted for the reason `_recompute` gives: the context is fixed
-            # for the whole of a figure's turn, and a cold pass over a
-            # season-sized tenant recomputes every subject there is.
-            readers = await self._readers(tenant, plan)
-            for subject in subjects:
-                change = await self._recompute_one(tenant, plan, subject, readers)
-                if change is not None:
-                    changes.append(change)
-        return changes
+        return _name_of(rows[0].value, field, base)
 
     # -------------------------------------------------------------- readers --
 
@@ -1207,7 +998,7 @@ class Engine:
         # A declared-field read loads its kind the same way a measure does --
         # once per figure per pass, not per subject, which is the shape
         # test_pass_cost.py holds the line on.
-        for kind in _field_kinds(plan):
+        for kind in set[str]().union(*_field_kinds(plan)):
             if kind not in records:
                 records[kind] = {
                     row.key: row.value for row in await facts.of_kind(tenant, kind)
@@ -1364,22 +1155,14 @@ async def subject_zones(
     return out
 
 
-def _field_kinds(plan: FigurePlan) -> frozenset[str]:
-    """Fact kinds a figure reads declared fields off, which its readers must
-    load. Distinct from `plan.measures` because a field read names no
-    measure -- that is the whole point of it.
+def _leaves(plan: FigurePlan) -> list[Any]:
+    """Everything the calculation reads, wherever in it the read is written."""
+    from ..lang.ast import Arith, Ladder, Pick
 
-    Both shapes count: `latest(kind.field over set)`, which reads a member's
-    record, and `kind.field` bare, which reads the subject's own.
-    """
-    from ..lang.ast import Arith, FieldPick, FieldTotal, Ladder, Pick, SubjectField
-
-    found: set[str] = set()
+    found: list[Any] = []
 
     def walk(e: Any) -> None:
-        if isinstance(e, (FieldPick, FieldTotal, SubjectField)):
-            found.add(e.kind)
-        elif isinstance(e, Ladder):
+        if isinstance(e, Ladder):
             for rung in e.rungs:
                 walk(rung.left)
                 walk(rung.then)
@@ -1389,9 +1172,87 @@ def _field_kinds(plan: FigurePlan) -> frozenset[str]:
         elif isinstance(e, (Arith, Pick)):
             walk(e.left)
             walk(e.right)
+        else:
+            found.append(e)
 
     walk(plan.calculate)
-    return frozenset(found)
+    return found
+
+
+def _field_kinds(plan: FigurePlan) -> tuple[set[str], set[str]]:
+    """Fact kinds a figure reads declared fields off: its subjects' own
+    records (`kind.field` bare), and its members' (`latest(kind.field over
+    set)`). Distinct from `plan.measures` because a field read names no
+    measure -- that is the whole point of it."""
+    from ..lang.ast import FieldPick, FieldTotal, SubjectField
+
+    leaves = _leaves(plan)
+    return (
+        {e.kind for e in leaves if isinstance(e, SubjectField)},
+        {e.kind for e in leaves if isinstance(e, (FieldPick, FieldTotal))},
+    )
+
+
+def _totalled(plan: FigurePlan) -> set[str]:
+    """The figures it adds up over a set, each read at the set's members."""
+    from ..lang.ast import FigureTotal
+
+    return {e.figure for e in _leaves(plan) if isinstance(e, FigureTotal)}
+
+
+def _named(plan: FigurePlan) -> set[str]:
+    """The figures it reads at its own subject."""
+    totals = _totalled(plan)
+    others = {
+        name
+        for e in _leaves(plan)
+        for name in (getattr(e, "figure", None), getattr(e, "name", None))
+        if name in plan.reads and type(e).__name__ != "FigureTotal"
+    }
+    return others | (set(plan.reads) - totals)
+
+
+def _shared(plan: FigurePlan) -> bool:
+    """Whether it reads a set that can hold somebody else's records.
+
+    `mine & open` is always the subject's own. `mine | open` and a bare
+    `open` -- this courier's share of every open order -- are not.
+    """
+
+    def own(expr: SetExpr) -> bool:
+        if isinstance(expr, SetIndex):
+            return isinstance(expr.bucket, BucketScope)
+        if isinstance(expr, SetRef):
+            return own(plan.sets[expr.name])
+        if expr.op == "intersect":
+            return own(expr.left) or own(expr.right)
+        return own(expr.left) and (expr.op == "difference" or own(expr.right))
+
+    read = {getattr(e, "set", None) for e in _leaves(plan)}
+    return any(not own(expr) for name, expr in plan.sets.items() if name in read)
+
+
+def _shared_kinds(lib: Library, plan: FigurePlan) -> set[str]:
+    """The kinds whose every write moves everybody this figure is about."""
+    if not _shared(plan):
+        return set()
+    _, members = _field_kinds(plan)
+    return (
+        members
+        | {lib.indexes[name].kind for name in plan.indexes}
+        | {lib.measures[name].kind for name in plan.measures}
+    )
+
+
+def _name_of(record: Mapping[str, Any], field: str, key: str) -> str:
+    """What to call a record: its name, or its id where it has none.
+
+    `read_path`, not `read_values`, and load-bearing: a name field holding
+    `""` is missing in exactly the sense that makes printing the raw id
+    honest. Swap the reader and a cleared name renders blank.
+    """
+    found = read_path(record, field)
+    return found[0] if found else key
 
 
 def _kinds_read(lib: Library) -> frozenset[str]:
@@ -1436,8 +1297,8 @@ def _index_version(index: CompiledIndex) -> str:
 def _clipped(index: CompiledIndex) -> bool:
     """Whether this grouping's membership moves with the clock.
 
-    True for a span written `excluding <grain>s gone` or
-    `carrying overdue <grain>s`, and for nothing else. An unclipped span is a
+    True for an age filter, and for a span written `excluding <grain>s gone`
+    or `carrying overdue <grain>s`, and for nothing else. An unclipped span is a
     fact about two dates on a record -- it moves when the record moves, which
     the change stream already notices. Derived from the spec rather than
     declared, so it cannot disagree with what the rule actually does: a keyword
@@ -1447,6 +1308,8 @@ def _clipped(index: CompiledIndex) -> bool:
     from ..lang.ast import ByComposite, ByField
 
     spec = index.spec
+    if isinstance(spec, ByAge):
+        return True
     if isinstance(spec, ByField):
         return spec.part.ahead_only or spec.part.overdue_to_current
     if isinstance(spec, ByComposite):

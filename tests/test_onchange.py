@@ -883,7 +883,7 @@ async def test_two_first_readers_race_benignly_and_only_one_creates_each_row() -
             store, figure, "t1", ["s1"], at_ms=later, zones={}, trigger="read"
         ),
     )
-    created = [s for s, _, _ in first] + [s for s, _, _ in second]
+    created = [row.subject for row in (*first, *second)]
     assert len(created) == len(set(created)), (
         f"a bucket was reported created twice: {sorted(created)}"
     )
@@ -1571,7 +1571,7 @@ async def test_two_readers_taking_the_same_empty_snapshot_create_each_row_once()
         "no insert ever lost, so the two readers never actually contended and "
         "the guard is untested"
     )
-    created = [s for s, _, _ in first] + [s for s, _, _ in second]
+    created = [row.subject for row in (*first, *second)]
     assert len(created) == len(set(created)), (
         f"a bucket was reported created twice: {sorted(created)}"
     )

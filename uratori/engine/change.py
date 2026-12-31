@@ -46,6 +46,21 @@ class Change:
 
 
 @dataclass(frozen=True)
+class Moved:
+    """One stored row that is not what it was: its number, its evidence, its
+    subject's name, or whether it is there at all. What a pass works in; a
+    `Change` is the part of it worth telling anybody."""
+
+    subject: str
+    before: Value
+    after: Value
+    label: str
+    stands: bool
+    """Whether there is still a row. `after` cannot say: a stored absence and
+    no row at all are both None."""
+
+
+@dataclass(frozen=True)
 class Outcome:
     """What one engine run did.
 
@@ -86,3 +101,10 @@ class Outcome:
     Appended after `reindexed` so an embedder constructing `Outcome`
     positionally keeps its meaning, exactly as `reindexed` was.
     """
+
+    touched: frozenset[str] = frozenset()
+    """Every figure with a row that is not what it was, whether or not a
+    number moved. Wider than `changes` on purpose: a renamed courier, a new
+    record behind the same count and a subject who has just arrived with
+    nothing to show all alter an answer on somebody's screen, and none of
+    them is a movement worth a line in the log."""

@@ -22,12 +22,15 @@ hold these equalities vacuously.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
+from uratori import compile_source
 from uratori.engine.engine import Engine
 from uratori.store import MemoryEngineStore, MemoryFactStore
 
 from .test_engine import LIB, TENANT, change, connection, issue, person
+from .test_recalculation import WORLD as EVERYTHING
+from .test_recalculation import source
 from .world import WORLD
 
 
@@ -148,3 +151,35 @@ async def test_a_pass_loads_its_inputs_per_figure_not_per_subject() -> None:
                 f"{got_small} for 4 people -- a reader context is being rebuilt "
                 "per subject instead of per figure"
             )
+
+
+async def _loads_of_everything(couriers: int) -> tuple[Loads, Loads]:
+    """The same question of a library using the whole language: values carried
+    forward, sequences, pairs, and totals of figures over members."""
+    facts, store = CountingFacts(), CountingStore()
+    library = compile_source(source(through=False), EVERYTHING)
+    engine = Engine(store, facts, library, EVERYTHING)
+    order = {"status": "open", "weight": 2, "placed": "2026-08-20T09:00:00+00:00"}
+    for n in range(couriers):
+        facts.put(TENANT, "courier", f"c{n}", {"name": f"Courier {n}", "limit": 3})
+        facts.put(TENANT, "order", f"o{n}", {"ref": f"o{n}", "courier": f"c{n}", **order})
+    _reset(facts, store)
+    cold = _snapshot(facts, store, len((await engine.run(TENANT, full=True)).changes))
+
+    written: dict[str, list[str]] = {"order": [], "courier": []}
+    for n in range(couriers):
+        facts.put(TENANT, "courier", f"c{n}", {"name": f"Renamed {n}", "limit": 4})
+        facts.put(TENANT, "order", f"n{n}", {"ref": f"n{n}", "courier": f"c{n}", **order})
+        written["courier"].append(f"c{n}")
+        written["order"].append(f"n{n}")
+    _reset(facts, store)
+    warm = _snapshot(facts, store, len((await engine.run(TENANT, written=written)).changes))
+    return cold, warm
+
+
+async def test_that_holds_for_every_kind_of_figure() -> None:
+    for small, large in zip(
+        await _loads_of_everything(4), await _loads_of_everything(24), strict=True
+    ):
+        assert 0 < small.changes < large.changes
+        assert replace(small, changes=0) == replace(large, changes=0)

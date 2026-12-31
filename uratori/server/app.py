@@ -338,6 +338,7 @@ def create_app(
         except FactError as refusal:
             raise HTTPException(status_code=422, detail=str(refusal)) from refusal
         async with s.lock_for(tenant):
+            full = body.full or await db.deferred(s.pool, tenant)
             # One transaction for the whole mutation: verification is the
             # first line of defence, but a value it missed (or a database
             # refusal it could not foresee) must fail the batch whole, not
@@ -359,6 +360,14 @@ def create_app(
                     written += len(changed)
                     if changed:
                         moved[kind] = changed
+                if moved or body.deletes:
+                    # Owed from the moment the facts are kept, in the same
+                    # transaction. A pass that dies after this -- the
+                    # database going away, a deploy, a caller hanging up --
+                    # leaves records no figure has heard of, and sending them
+                    # again finds nothing changed. With the debt standing,
+                    # whichever pass comes next recalculates everything.
+                    await db.mark_deferred(connection, tenant)
             if body.defer:
                 # The batch is landed and verified; the pass is the caller's
                 # to run. No results are re-served because nothing recomputed
@@ -381,7 +390,6 @@ def create_app(
                 )
                 await record_pass(s, tenant, "facts-deferred", full=False, out=out)
                 return out
-            full = body.full or await db.deferred(s.pool, tenant)
             # `serve: false` skips evaluating the full default results ONLY
             # when no firehose subscriber needs them anyway: the caller may
             # own its own delivery, but the server's socket owns its own
@@ -395,10 +403,9 @@ def create_app(
                 full=full,
                 serve=serve,
             )
-            if full:
-                # Settled after the pass actually ran: a debt cleared up
-                # front would be forgiven, not paid, if the pass died.
-                await db.clear_deferred(s.pool, tenant)
+            # Settled after the pass actually ran: a debt cleared up front
+            # would be forgiven, not paid, if the pass died.
+            await db.clear_deferred(s.pool, tenant)
             out = run_out(
                 report,
                 world,
@@ -420,9 +427,9 @@ def create_app(
         async with s.lock_for(tenant):
             full = body.full or await db.deferred(s.pool, tenant)
             serve = body.serve or s.hub.wants_everything(tenant)
+            await db.mark_deferred(s.pool, tenant)
             report = await facade.run(tenant, full=full, serve=serve)
-            if full:
-                await db.clear_deferred(s.pool, tenant)
+            await db.clear_deferred(s.pool, tenant)
             out = run_out(
                 report,
                 world,

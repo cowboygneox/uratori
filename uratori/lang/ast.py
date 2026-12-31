@@ -372,10 +372,11 @@ class ByAge:
     the answer is unchanged.
 
     So the question is not "is this value decaying" but "how long may the
-    crossing go unnoticed", and the answer is **until the next full reconcile**.
-    That holds only because the threshold is in days, which is why the unit is
-    fixed here rather than written: making it configurable would make the
-    unsafe version writable.
+    crossing go unnoticed", and the answer is **until the first pass of the next
+    day** (UTC). Age is judged as of that day's midnight, so every pass in a
+    day draws one line. That holds only because the threshold is in days, which
+    is why the unit is fixed here rather than written: making it configurable
+    would make the unsafe version writable.
 
     The threshold used to be a dial, and this was the hardest position to take
     one out of: a filter narrows records *before* anything buckets them by
