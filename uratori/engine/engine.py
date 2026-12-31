@@ -16,7 +16,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
-from ..lang.ast import BucketScope, ByAge, SetExpr, SetIndex, SetRef, Zone
+from ..lang.ast import ByAge, Zone
 from ..lang.plan import CompiledIndex, FigurePlan, Library
 from ..lang.source import declaration_source
 from ..schema import Schema
@@ -190,7 +190,6 @@ class Engine:
         # between a record's old buckets and its new ones is what says whose
         # numbers moved, and a rebuild leaves no old half to compare.
         touched: dict[str, set[str]] = {}
-        everybody: set[str] = set()
         kinds = set(written or {}) | set(deleted or {})
         refiled = {
             name for name, idx in lib.indexes.items()
@@ -202,7 +201,7 @@ class Engine:
             stale = set(lib.indexes)
         else:
             if written or deleted:
-                touched, everybody = await self._apply(
+                touched = await self._apply(
                     tenant, written or {}, deleted or {}, now_ms=now
                 )
             if stale:
@@ -211,7 +210,7 @@ class Engine:
         # A rebuilt grouping cannot say whose buckets moved, so everything
         # over it is recomputed outright, and everything over that: figures
         # are in dependency order, so one walk forward closes the set.
-        whole = {plan.name for plan in lib.figures} if full else pending | everybody
+        whole = {plan.name for plan in lib.figures} if full else set(pending)
         for plan in lib.figures:
             if set(plan.indexes) & stale or set(plan.reads) & whole:
                 whole.add(plan.name)
@@ -421,13 +420,12 @@ class Engine:
         deleted: Mapping[str, Sequence[str]],
         *,
         now_ms: float,
-    ) -> tuple[dict[str, set[str]], set[str]]:
+    ) -> dict[str, set[str]]:
         """File what was written, and say which subjects of which figures it
-        could have moved, and which figures it could have moved for everybody."""
+        could have moved. Never "everybody": a figure sees only the records its
+        subject holds, and the compiler refuses one that would see more."""
         resolve, owners, calendars = await self._resolver(tenant)
         touched: dict[str, set[str]] = {}
-        everybody: set[str] = set()
-        shared = [plan for plan in self._library.figures if _shared(plan)]
 
         def touch(subject: str, figure: str) -> None:
             touched.setdefault(figure, set()).add(subject)
@@ -438,8 +436,6 @@ class Engine:
         for kind, keys in deleted.items():
             for index in self._indexes_over(kind):
                 for key in keys:
-                    if await self._store.buckets_holding(tenant, index.name, key):
-                        everybody |= {p.name for p in shared if index.name in p.indexes}
                     await self._mark(tenant, touch, index, key, buckets=None)
                     await self._store.remove_member(tenant, index.name, key)
 
@@ -469,8 +465,6 @@ class Engine:
                         set(before[change.member]) | set(change.added) | set(change.removed)
                     )
                     await self._mark(tenant, touch, index, change.member, buckets=moved)
-                    if change.added or change.removed:
-                        everybody |= {p.name for p in shared if index.name in p.indexes}
 
             # **A written record can change a figure's value while moving no
             # bucket**, because a measure -- or a declared-field read --
@@ -513,17 +507,8 @@ class Engine:
                             tenant, plan.scope_index, key
                         ):
                             touch(bucket, plan.name)
-                if kind in members and plan in shared and plan.name not in everybody:
-                    # It reads records that are not the subject's own, so one
-                    # of them moving moves everybody, and nothing filed under
-                    # anybody says so. One in none of its sets moves nobody.
-                    for name in plan.indexes:
-                        for key in keys:
-                            if await self._store.buckets_holding(tenant, name, key):
-                                everybody.add(plan.name)
-                                break
 
-        return touched, everybody
+        return touched
 
     async def _mark(
         self,
@@ -669,9 +654,7 @@ class Engine:
                         )
                     )
                 for other in lib.figures:
-                    if plan.name in _totalled(other) and _shared(other):
-                        walk.whole.add(other.name)
-                    elif plan.name in other.reads:
+                    if plan.name in other.reads:
                         walk.touched.setdefault(other.name, set()).update(
                             await self._reader_keys(
                                 tenant, other, plan, move.subject, held_buckets
@@ -1277,26 +1260,6 @@ def _named(plan: FigurePlan) -> set[str]:
         if name in plan.reads and type(e).__name__ != "FigureTotal"
     }
     return others | (set(plan.reads) - totals)
-
-
-def _shared(plan: FigurePlan) -> bool:
-    """Whether it reads a set that can hold somebody else's records.
-
-    `mine & open` is always the subject's own. `mine | open` and a bare
-    `open` -- this courier's share of every open order -- are not.
-    """
-
-    def own(expr: SetExpr) -> bool:
-        if isinstance(expr, SetIndex):
-            return isinstance(expr.bucket, BucketScope)
-        if isinstance(expr, SetRef):
-            return own(plan.sets[expr.name])
-        if expr.op == "intersect":
-            return own(expr.left) or own(expr.right)
-        return own(expr.left) and (expr.op == "difference" or own(expr.right))
-
-    read = {getattr(e, "set", None) for e in _leaves(plan)}
-    return any(not own(expr) for name, expr in plan.sets.items() if name in read)
 
 
 def _name_of(record: Mapping[str, Any], field: str, key: str) -> str:

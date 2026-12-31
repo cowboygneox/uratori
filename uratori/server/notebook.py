@@ -426,7 +426,6 @@ class StepOut(BaseModel):
     rule: str | None
     unfiled: bool
     line: int | None
-    set: str | None
     record_kind: str | None
     before: int | None
     after: int | None
@@ -531,10 +530,8 @@ def _targets(library: Library, names: Sequence[str]) -> tuple[Target, ...]:
             kind = "projection"
         elif library.summary(name) is not None:
             kind = "summary"
-        elif name in library.measures:
-            kind = "measure"
         else:
-            kind = "group" if library.indexes[name].bucketed else "filter"
+            kind = "filter"
         out.append(Target(name, kind, name))
     return tuple(out)
 
@@ -546,8 +543,8 @@ def _reached(library: Library, targets: Sequence[Target]) -> Library:
     readings: dict[str, ReadingPlan] = {}
     projections: dict[str, ProjectPlan] = {}
     summaries: dict[str, SummarisePlan] = {}
-    indexes = {t.name for t in targets if t.kind in ("group", "filter")}
-    measures = {t.name for t in targets if t.kind == "measure"}
+    indexes = {t.name for t in targets if t.kind == "filter"}
+    measures: set[str] = set()
     todo = [t.name for t in targets]
     while todo:
         name = todo.pop()
@@ -599,7 +596,7 @@ async def _live(s: State, world: World, run: Run, target: Target, asked: Asked) 
     """The board's own answer to the same question, at the same instant and
     over the same records, or None where it has none that is current."""
     library = world.library
-    if library is None or target.kind in ("group", "filter", "measure"):
+    if library is None or target.kind == "filter":
         return None
     question = (target.id, asked.window, asked.scope)
     known = run.boards.get(question, BOARD_FOR)

@@ -19,7 +19,6 @@ from ..lang import written
 from ..lang.ast import (
     Arith,
     BucketAll,
-    BucketScope,
     Condition,
     Coord,
     Count,
@@ -30,14 +29,13 @@ from ..lang.ast import (
     Number,
     Part,
     Pick,
+    SetExpr,
     SetIndex,
-    SetOp,
-    SetRef,
     Statistic,
     SubjectField,
 )
 from ..lang.plan import FigurePlan, ProjectPlan, ReadingPlan, SummarisePlan, Value
-from .buckets import SEPARATOR, measure_of, parse_instant, resolve_span, subject_of, tail_of
+from .buckets import SEPARATOR, parse_instant, resolve_span, subject_of, tail_of
 from .engine import subject_zones, zone_ref
 from .evaluate import _band_operand, _band_word, _compare, band_of
 from .explain import (
@@ -48,13 +46,11 @@ from .explain import (
     Listing,
     Row,
     Section,
-    _cell,
     _code,
     _Explainer,
     _fmt,
     _joined,
     apart,
-    measure_unit,
 )
 from .project import ProjectedRow, _eval, holds, ordered, summarise
 from .read import Sample, delta_of, level_of, sample_over, statistics_of, threshold_of, unmet_of
@@ -595,54 +591,15 @@ class Served:
             ", ".join(f.label for f in found.flags) or None, steps,
         )
 
-    # --------------------------------------------- groups, filters, measures --
+    # ------------------------------------------------------------- a filter --
 
-    async def index(self, name: str, bucket: str) -> Explanation | None:
+    async def filter(self, name: str) -> Explanation:
         x = self.x
-        index = x.library.indexes[name]
-        held = await x.store.members(x.tenant, name, bucket if index.bucketed else "")
-        if index.bucketed and not held:
-            return None
-        node = SetIndex(name, BucketScope("subject") if index.bucketed else BucketAll())
-        step = await x._first(_stand_in("", {}), "", node, bucket, held)
-        step = replace(step, code=name, set=None)
-        rule = step.rule or name
-        title = rule if index.bucketed else "Kept"
-        return self._whole(name, bucket, title, "", f"{len(held):,} records", None, [step])
-
-    async def measure(self, name: str, key: str) -> Explanation | None:
-        x = self.x
-        measure = x.library.measures[name]
-        record = (await x.records(measure.kind)).get(key)
-        if record is None:
-            return None
-        fields = [
-            f for f in (measure.field_path, measure.moment, measure.later, measure.earlier)
-            if f is not None and f != "now"
-        ]
-        result = _fmt(measure_of(measure, record, self.asked.at_ms), measure_unit(measure))
-        steps = [
-            Explained(
-                kind="fields", code=measure.kind, line=None, record_kind=measure.kind, value_column="value",
-                kept=Listing(
-                    tuple(Row(key=key, title=f, value=_cell(record, f)) for f in fields), len(fields)
-                ),
-            )
-        ]
-        if measure.shape == "duration":
-            later = "now" if measure.clock else str(measure.later)
-            ends = [
-                _fmt(self.asked.at_ms, "moment") if f == "now" else _cell(record, f) or "nothing"
-                for f in (later, str(measure.earlier))
-            ]
-            steps.append(
-                Explained(
-                    kind="work", code=f"{later} - {measure.earlier}", line=None,
-                    worked=f"{ends[0]} - {ends[1]}", result=result,
-                )
-            )
-        title = x._title(measure.kind, record) or key
-        return self._whole(name, key, title, "", result, None, steps)
+        held = await x.store.members(x.tenant, name, "")
+        step = await x._first(_stand_in("", {}), "", SetIndex(name, BucketAll()), "", held)
+        return self._whole(
+            name, WHOLE, "Kept", "", f"{len(held):,} records", None, [replace(step, code=name)]
+        )
 
 
 def _names_in(c: Condition) -> tuple[str, ...]:
@@ -661,7 +618,7 @@ def _names_in(c: Condition) -> tuple[str, ...]:
     return tuple(out)
 
 
-def _stand_in(kind: str, sets: Mapping[str, SetIndex | SetRef | SetOp]) -> FigurePlan:
+def _stand_in(kind: str, sets: Mapping[str, SetExpr]) -> FigurePlan:
     """A figure's shape around a set that belongs to no figure, so one walker
     lays out every set in the language. `kind` is whose key a bucket is named
     by, and is empty where the definition does not say."""
@@ -672,7 +629,7 @@ def _stand_in(kind: str, sets: Mapping[str, SetIndex | SetRef | SetOp]) -> Figur
 
 async def explain_served(
     explainer: _Explainer,
-    kind: Literal["reading", "projection", "summary", "group", "filter", "measure"],
+    kind: Literal["reading", "projection", "summary", "filter"],
     name: str,
     subject: str,
     asked: Asked,
@@ -688,7 +645,5 @@ async def explain_served(
     if kind == "summary":
         summary = library.summary(name)
         return None if summary is None else await served.summary(summary)
-    if kind == "measure":
-        return await served.measure(name, subject) if name in library.measures else None
-    return await served.index(name, subject) if name in library.indexes else None
+    return await served.filter(name) if name in library.indexes else None
 

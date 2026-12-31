@@ -47,7 +47,6 @@ from ..lang.ast import (
     SetExpr,
     SetIndex,
     SetOp,
-    SetRef,
     Setting,
     Spread,
     SubjectField,
@@ -168,7 +167,6 @@ async def _resolve_prefetch(
     tenant: str,
     expr: SetExpr,
     subject: str,
-    defined: dict[str, frozenset[str]],
     bucket_cache: dict[tuple[str, str | None], frozenset[str]],
 ) -> frozenset[str]:
     """Fetches the leaf bucket membership this expression needs and answers
@@ -194,11 +192,9 @@ async def _resolve_prefetch(
                     bucket_cache[none_key] = await store.members(tenant, expr.index, "")
             return bucket_cache[none_key]
         raise AssertionError("unreachable: every Bucket is Scope or All")
-    if isinstance(expr, SetRef):
-        return defined.get(expr.name, frozenset())
     if isinstance(expr, SetOp):
-        left = await _resolve_prefetch(store, library, tenant, expr.left, subject, defined, bucket_cache)
-        right = await _resolve_prefetch(store, library, tenant, expr.right, subject, defined, bucket_cache)
+        left = await _resolve_prefetch(store, library, tenant, expr.left, subject, bucket_cache)
+        right = await _resolve_prefetch(store, library, tenant, expr.right, subject, bucket_cache)
         if expr.op == "intersect":
             return left & right
         if expr.op == "union":
@@ -206,7 +202,7 @@ async def _resolve_prefetch(
         if expr.op == "difference":
             return left - right
         raise AssertionError(f"unknown set op {expr.op}")
-    raise AssertionError("unreachable: every SetExpr is Index, Ref or Op")
+    raise AssertionError("unreachable: every SetExpr is Index or Op")
 
 
 async def _prefetch_calc(
@@ -398,26 +394,6 @@ def _record_lines(
 
 # ------------------------------------------------------------- unparser --
 
-_OP_SYMBOL = {"intersect": "&", "union": "|", "difference": "-"}
-
-
-def _set_leaf_label(expr: SetIndex, subject_name: str) -> str:
-    if isinstance(expr.bucket, BucketScope):
-        return f"{expr.index}:{{{subject_name}}}"
-    return expr.index
-
-
-def _set_expr_label(expr: SetExpr, subject_name: str) -> str:
-    if isinstance(expr, SetIndex):
-        return _set_leaf_label(expr, subject_name)
-    if isinstance(expr, SetRef):
-        return expr.name
-    if isinstance(expr, SetOp):
-        sym = _OP_SYMBOL[expr.op]
-        return f"{_set_expr_label(expr.left, subject_name)} {sym} {_set_expr_label(expr.right, subject_name)}"
-    raise AssertionError("unreachable: every SetExpr is Index, Ref or Op")
-
-
 def _spine(expr: SetExpr) -> list[SetExpr]:
     """The chain of nodes the pass actually recurses through, left first: a
     leaf, then each `SetOp` along the left spine in the order it was
@@ -431,29 +407,11 @@ def _spine(expr: SetExpr) -> list[SetExpr]:
 
 
 def _calc_label(e: CalcExpr, ctx: _Ctx) -> str:
-    said = written.aggregate(e, ctx.plan)
+    said = written.aggregate(e)
     if said is not None:
         return said
-    if isinstance(e, Count):
-        return f"count({e.set})"
-    if isinstance(e, ListOf):
-        return f"list({e.measure} over {e.set})"
     if isinstance(e, Sum):
-        if e.measure is not None:
-            return f"sum({e.measure} over {e.set})"
-        return f"sum({e.set})"
-    if isinstance(e, Extreme):
-        return f"{e.which}({e.measure} over {e.set})"
-    if isinstance(e, BucketStat):
-        return f"{e.fn}({e.measure} over {e.set})"
-    if isinstance(e, FieldTotal):
-        return f"sum({e.kind}.{e.field} over {e.set})"
-    if isinstance(e, FieldPick):
-        return f"{e.which}({e.kind}.{e.field} over {e.set})"
-    if isinstance(e, FigureTotal):
-        return f"sum({e.figure} over {e.set})"
-    if isinstance(e, Spread):
-        return f"spread({e.figure} over {e.set})"
+        return f"sum({ctx.plan.combines[e.set][0]})"
     if isinstance(e, (Part, Coord)):
         return ctx.plan.combines.get(e.name, (e.name, None))[0]
     if isinstance(e, Number):
@@ -495,8 +453,6 @@ def _kind_for_expr(expr: SetExpr | None, ctx: _Ctx) -> str | None:
         return None
     if isinstance(expr, SetIndex):
         return ctx.library.indexes[expr.index].kind
-    if isinstance(expr, SetRef):
-        return _kind_for_name(expr.name, ctx)
     return _kind_for_expr(expr.left, ctx) or _kind_for_expr(expr.right, ctx)
 
 
@@ -511,11 +467,7 @@ def _set_operand_step(node: SetExpr, members: frozenset[str], ctx: _Ctx) -> Step
         )
         return Step(
             op="set-index",
-            label=(
-                written.first(node)
-                if written.is_query(ctx.plan)
-                else _set_leaf_label(node, ctx.subject_name)
-            ),
+            label=written.first(node),
             display=f"{len(members)} records",
             definition=written.declared(node.index),
             bucket=ctx.subject if isinstance(node.bucket, BucketScope) else None,
@@ -524,37 +476,29 @@ def _set_operand_step(node: SetExpr, members: frozenset[str], ctx: _Ctx) -> Step
             records_total=total,
             records_more=more,
         )
-    if isinstance(node, SetRef):
-        return Step(op="set", label=node.name, display=f"{len(members)} records")
     raise AssertionError("unreachable: a spine's first node is a leaf")
 
 
 def _set_step(name: str, ctx: _Ctx) -> Step:
     expr = ctx.plan.sets.get(name)
     members = ctx.resolved.get(name, frozenset())
-    if expr is None or isinstance(expr, SetRef):
+    if expr is None:
         return Step(op="set", label=name, display=f"{len(members)} records")
 
-    query = written.is_query(ctx.plan)
-    label = f"{name} = {_set_expr_label(expr, ctx.subject_name)}"
     spine = _spine(expr)
-    if query:
-        label = written.grouping(ctx.plan.scope_index or "")
-        if len(spine) > 1:
-            source, _, grouped = label.partition(" group by ")
-            label = f"{source} where {written.condition(expr)} group by {grouped}"
+    label = written.grouping(ctx.plan.scope_index or "")
+    if len(spine) > 1:
+        source, _, grouped = label.partition(" group by ")
+        label = f"{source} where {written.condition(expr)} group by {grouped}"
     children = [_set_operand_step(spine[0], _traced_set(ctx.trace, spine[0]), ctx)]
     for node in spine[1:]:
         assert isinstance(node, SetOp)
         before = _traced_set(ctx.trace, node.left)
         after = _traced_set(ctx.trace, node)
         removed = before - after if node.op != "union" else frozenset()
-        sym = _OP_SYMBOL[node.op]
-        operand_label = _set_expr_label(node.right, ctx.subject_name)
-        if query:
-            sym, operand_label = written.joining(node), written.condition(node.right)
-            if isinstance(node.right, SetOp):
-                operand_label = f"({operand_label})"
+        sym, operand_label = written.joining(node), written.condition(node.right)
+        if isinstance(node.right, SetOp):
+            operand_label = f"({operand_label})"
         lines, total, more = _record_lines(
             ctx,
             None,
@@ -594,7 +538,7 @@ def _step_body(e: CalcExpr, ctx: _Ctx) -> Step:
             ctx, kind, members, {}, dict.fromkeys(members, "counted"), {}
         )
         note = (
-            f"showing {RECORD_CAP} of {total}; the whole bucket is on the group's page."
+            f"showing {RECORD_CAP} of {total}."
             if more
             else None
         )
@@ -658,7 +602,7 @@ def _step_body(e: CalcExpr, ctx: _Ctx) -> Step:
                 f"{_fmt(value, unit)}; {n - carrying} carry none and contributed nothing."
             )
         cap_note = (
-            f"showing {RECORD_CAP} of {total}; the whole bucket is on the group's page."
+            f"showing {RECORD_CAP} of {total}."
             if more
             else None
         )
@@ -1104,7 +1048,7 @@ async def build(
     bucket_cache: dict[tuple[str, str | None], frozenset[str]] = {}
     resolved: dict[str, frozenset[str]] = {}
     for name, expr in plan.sets.items():
-        resolved[name] = await _resolve_prefetch(store, library, tenant, expr, subject, resolved, bucket_cache)
+        resolved[name] = await _resolve_prefetch(store, library, tenant, expr, subject, bucket_cache)
 
     parts: dict[str, dict[str, list[tuple[str, float]]]] = {}
     records_needed: dict[str, set[str]] = {}

@@ -134,68 +134,37 @@ fact setting_change:
 
 # ---------------------------------------------------------------------------
 
-group work_issue.assigned_to from assignee_id
-
 filter work_issue.active where active == true
 
 filter work_issue.sized where estimate_seconds is set
 
-group code_change.by_author from author_id
-
-group code_change.authored_in from (author_account_id through team_person.accounts.account_id, connection_id)
-
-group code_change.merged_by_day from (author_account_id through team_person.accounts.account_id, merged_at by day in team_person.timezone)
-
 filter code_change.open where merged_at is not set
-
-group code_review_request.asked_of from reviewer_id
 
 filter code_review_request.pending where answered_at is not set
 
-group job.by_month from (site_id, finished_at by month in site.timezone)
-
-group setting_change.by_month from (site_id, set_at by month in site.timezone)
-
-# How long one change stayed open.
-measure code_change.open_seconds = merged_at - created_at
-
-# How long a review request has been waiting.
-measure code_review_request.waiting_seconds = now - requested_at
-
-# How long one job took.
-measure job.length = finished_at - started_at
-
 # The lead time this person is aiming at, day by day.
-figure team_person.lead_time_goal bucketed:
+figure team_person.lead_time_goal:
     display "{team_person} lead time target"
     unit duration
-
-    depends:
-        merged = code_change.merged_by_day:{team_person}
-
-    calculate:
-        team_person.lead_time_target
+    select team_person.lead_time_target
+    from code_change
+    group by author_account_id through team_person.accounts.account_id, day(merged_at) in team_person.timezone
 
 # How many reviews this person should have waiting at once.
 figure team_person.queue_limit:
     display "{team_person} queue limit"
     unit count
-
-    depends:
-        mine = work_issue.assigned_to:{team_person}
-
-    calculate:
-        team_person.review_queue_limit
+    select team_person.review_queue_limit
+    from work_issue
+    group by assignee_id
 
 # In progress -- how many work items this person has actively underway.
 figure team_person.wip:
     display "{team_person}'s work in progress"
-
-    depends:
-        mine = work_issue.assigned_to:{team_person} & work_issue.active
-
-    calculate:
-        count(mine)
+    select count(*)
+    from work_issue
+    where active
+    group by assignee_id
 
     band:
         when value >= team_person.wip_over then "over"
@@ -203,55 +172,40 @@ figure team_person.wip:
         otherwise "ok"
 
 # Open changes per person per source, the split the rollup adds up.
-figure team_person.open_mrs_by_source across data_connection:
+figure team_person.open_mrs_by_source:
     display "{team_person} open in {data_connection}"
-
-    depends:
-        mine = code_change.authored_in:{team_person}
-
-    calculate:
-        count(mine)
+    select count(*)
+    from code_change
+    group by author_account_id through team_person.accounts.account_id, connection_id as data_connection
 
 # How long this person's changes take to merge, month by month.
-figure team_person.time_to_merge bucketed:
+figure team_person.time_to_merge:
     display "{team_person} time to merge"
-
-    depends:
-        merged = code_change.merged_by_day:{team_person}
-
-    calculate:
-        mean(code_change.open_seconds over merged)
+    select mean(merged_at - created_at)
+    from code_change
+    group by author_account_id through team_person.accounts.account_id, day(merged_at) in team_person.timezone
 
 # Time to merge per person per day.
-figure team_person.merge_days bucketed:
+figure team_person.merge_days:
     display "{team_person} merges that day"
-
-    depends:
-        merged = code_change.merged_by_day:{team_person}
-
-    calculate:
-        list(code_change.open_seconds over merged)
+    select list(merged_at - created_at)
+    from code_change
+    group by author_account_id through team_person.accounts.account_id, day(merged_at) in team_person.timezone
 
 # How long changes take to merge, over the window.
 reading team_person.to_merge(range):
     display "{team_person} time to merge"
 
-    depends:
-        days = team_person.merge_days in range
-
-    calculate:
-        median(days)
+    select median
+    from team_person.merge_days
 
 # The monthly target in force at this site.
-figure site.target_month bucketed:
+figure site.target_month:
     display "{site} target that month"
     unit duration
-
-    depends:
-        sets = setting_change.by_month:{site}
-
-    calculate:
-        latest(setting_change.value over sets) carried forward
+    select latest(value) carried forward
+    from setting_change
+    group by site_id, month(set_at) in site.timezone
 
 # One row per work item.
 projection work_issue.item:

@@ -47,32 +47,36 @@ fact shop_order:
     courier_id as text
     delivered_at as moment
 
-group shop_order.dropped_by_day from (courier_id, delivered_at by day in shop_courier.timezone)
 
 # Deliveries per courier per day, each courier's own day.
-figure shop_courier.drops bucketed:
+figure shop_courier.drops:
     display "{shop_courier} deliveries that day"
-
-    depends:
-        done = shop_order.dropped_by_day:{shop_courier}
-
-    calculate:
-        count(done)
+    select count(*)
+    from shop_order
+    group by courier_id, day(delivered_at) in shop_courier.timezone
 
 # How many this courier delivered over the window.
 reading shop_courier.recent(range):
     display "{shop_courier} deliveries lately"
 
-    depends:
-        days = shop_courier.drops in range
-
-    calculate:
-        sum(days)
+    select sum
+    from shop_courier.drops
 '''
 
 # 2026-06-25T14:00Z: the 25th in London, already the 26th in Auckland.
 ACROSS_MIDNIGHT = "2026-06-25T14:00:00Z"
 AT = 1_782_000_000_000.0  # 2026-06-21T05:20Z -- unused as an anchor, fixed for repeatability
+
+
+def cut_on(calendar: str) -> str:
+    return f'''
+# Deliveries, on a calendar somebody got wrong.
+figure shop_courier.wrong:
+    display "x"
+    select count(*)
+    from shop_order
+    group by courier_id, day(delivered_at) in {calendar}
+'''
 
 
 def compile_world(extra: str = ""):
@@ -264,21 +268,13 @@ async def test_an_unusable_calendar_on_a_courier_with_nothing_still_serves() -> 
 
 def test_a_calendar_must_be_a_fact_kind_and_field() -> None:
     with pytest.raises(Exception) as caught:
-        compile_world(
-            '''
-group shop_order.dialled from (courier_id, delivered_at by day in tenant.timezone)
-'''
-        )
+        compile_world(cut_on("tenant.timezone"))
     assert "not a fact kind" in str(caught.value)
 
 
 def test_a_bare_name_is_refused_with_the_rewrite() -> None:
     with pytest.raises(Exception) as caught:
-        compile_world(
-            '''
-group shop_order.bare from (courier_id, delivered_at by day in timezone)
-'''
-        )
+        compile_world(cut_on("timezone"))
     assert "kind and a field" in str(caught.value)
 
 
@@ -287,12 +283,8 @@ def test_the_calendar_must_be_on_the_subjects_own_kind() -> None:
     table and every record would land in no bucket -- which reads as a board
     that has collected nothing rather than as a wrong declaration."""
     with pytest.raises(CheckError) as caught:
-        compile_world(
-            '''
-group shop_order.hopped from (courier_id through shop_courier.name, delivered_at by day in shop_order.ref)
-'''
-        )
-    assert "subject" in caught.value.message
+        compile_world(cut_on("shop_order.ref"))
+    assert "a field of shop_courier" in caught.value.message
 
 
 def test_the_calendar_must_be_the_subjects_kind_without_a_hop_too() -> None:
@@ -309,18 +301,13 @@ def test_the_calendar_must_be_the_subjects_kind_without_a_hop_too() -> None:
     with pytest.raises(CheckError) as caught:
         compile_world(
             '''
-# Orders by courier, cut on somebody else's calendar.
-group shop_order.by_wrong_day from (courier_id, delivered_at by day in shop_order.ref)
 
 # Deliveries a day, against a calendar no courier carries.
-figure shop_courier.wrong bucketed:
+figure shop_courier.wrong:
     display "x"
-
-    depends:
-        done = shop_order.by_wrong_day:{shop_courier}
-
-    calculate:
-        count(done)
+    select count(*)
+    from shop_order
+    group by courier_id, day(delivered_at) in shop_order.ref
 '''
         )
     assert "shop_courier" in caught.value.message
@@ -333,7 +320,7 @@ def test_the_calendar_is_part_of_the_groups_spec() -> None:
     must not reuse values written under the other."""
     one = compile_world().figure("shop_courier.drops")
     other = compile_source(
-        SOURCE.replace("by day in shop_courier.timezone", "by day"), WORLD
+        SOURCE.replace(" in shop_courier.timezone", ""), WORLD
     ).figure("shop_courier.drops")
     assert one is not None and other is not None
     assert one.version != other.version
@@ -353,8 +340,8 @@ def test_the_calendar_is_part_of_the_groups_spec() -> None:
 # reader can see it, and moving it forks the version.
 
 LEAGUE = SOURCE.replace(
-    "delivered_at by day in shop_courier.timezone",
-    'delivered_at by day in "Pacific/Auckland"',
+    "day(delivered_at) in shop_courier.timezone",
+    'day(delivered_at) in "Pacific/Auckland"',
 )
 
 
@@ -419,8 +406,8 @@ def test_a_written_calendar_must_name_a_real_one() -> None:
     with pytest.raises(CheckError) as caught:
         compile_source(
             SOURCE.replace(
-                "delivered_at by day in shop_courier.timezone",
-                'delivered_at by day in "PST"',
+                "day(delivered_at) in shop_courier.timezone",
+                'day(delivered_at) in "PST"',
             ),
             WORLD,
         )
@@ -468,18 +455,3 @@ async def test_the_empty_row_is_cut_on_the_calendar_the_board_agrees_on() -> Non
         "the empty row's bounds were cut somewhere no real row was"
     )
 
-
-def test_a_group_may_name_one_calendar() -> None:
-    """Two time parts, two calendars, and everything downstream reads the
-    first: `zone_ref` takes the first zoned part it finds, so a reading would
-    count back through labels the second part's buckets were never cut on.
-    Only a group nobody's figure fans out by can have two time parts at all,
-    which is exactly why it would go unnoticed."""
-    with pytest.raises(CheckError) as caught:
-        compile_world(
-            '''
-# Orders by two clocks at once.
-group shop_order.two_clocks from (courier_id, delivered_at by day in shop_courier.timezone, delivered_at by month in "Pacific/Auckland")
-'''
-        )
-    assert "one calendar" in caught.value.message

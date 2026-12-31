@@ -76,21 +76,20 @@ fact shop_courier:
 '''
 
 DEFINITIONS = '''
-group shop_order.carried_by from courier_id
 filter shop_order.open where status != "delivered"
 
 # How many orders this courier is carrying right now.
 figure shop_courier.carrying:
     display "{value} orders in hand"
-    depends:
-        mine = shop_order.carried_by:{shop_courier} & shop_order.open
-    calculate:
-        count(mine)
+    select count(*)
+    from shop_order
+    where open
+    group by courier_id
 
 # Whether a courier is over the carrying limit.
 figure shop_courier.load_band:
     display "{value}"
-    calculate:
+    select
         when shop_courier.carrying >= 3 then "over"
         otherwise "ok"
 '''
@@ -123,6 +122,18 @@ fact shop_order:
         kind as text
         at as moment
 '''
+
+
+def counted(where: str = "", by: str = "ref", select: str = "count(*)", unit: str = "") -> str:
+    """BASE with one figure over the orders."""
+    return (
+        BASE
+        + "\n# x.\nfigure shop_order.x:\n    display \"x\"\n"
+        + (f"    unit {unit}\n" if unit else "")
+        + f"    select {select}\n    from shop_order\n"
+        + (f"    where {where}\n" if where else "")
+        + f"    group by {by}\n"
+    )
 
 
 # ---------------------------------------------------------------- parsing --
@@ -176,8 +187,7 @@ def test_a_selective_rule_needs_a_moment_like_any_time_bucket() -> None:
     text field it would silently bucket nothing, so the declared world
     refuses it exactly as it refuses `by day` over a text."""
     refuses(
-        FACTS
-        + "\ngroup shop_order.odd from (courier_id, status by first monday of month)\n",
+        counted(by="ref, first monday of month(status)"),
         "needs a moment",
     )
 
@@ -343,12 +353,12 @@ def test_name_must_point_at_a_declared_text_field() -> None:
 
 
 def test_an_unknown_kind_lists_the_declared_facts() -> None:
-    refuses(BASE + "\ngroup shop_orb.by_x from x\n", "shop_orb", "shop_order")
+    refuses(counted().replace("from shop_order", "from shop_orb"), "shop_orb", "shop_order")
 
 
 def test_a_group_field_must_exist() -> None:
     refuses(
-        BASE + "\ngroup shop_order.carried_by from courier_id\n",
+        counted(by="courier_id"),
         "courier_id",
         "shop_order",
     )
@@ -360,10 +370,9 @@ def test_a_filter_field_must_exist() -> None:
 
 def test_a_through_path_must_exist_on_the_other_kind() -> None:
     refuses(
-        BASE
+        counted(by="ref through shop_courier.accounts.accountId")
         + "\n# A courier.\nfact shop_courier:\n    display_name as text\n"
-        + "    many accounts:\n        account_id as text\n"
-        + "\ngroup shop_order.carried from ref through shop_courier.accounts.accountId\n",
+        + "    many accounts:\n        account_id as text\n",
         "accountId",
     )
 
@@ -377,7 +386,7 @@ def test_an_age_filter_needs_a_moment() -> None:
 
 def test_a_time_bucket_needs_a_moment() -> None:
     refuses(
-        BASE + "\ngroup shop_order.by_day from (ref, status by day)\n",
+        counted(by="ref, day(status)"),
         "moment",
     )
 
@@ -419,30 +428,30 @@ def test_a_number_literal_is_normalised_to_its_bucket_key() -> None:
 
 def test_a_duration_measure_needs_two_moments() -> None:
     refuses(
-        BASE + "\nmeasure shop_order.span = delivered_at - ref\n",
+        counted(select="list(delivered_at - ref)"),
         "moment",
     )
 
 
 def test_a_field_measure_needs_a_number() -> None:
-    refuses(BASE + "\nmeasure shop_order.w = status in count\n", "number")
+    refuses(counted(select="sum(status)", unit="count"), "number")
 
 
 def test_a_moment_measure_needs_a_moment() -> None:
-    refuses(BASE + "\nmeasure shop_order.at = moment weight_grams\n", "moment")
+    refuses(counted(select="latest(weight_grams)"), "what makes a record the latest")
 
 
 def test_a_measure_may_not_cross_a_many() -> None:
     # read_number and read_instant answer one value; across a list they skip
     # or first-win, so the measure would be a silent nothing or a fabrication
     # for every record that carries two elements.
-    refuses(BASE + "\nmeasure shop_order.at = moment events.at\n", "several")
+    refuses(counted(select="latest(events.at)"), "several")
 
 
 def test_a_group_may_cross_a_many() -> None:
     # Bucketing flattens deliberately -- `accounts.account_id` means "any
     # account_id of any account" -- so a group over a list fans out.
-    compile_taught(BASE + "\ngroup shop_order.by_event from events.kind\n")
+    compile_taught(counted(by="events.kind"))
 
 
 def test_a_projection_field_path_must_exist_and_match() -> None:
@@ -515,12 +524,22 @@ def test_a_fully_exercised_world_compiles() -> None:
         BASE
         + COURIER_FACT
         + """
-group shop_order.by_ref from ref through shop_courier.accounts.account_id
-group shop_order.by_day from (ref, placed_at by day)
 filter shop_order.fresh where placed_at younger than 3 days
-measure shop_order.transit_seconds = delivered_at - placed_at
-measure shop_order.weight = weight_grams in count
-measure shop_order.placed = moment placed_at
+
+# Orders a courier has.
+figure shop_courier.held:
+    display "x"
+    select count(*)
+    from shop_order
+    where fresh
+    group by ref through shop_courier.accounts.account_id
+
+# How long each took, by day.
+figure shop_order.took:
+    display "x"
+    select list(delivered_at - placed_at)
+    from shop_order
+    group by ref, day(placed_at)
 
 # Orders, one row each.
 projection shop_order.item:
@@ -530,13 +549,15 @@ projection shop_order.item:
         w = weight_grams as number
         rushed = rush as flag
         who = display_name from ref through shop_courier.courier_ref as text
-    sort by key ascending
+    order by key
 """
     )
-    assert {"shop_order.by_ref", "shop_order.by_day", "shop_order.fresh"} <= set(
-        library.indexes
-    )
-    assert len(library.measures) == 3 and len(library.projections) == 1
+    assert set(library.indexes) == {
+        "shop_order.by(ref through shop_courier.accounts.account_id)",
+        "shop_order.by(ref, day(placed_at))",
+        "shop_order.fresh",
+    }
+    assert len(library.measures) == 1 and len(library.projections) == 1
 
 
 def test_a_nested_duplicate_field_is_refused() -> None:
@@ -559,18 +580,12 @@ def test_url_must_point_at_a_declared_text_field_too() -> None:
     )
 
 
-def test_across_takes_its_name_field_from_the_facts() -> None:
-    # Splitting across a kind with no name field renders raw ids; the rule
+def test_a_second_kind_takes_its_name_field_from_the_facts() -> None:
+    # Splitting by a kind with no name field renders raw ids; the rule
     # already existed against the schema and must hold against facts too.
     refuses(
-        BASE
-        + "\n# A courier.\nfact shop_courier:\n    display_name as text\n"
-        + "\n# A depot.\nfact shop_depot:\n    code as number\n"
-        + "\ngroup shop_order.per from (ref, status)\n"
-        + "\n# x.\nfigure shop_order.x across shop_depot:\n"
-        + '    display "{value}"\n'
-        + "    depends:\n        mine = shop_order.per:{shop_order}\n"
-        + "    calculate:\n        count(mine)\n",
+        counted(by="ref, status as shop_depot")
+        + "\n# A depot.\nfact shop_depot:\n    code as number\n",
         "name",
     )
 
@@ -926,7 +941,7 @@ async def test_a_live_deployment_can_adopt_facts_through_the_definitions_door(
     # A source that is broken for any other reason is refused verbatim, not
     # silently retried into a kindless world.
     broken = await service.http.put(
-        "/definitions", json={"source": SOURCE + "\ngroup shop_orb.x from y\n"}
+        "/definitions", json={"source": SOURCE + "\nfilter shop_orb.x where y is set\n"}
     )
     assert broken.status_code == 422
     assert "shop_orb" in broken.json()["detail"]

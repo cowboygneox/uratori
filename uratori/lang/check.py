@@ -29,7 +29,6 @@ from ..windows import (
 from .ast import (
     SECONDS_PER,
     Arith,
-    BucketAll,
     BucketScope,
     BucketStat,
     BundleDecl,
@@ -76,7 +75,6 @@ from .ast import (
     SetExpr,
     SetIndex,
     SetOp,
-    SetRef,
     Setting,
     Spread,
     StatisticFn,
@@ -103,6 +101,8 @@ from .plan import (
     ReadingPlan,
     SummarisePlan,
 )
+from .written import called
+from .written import measure as said
 
 
 class WorldConflict(CheckError):
@@ -344,12 +344,12 @@ class _Checker:
         for d in self._decls:
             if not isinstance(d, IndexDecl) or d.keyed_as is None:
                 continue
-            word = _decl_word(d.spec)
-            self._fact_kind(d.keyed_as, f"{word} {d.name} is keyed as", d.line)
+            what = called(d.name)
+            self._fact_kind(d.keyed_as, f"{what} is keyed as", d.line)
             held = claimed.get(d.kind)
             if held is not None and held[0] != d.keyed_as:
                 raise CheckError(
-                    f'{word} {d.name} says {d.kind} is keyed as "{d.keyed_as}", but another '
+                    f'{what} says {d.kind} is keyed as "{d.keyed_as}", but another '
                     f'declaration says "{held[0]}". A fact kind has one id space.',
                     d.line,
                 )
@@ -359,9 +359,9 @@ class _Checker:
     # -------------------------------------------------------------- index --
 
     def _index(self, d: IndexDecl) -> None:
-        word = _decl_word(d.spec)
-        self._claim(d.name, word, d.line)
-        self._fact_kind(d.kind, f"{word} {d.name} is over", d.line)
+        what = called(d.name)
+        self._claim(d.name, "filter", d.line)
+        self._fact_kind(d.kind, f"{what} is over", d.line)
 
         zoned = [p for p in _index_fields(d.spec) if p.zone is not None]
         if len(zoned) > 1:
@@ -371,7 +371,7 @@ class _Checker:
             # rather than resolved, because a window over a sequence cut two
             # ways is a span of no particular calendar.
             raise CheckError(
-                f"{word} {d.name} names one calendar per part and there is one "
+                f"{what} names one calendar per part and there is one "
                 "sequence, so it may name one calendar. Every part after the first "
                 "reads it and nothing says so.",
                 d.line,
@@ -379,29 +379,29 @@ class _Checker:
         for part in _index_fields(d.spec):
             if part.through is not None:
                 self._fact_kind(
-                    part.through.kind, f"{word} {d.name} resolves through", d.line
+                    part.through.kind, f"{what} resolves through", d.line
                 )
             if part.zone is not None:
-                self._check_zone(d, part, word)
+                self._check_zone(d, part, what)
             if part.until is not None:
-                self._check_span(d, part, word)
+                self._check_span(d, part, what)
         if isinstance(d.spec, ByAge) and d.spec.through is None and d.spec.read:
             found = self._record_field(
                 d.kind,
                 d.spec.read,
-                f"{word} {d.name} reads its age threshold off {d.kind}.{d.spec.read}",
+                f"{what} reads its age threshold off {d.kind}.{d.spec.read}",
                 d.line,
                 named=True,
             )
             if found is not None and found[0].type not in ("number", None):
                 raise CheckError(
-                    f"{word} {d.name} draws its line at {d.kind}.{d.spec.read}, which "
+                    f"{what} draws its line at {d.kind}.{d.spec.read}, which "
                     f"is declared as {found[0].type}. A number of days is a number.",
                     d.line,
                 )
             if found is not None and found[1]:
                 raise CheckError(
-                    f"{word} {d.name} draws its line at {d.kind}.{d.spec.read}, whose "
+                    f"{what} draws its line at {d.kind}.{d.spec.read}, whose "
                     "path crosses a list -- one record with several lines, and no "
                     "answer to which is meant.",
                     d.line,
@@ -409,13 +409,13 @@ class _Checker:
         if isinstance(d.spec, ByAge) and d.spec.through is not None:
             self._fact_kind(
                 d.spec.through.kind,
-                f"{word} {d.name} reads its age threshold from",
+                f"{what} reads its age threshold from",
                 d.line,
             )
             self._record_field(
                 d.spec.through.kind,
                 d.spec.read or "",
-                f"{word} {d.name} reads its age threshold from "
+                f"{what} reads its age threshold from "
                 f"{d.spec.through.kind}.{d.spec.read}",
                 d.line,
                 named=True,
@@ -423,10 +423,10 @@ class _Checker:
             self._record_field(
                 d.kind,
                 d.spec.local or "",
-                f"{word} {d.name} joins to its owner through {d.spec.local}",
+                f"{what} joins to its owner through {d.spec.local}",
                 d.line,
             )
-        self._index_fields_exist(d, word)
+        self._index_fields_exist(d, what)
 
         self.indexes[d.name] = CompiledIndex(
             name=d.name,
@@ -437,7 +437,7 @@ class _Checker:
             label=d.label,
         )
 
-    def _check_zone(self, d: IndexDecl, part: IndexField, word: str) -> None:
+    def _check_zone(self, d: IndexDecl, part: IndexField, what: str) -> None:
         """Whose calendar cuts this part's buckets, and whether it is a
         calendar this group can actually reach.
 
@@ -456,18 +456,18 @@ class _Checker:
             # figure that answers nothing for anybody.
             if usable_zone(zone.named) is None:
                 raise CheckError(
-                    f'{word} {d.name} cuts its buckets in "{zone.named}", which is not '
+                    f'{what} cuts its buckets in "{zone.named}", which is not '
                     "a calendar anybody keeps. Write an IANA name -- `Asia/Tokyo`, "
                     "`America/New_York` -- or read one off the subject's record.",
                     d.line,
                 )
             return
         assert zone.kind is not None and zone.field is not None
-        self._fact_kind(zone.kind, f"{word} {d.name} reads its calendar from", d.line)
+        self._fact_kind(zone.kind, f"{what} reads its calendar from", d.line)
         self._record_field(
             zone.kind,
             zone.field,
-            f"{word} {d.name} reads its calendar from {zone.kind}.{zone.field}",
+            f"{what} reads its calendar from {zone.kind}.{zone.field}",
             d.line,
             named=True,
         )
@@ -478,7 +478,7 @@ class _Checker:
             # calendar has to be on it.
             if zone.kind != d.kind:
                 raise CheckError(
-                    f"{word} {d.name} buckets {d.kind} records with no subject part, so "
+                    f"{what} buckets {d.kind} records with no subject part, so "
                     f"the calendar is read off the record itself -- but it names "
                     f"{zone.kind}.{zone.field}. Name a field on {d.kind}, or give the "
                     "group a subject part whose records carry the calendar.",
@@ -487,7 +487,7 @@ class _Checker:
             return
         if subject.through is not None and subject.through.kind != zone.kind:
             raise CheckError(
-                f"{word} {d.name} fans out by {subject.through.kind} and reads its "
+                f"{what} fans out by {subject.through.kind} and reads its "
                 f"calendar from {zone.kind}.{zone.field}. The calendar is a fact about "
                 "the subject, so it has to be a field on the subject's own record -- "
                 f"named on {zone.kind}, every key would be looked up in the wrong table "
@@ -510,14 +510,13 @@ class _Checker:
     a year apart at minute grain is half a million buckets for one record.
     """
 
-    def _check_span(self, d: IndexDecl, part: IndexField, word: str) -> None:
+    def _check_span(self, d: IndexDecl, part: IndexField, what: str) -> None:
         """The shape rules for `<from> until <to> by <grain>`.
 
         Structural only -- whether the two ends are moments is checked against
         the declared world in `_index_fields_exist`, beside the near end's own
         rule, so the pair cannot drift apart.
         """
-        what = f"{word} {d.name}"
         if part.select is not None:
             # Before the missing-grain rule, not after it: `_bucket_rule`
             # answers a grain *or* a selective rule and never both, so a
@@ -566,7 +565,7 @@ class _Checker:
                 d.line,
             )
 
-    def _index_fields_exist(self, d: IndexDecl, word: str) -> None:
+    def _index_fields_exist(self, d: IndexDecl, what: str) -> None:
         """Every field a group or filter reads, against the declared world.
 
         Bucketing deliberately crosses lists -- `accounts.account_id` means
@@ -576,7 +575,6 @@ class _Checker:
         """
         if not self.facts:
             return
-        what = f"{word} {d.name}"
         for part in _index_fields(d.spec):
             found = self._record_field(d.kind, part.field, what, d.line)
             assert found is not None
@@ -688,26 +686,7 @@ class _Checker:
 
     def _measure(self, d: DurationMeasure | FieldMeasure | MomentMeasure) -> None:
         self._claim(d.name, "measure", d.line)
-        self._fact_kind(d.kind, f"measure {d.name} is over", d.line)
-        # The mirror image of the figure rule below: `sum(<kind>.<name> over
-        # set)` and `latest(<kind>.<name> over set)` read a measure where one
-        # exists and the record's own field otherwise. A measure winning was
-        # documented as the safe order, on the argument that declaring one
-        # could never silently change an existing figure -- which is exactly
-        # backwards. Declaring `measure shop_order.weight` is what changes an
-        # already-written `sum(shop_order.weight over mine)` from the field
-        # to the measure, with no edit to the figure and no way to see it in
-        # its text. Refused where the collision is made.
-        leaf = d.name.split(".", 1)[1] if "." in d.name else d.name
-        fact = self.facts.get(d.kind)
-        if fact is not None and any(f.name == leaf for f in fact.fields):
-            raise CheckError(
-                f"measure {d.name} takes a name that {d.kind} already has as a field. "
-                "Both are read as `<kind>.<name>` over a set, so declaring this would "
-                "change what an existing figure computes without changing its text. "
-                "Rename the measure.",
-                d.line,
-            )
+        self._fact_kind(d.kind, f"{called(d.name)} is over", d.line)
         self._measure_fields_exist(d)
 
         if isinstance(d, DurationMeasure):
@@ -740,7 +719,7 @@ class _Checker:
         """
         if not self.facts:
             return
-        what = f"measure {d.name}"
+        what = called(d.name)
 
         def one(path: str, wanted: str, verb: str) -> None:
             found = self._record_field(d.kind, path, what, d.line)
@@ -800,23 +779,10 @@ class _Checker:
                 )
 
         set_names = self._named_sets(d)
-        combines = self._combines(d)
+        combines: dict[str, tuple[str, str | None]] = {}
         # `sum(<figure>)` is the rollup, written where every other operation
-        # is written. Desugared into the same binding the retired `combine`
-        # block produced, so the plan, the evaluator and the pass see one
-        # shape and only the surface changed.
+        # is written.
         d, combines = self._resolve_rollups(d, combines, set_names)
-        if d.sets and combines:
-            raise CheckError(
-                f"figure {d.name} names a population in `depends` and rolls up another "
-                "figure's parts in the same calculation. Those are two populations "
-                "arriving at one number with no rule for how they relate -- adding a "
-                "count of records to a total of stored values produces a number no "
-                "definition makes a claim about. Reading one figure's *value* beside a "
-                "population is fine and expected: that is a number, not a second "
-                "population.",
-                d.line,
-            )
         # Resolved before the scope check, because a figure that reads another
         # figure and names no group takes its subjects the way a rollup does --
         # and until the dotted names are resolved, nothing knows it reads one.
@@ -839,11 +805,9 @@ class _Checker:
             grain = self._grain_of(d, combines)
         if d.carried and scope_index is None:
             raise CheckError(
-                f"figure {d.name} is carried forward, and it is built from other figures "
-                "rather than from records. A carry anchors on the buckets somebody changed "
-                "something in, which is a fact about records -- a figure with no group has "
-                "none to anchor on. Left to compile it did nothing at all, while the "
-                "suffix sat in the version hash claiming a behaviour that never ran.",
+                f"figure {d.name} is carried forward, and it is built from other figures. A carry "
+                "fills the gaps between records, so it goes on the figure that reads them: put it "
+                "on the one this reads, and this will follow.",
                 d.line,
             )
         if d.carried and grain in ("minute", "15 minutes", "hour"):
@@ -859,24 +823,8 @@ class _Checker:
             )
         if d.carried and grain is None:
             raise CheckError(
-                f"figure {d.name} is carried forward, but it has no sequence of buckets to "
-                "carry across. A carry fills the buckets between the ones somebody changed "
-                "something in, and a figure with one value per subject has none.",
-                d.line,
-            )
-        if d.bucketed and grain is None:
-            # The mirror of the refusal in `_scope_index`, and checked here
-            # rather than there because a rollup reaches no group at all --
-            # `_scope_index` returns early for it, and a `bucketed` rollup is
-            # exactly the case worth catching: it would have readings written
-            # over a sequence that does not exist, answering an absence for
-            # ever with nothing to say why.
-            raise CheckError(
-                f"figure {d.name} says `bucketed`, but nothing gives it a sequence of "
-                "buckets: the group that fans it out would have to end in a truncated "
-                "or selective part (`... by month in tenant.timezone`). A figure "
-                "declaring a sequence it does not have is one a reading can be written "
-                "over and never find a bucket in.",
+                f"figure {d.name} is carried forward, and it is not kept by time, so there are no "
+                "gaps to carry across. Add a time: `group by <subject>, month(<a time>)`.",
                 d.line,
             )
 
@@ -1018,23 +966,9 @@ class _Checker:
             if source.across != d.across:
                 raise CheckError(
                     f"figure {d.name}'s band compares against {name}, which is split "
-                    f"{'across ' + source.across if source.across else 'across nothing'} "
-                    f"where this figure is split "
-                    f"{'across ' + d.across if d.across else 'across nothing'}. One side "
-                    "holds a value per pair and the other a value per subject, so the "
-                    "keys never meet.",
-                    line,
-                )
-            if not sequenced and source.grain is not None and grain == source.grain:
-                # Both sides are sequenced and the author wrote the bare
-                # spelling. That reads like a static declaration when it is a
-                # point-in-time value, and it is a one-word fix -- answered
-                # here rather than by the grain message, which would send the
-                # author looking for a mismatch that is not there.
-                raise CheckError(
-                    f"figure {d.name}'s band compares against {name} bare, and it holds "
-                    f"one value per {source.grain}. Name the coordinate this figure is "
-                    f"already at: `{name}:{{bucket}}`.",
+                    f"{'by ' + source.across if source.across else 'by nothing'} where this figure is "
+                    f"split {'by ' + d.across if d.across else 'by nothing'}. There is no one value of "
+                    "each to put side by side.",
                     line,
                 )
             # Days against days, months against months. A grain mismatch is
@@ -1125,17 +1059,15 @@ class _Checker:
         for s in d.sets:
             if s.name in out:
                 raise CheckError(f'set "{s.name}" is defined twice', s.line)
-            self._check_set(s.expr, out, d, s.line)
-            self._one_id_space(d, s.name, s.expr, out, s.line)
+            self._own_records(d, s.expr, s.line)
+            self._one_id_space(d, s.expr, s.line)
             out[s.name] = s.expr
         return out
 
     def _one_id_space(
         self,
         d: FigureDecl,
-        set_name: str,
         expr: SetExpr,
-        defined: dict[str, SetExpr],
         line: int,
     ) -> None:
         """A set may only combine indexes over one id space.
@@ -1149,124 +1081,40 @@ class _Checker:
 
         compiles, runs, and reports that nobody is doing anything, for ever.
         """
-        spaces = self._spaces_in(expr, defined)
+        spaces = self._spaces_in(expr)
         if len(spaces) > 1:
             raise CheckError(
-                f'set "{set_name}" in figure {d.name} combines record sets over '
-                f"{' and '.join(sorted(spaces))}. A set is a set of ids, and ids from two "
-                "spaces have nothing in common -- intersecting them is empty and the figure "
-                "reads nought for everybody, with nothing thrown. Use `keyed as` if the two "
-                "really do share an id space.",
+                f"figure {d.name} keeps some records by a condition on another kind: its records "
+                f"are {' and '.join(sorted(spaces))} ids. Ids of two kinds never match, so it would "
+                "read nought for everybody. If the two kinds really share their ids, say so on the "
+                "filter: `filter <kind>.<name> keyed as <kind> where ...`.",
                 line,
             )
 
-    def _spaces_in(self, expr: SetExpr, defined: dict[str, SetExpr]) -> set[str]:
+    def _spaces_in(self, expr: SetExpr) -> set[str]:
         if isinstance(expr, SetIndex):
             idx = self.indexes.get(expr.index)
             return {idx.id_space} if idx is not None else set()
-        if isinstance(expr, SetRef):
-            held = defined.get(expr.name)
-            return self._spaces_in(held, defined) if held is not None else set()
         if isinstance(expr, SetOp):
-            return self._spaces_in(expr.left, defined) | self._spaces_in(expr.right, defined)
+            return self._spaces_in(expr.left) | self._spaces_in(expr.right)
         assert_never(expr)
 
-    def _field_matches_set(
-        self,
-        owner: str,
-        pick: FieldPick | FieldTotal,
-        sets: dict[str, SetExpr],
-        line: int,
-    ) -> None:
-        """A field read reads a record, so the set must hold that kind's ids.
+    def _own_records(self, d: FigureDecl, expr: SetExpr, line: int) -> None:
+        """A stored figure sees its subject's records and nobody else's.
 
-        The same silence `_measure_matches_set` guards, one construct along:
-        over a set of other ids every lookup misses, the extreme finds
-        nothing, and the figure answers an absence for everybody, for ever,
-        with nothing thrown.
+        `lower` starts every set from the subject's group and only takes away,
+        so this cannot fire on anything written today. It is checked because of
+        what depends on it: a pass recalculates the subjects whose records
+        moved, so a set holding somebody else's would go stale in silence, for
+        everyone, the first time one of those changed.
         """
-        expr = sets.get(pick.set)
-        if expr is None:
-            return
-        spaces = self._spaces_in(expr, sets)
-        if spaces and pick.kind not in spaces:
+        if not _own(expr):
             raise CheckError(
-                f"figure {owner} reads {pick.kind}.{pick.field} over \"{pick.set}\", which "
-                f'holds {" and ".join(sorted(spaces))} ids. Every lookup would miss, so the '
-                "figure would answer nothing for everybody with nothing thrown.",
+                f"figure {d.name} would read records that are not its own subject's. "
+                "Any one of them changing would move this number for everybody at once, "
+                "and nothing filed under anybody says so.",
                 line,
             )
-
-    def _measure_matches_set(
-        self,
-        owner: str,
-        measure: CompiledMeasure,
-        set_name: str,
-        sets: dict[str, SetExpr],
-        line: int,
-    ) -> None:
-        """A measure reads a record, so it must be over the set's own kind.
-
-        The same silence one layer along from the rule above: applied to a set
-        of other ids, every lookup misses, every record is skipped, and a total
-        answers nought while an extreme answers nothing -- for everybody, for
-        ever. `test_fields.py` cannot catch it, because it checks a measure's
-        path against *its own* kind's specimen.
-        """
-        expr = sets.get(set_name)
-        if expr is None:
-            return
-        spaces = self._spaces_in(expr, sets)
-        if spaces and measure.kind not in spaces:
-            raise CheckError(
-                f"figure {owner} applies {measure.name}, which reads {measure.kind}, to "
-                f'"{set_name}", which holds {" and ".join(sorted(spaces))} ids. Every lookup '
-                "would miss, so the figure would answer nought for everybody with nothing "
-                "thrown.",
-                line,
-            )
-
-    def _check_set(
-        self, expr: SetExpr, defined: dict[str, SetExpr], d: FigureDecl, line: int
-    ) -> None:
-        if isinstance(expr, SetIndex):
-            idx = self.indexes.get(expr.index)
-            if idx is None:
-                raise CheckError(
-                    f'there is no group or filter called "{expr.index}". Declared: '
-                    f"{', '.join(sorted(self.indexes)) or 'none'}.",
-                    expr.line,
-                )
-            if isinstance(expr.bucket, BucketScope):
-                if not idx.bucketed:
-                    raise CheckError(
-                        f"{expr.index} is a filter, so it has a single bucket and "
-                        f"cannot be addressed per subject. Write {expr.index} on its own.",
-                        expr.line,
-                    )
-            elif isinstance(expr.bucket, BucketAll):
-                if idx.bucketed:
-                    raise CheckError(
-                        f"{expr.index} buckets by "
-                        f"{' and '.join(p.field for p in _index_fields(idx.spec))}, so it "
-                        f"needs a bucket: write {expr.index}:{{{d.name.split('.')[0]}}}. Read "
-                        "unbucketed it looks for a bucket keyed by the empty string, finds "
-                        "nothing, and the figure reads zero for everybody.",
-                        expr.line,
-                    )
-            else:
-                assert_never(expr.bucket)
-        elif isinstance(expr, SetRef):
-            if expr.name not in defined:
-                raise CheckError(
-                    f'"{expr.name}" is not a group or filter and not a set defined above it.',
-                    expr.line,
-                )
-        elif isinstance(expr, SetOp):
-            self._check_set(expr.left, defined, d, line)
-            self._check_set(expr.right, defined, d, line)
-        else:
-            assert_never(expr)
 
     def _resolve_rollups(
         self,
@@ -1305,20 +1153,16 @@ class _Checker:
                     )
                 if source.across is None:
                     raise CheckError(
-                        f"figure {d.name} adds up {e.set}, which is not split across "
-                        "anything. A rollup of an undimensioned figure totals a single "
-                        "value and looks right for ever, which is why this is refused "
-                        f"rather than allowed to mean the same as reading {e.set} "
-                        "outright.",
+                        f"figure {d.name} adds up {e.set}, which has only one value per {source.scope}, so "
+                        f"there is nothing to add. Read it on its own: `select {e.set}`.",
                         e.line,
                     )
                 if any(
                     name != e.set and held[1] is not None for name, held in out.items()
                 ):
                     raise CheckError(
-                        f"figure {d.name} rolls up more than one dimensioned figure. A "
-                        "rollup's members are addresses carrying no figure name, so two "
-                        "would be indistinguishable once stored.",
+                        f"figure {d.name} adds up the parts of more than one figure. Make each total a "
+                        "figure, then put those together.",
                         e.line,
                     )
                 out[e.set] = (e.set, source.across)
@@ -1342,37 +1186,6 @@ class _Checker:
             return e
 
         return replace(d, calculate=walk(d.calculate)), out
-
-    def _combines(self, d: FigureDecl) -> dict[str, tuple[str, str | None]]:
-        """The retired `combine:` block, refused with the line it becomes.
-
-        It was four lines and a name for one operation whose only legal
-        consumer was the `sum` immediately below it -- and neither half of it
-        said anything the calculation could not. `over <kind>` restated what
-        the source declares, and the binding was an alias for a value used
-        once. A rollup is written where every other operation is written.
-
-        Refused rather than kept working, because two spellings of one thing
-        is what this language is arranged against, and the version hash would
-        fork between them for no semantic reason.
-        """
-        for c in d.combines:
-            if c.over is None:
-                raise CheckError(
-                    f"figure {d.name} binds {c.figure} in a combine block. To read one "
-                    f"figure's value, name it in the calculation: `{c.figure}` where "
-                    f"`{c.name}` is now.",
-                    c.line,
-                )
-            raise CheckError(
-                f"figure {d.name} has a combine block, and there is no such block any "
-                f"more. A rollup is an expression: write `sum({c.figure})` in "
-                "`calculate:` where `sum(" + c.name + ")` is now, and delete the block. "
-                f"`over {c.over}` went with it -- {c.figure} declares what it is split "
-                "across, and saying it twice is a second place for the two to disagree.",
-                c.line,
-            )
-        return {}
 
     def _scope_index(
         self,
@@ -1405,19 +1218,11 @@ class _Checker:
 
         if not found:
             raise CheckError(
-                f"figure {d.name} names no group addressed by {{{scope}}}, so it has no "
-                "subjects. It would compute one number for nobody.",
+                f"figure {d.name} reads no records and no other figure, so there is nobody for it "
+                "to have a value for.",
                 d.line,
             )
 
-        names = {n for n, _ in found}
-        if len(names) > 1:
-            raise CheckError(
-                f"figure {d.name} is fanned out by more than one group "
-                f"({', '.join(sorted(names))}). A value would be keyed by two different "
-                "things.",
-                d.line,
-            )
 
         name, idx = found[0]
         parts = _index_fields(idx.spec)
@@ -1442,30 +1247,15 @@ class _Checker:
         )
         if zoned is not None and zoned.kind != scope:
             raise CheckError(
-                f"figure {d.name} is fanned out by {scope}, but {name} reads its calendar "
-                f"from {zoned.kind}.{zoned.field}. The calendar is a fact about the subject, "
-                f"so it has to be a field on {scope}'s own record -- read off {zoned.kind}, "
-                "every subject key would be looked up in the wrong table and no record would "
-                "land in any bucket.",
-                d.line,
-            )
-        if first.truncate is not None or first.select is not None:
-            raise CheckError(
-                f"{name} buckets its first part by {first.truncate or first.select}, so it "
-                f"fans {d.name} out by date rather than by {scope}. A bucket of time has "
-                "no roster and no name.",
+                f"figure {d.name} has one value per {scope}, and {called(name)} takes its calendar "
+                f"from {zoned.kind}.{zoned.field}. Whose day it is depends on the {scope}, so the "
+                f"calendar has to be a field of {scope}.",
                 d.line,
             )
 
         grain: str | None = None
         dimension_part: str | None = None
         if len(parts) > 1:
-            if len(parts) > 2:
-                raise CheckError(
-                    f"{name} has {len(parts)} parts and fans out {d.name}. A subject and one "
-                    "more is all a value key can carry.",
-                    d.line,
-                )
             tail = parts[1]
             if tail.truncate is not None or tail.select is not None:
                 grain = tail.truncate or tail.select
@@ -1476,44 +1266,13 @@ class _Checker:
                 # to add `bucketed`, the author of the first would add it
                 # beside the `across` and hit a second refusal -- so the
                 # message that names the real mistake goes first.
-                if d.across is not None:
-                    raise CheckError(
-                        f"figure {d.name} is split across {d.across}, but {name} buckets "
-                        f"its second part by {grain}. A bucket of time is not a "
-                        "dimension: it has no roster and no name, and whether a figure is "
-                        "time-keyed is what decides if a reading may roll it up over a "
-                        "range.",
-                        d.line,
-                    )
-                if not d.bucketed:
-                    raise CheckError(
-                        f"figure {d.name} is fanned out by {name}, which buckets its "
-                        f"second part by {grain} -- so it holds one value per {scope} "
-                        f"per {grain}, not one per {scope}. Say so: "
-                        f"`figure {d.name} bucketed:`. Unsaid, every reader downstream "
-                        "is wrong in its own way -- a projection binds a column that "
-                        "never resolves, a bundle subscribes to every stored bucket of "
-                        "every subject, and a rollup totals a sequence as though it "
-                        "were one number.",
-                        d.line,
-                    )
             else:
-                if d.across is None:
-                    raise CheckError(
-                        f"{name} gives {d.name} one value per pair, but the figure does not "
-                        f"say what the second part is. Write `across <fact kind>` -- without "
-                        "it every reader downstream is silently wrong: the display template "
-                        "renders the variable as literal text and the generated sentence "
-                        "describes the whole population beside a number that is a slice of "
-                        "it.",
-                        d.line,
-                    )
                 dimension_part = tail.field
                 through = tail.through.kind if tail.through is not None else None
                 if through is not None and through != d.across:
                     raise CheckError(
-                        f"figure {d.name} is split across {d.across}, but {name} resolves its "
-                        f"second part through {through}.",
+                        f"figure {d.name} is split by {d.across}, and {called(name)} follows a field to "
+                        f"{through} instead.",
                         d.line,
                     )
                 if d.across not in self._name_fields:
@@ -1527,18 +1286,8 @@ class _Checker:
     def _grain_of(
         self, d: FigureDecl, combines: dict[str, tuple[str, str | None]]
     ) -> str | None:
-        """This figure's own grain.
-
-        From the group that fans it out, or -- for a figure built on other
-        figures rather than on records -- from the sources it combines. A
-        `combine` figure has no group at all, so its sequence is inherited:
-        subtracting two monthly figures per coordinate is itself monthly, and
-        there is nowhere else the grain could come from.
-
-        Worked out here rather than threaded through, because the combine
-        check runs before `_scope_index` has settled -- and the answer is a
-        property of the declaration either way.
-        """
+        """This figure's own grain: its `group by`, or, for one that reads no
+        records, that of the figures it reads."""
         for named in d.sets:
             for index in _indexes_in_sets((named,)):
                 spec = self.indexes[index].spec if index in self.indexes else None
@@ -1547,6 +1296,8 @@ class _Checker:
                 found = _ordering_grain(spec)
                 if found is not None:
                     return found
+        if d.sets:
+            return None
         for source_name, _ in combines.values():
             source = _find(self.figures, source_name)
             if source is not None and source.grain is not None:
@@ -1555,25 +1306,11 @@ class _Checker:
 
     def _coord_source(
         self,
-        d: FigureDecl,
         e: Coord,
-        combines: dict[str, tuple[str, str | None]],
     ) -> FigurePlan:
-        """Which figure a `:{bucket}` names.
-
-        In a `calculate` it is a `combine` binding; in a `band:` rung it is a
-        figure named outright, because a band has no bindings but `value`.
-        """
-        bound = combines.get(e.name)
-        name = bound[0] if bound is not None else e.name
-        source: FigurePlan | None = _find(self.figures, name)
-        if source is None:
-            known = ", ".join(sorted(combines)) or "nothing"
-            raise CheckError(
-                f'figure {d.name} reads "{e.name}:{{bucket}}", which names neither a '
-                f"combine binding nor a figure declared before it. Bound here: {known}.",
-                e.line,
-            )
+        """The figure read at this one's own time."""
+        source: FigurePlan | None = _find(self.figures, e.name)
+        assert source is not None  # bound in `_resolve_figure_reads`
         return source
 
     def _subject_field(
@@ -1599,11 +1336,9 @@ class _Checker:
             return None
         if kind != scope:
             raise CheckError(
-                f'{owner} reads "{name}", and {kind} is not what this value is about '
-                f"-- it is one value per {scope}. A field is read off the subject's own "
-                "record, because that is the only record there is a key for; picking "
-                f"one of {kind}'s would be a fabrication. Read it through a figure "
-                f"scoped to {scope}, or through a group.",
+                f'{owner} reads "{name}", and a field here is read off the {scope} the value is '
+                f"about: it has no {kind} of its own to read. Make {name} a figure of {scope}, "
+                "from the records that connect the two.",
                 line,
             )
         found = self._record_field(
@@ -1678,11 +1413,9 @@ class _Checker:
                 )
             if source.across is not None and d.across != source.across:
                 raise CheckError(
-                    f"figure {d.name} reads {name}, which is split across "
-                    f"{source.across} -- it holds one value per pair, not one per "
-                    "subject, so a bare read would take whichever part sorted first "
-                    "and look right for ever. Add them up: "
-                    f"`combine: parts = {name} over {source.across}`.",
+                    f"figure {d.name} reads {name}, which is split by {source.across}: it has "
+                    f"several values per {source.scope}, not one. Add them up: `sum({name})`, in a "
+                    "figure with no `from`.",
                     line,
                 )
             combines.setdefault(name, (name, None))
@@ -1712,9 +1445,8 @@ class _Checker:
                 )
             if source.across is not None:
                 raise CheckError(
-                    f"figure {d.name} totals {name}, which is split across "
-                    f"{source.across} -- it holds one value per pair, so each member "
-                    "would contribute whichever part sorted first.",
+                    f"figure {d.name} totals {name}, which is split by {source.across}: each record "
+                    "has several values of it, not one. Total the figure that adds those up.",
                     line,
                 )
             combines.setdefault(name, (name, None))
@@ -1728,10 +1460,7 @@ class _Checker:
                 # sentence below could never be shown.
                 if _find(self.figures, e.figure) is None:
                     raise CheckError(
-                        f'figure {d.name} spreads "{e.figure}", which is not a figure '
-                        "declared before it. `spread` divides a subject's own computed "
-                        "value across the buckets it occupies -- a measure is a number "
-                        "per record, and there is nothing about a record to divide.",
+                        f'figure {d.name} spreads "{e.figure}", which is not a figure declared before it.',
                         e.line or d.line,
                     )
                 # Same subject, so the ordinary binding and its scope check
@@ -1881,11 +1610,9 @@ class _Checker:
             )
         if found is not None and found[1]:
             raise CheckError(
-                f"figure {d.name} totals {kind}.{field}, whose path crosses a list, so one "
-                "record holds several of them. A record holding two would contribute "
-                "nothing while a record holding one contributed normally, which is a total "
-                "over the records that happened to hold exactly one. Declare a measure that "
-                "says which element is meant, or total a field the record holds once.",
+                f"figure {d.name} totals {kind}.{field}, whose path crosses a list, so one record "
+                "holds several of them and there is no saying which to add. Total a field the "
+                "record holds once.",
                 e.line,
             )
         return FieldTotal(kind=kind, field=field, set=e.set, line=e.line)
@@ -1927,18 +1654,16 @@ class _Checker:
             )
         if grain is None or scope_index is None:
             raise CheckError(
-                f"figure {d.name} takes the {e.which} of a declared field, and it has no "
-                "sequence of buckets. The ordering that decides which record is latest is "
-                "the group's own time part, so this construct only means something inside "
-                "a `bucketed` figure.",
+                f"figure {d.name} takes the {e.which} {field}, and nothing says what makes a record "
+                "the latest. The time in the `group by` does: "
+                "`group by <subject>, month(<a time>)`.",
                 e.line,
             )
         ordered_by = _ordering_field(self.indexes[scope_index].spec)
         if ordered_by is None:
             raise CheckError(
-                f"figure {d.name} takes the {e.which} of a declared field, but the group "
-                f"that fans it out buckets by {grain} without a field to order within a "
-                "bucket by.",
+                f"figure {d.name} takes the {e.which} {field}, and its `group by` spreads each "
+                "record over a stretch of time, so nothing says which record is the latest.",
                 e.line,
             )
         return FieldPick(
@@ -1962,78 +1687,40 @@ class _Checker:
     ) -> _Kind:
         """What this calculation produces, checking every rule on the way down."""
         if isinstance(e, Count):
-            self._require_set(d.name, e.set, sets, e.line)
             return "number"
 
         if isinstance(e, ListOf):
-            m = self._require_measure(d.name, e.measure, e.line)
-            self._require_set(d.name, e.set, sets, e.line)
-            self._measure_matches_set(d.name, m, e.set, sets, e.line)
+            m = self.measures[e.measure]
             if m.clock:
                 raise CheckError(
-                    f"figure {d.name} lists {e.measure}, which is measured to now. A figure "
-                    "is stored, and a value computed from the clock is stale the instant it "
-                    "is written with nothing to ever move it -- every number would be real "
-                    "exactly once. Only a live reading may name a clock measure.",
-                    e.line,
-                )
-            if m.shape == "moment":
-                raise CheckError(
-                    f"figure {d.name} lists {e.measure}, which names a single instant rather "
-                    "than measuring anything. A column of epochs is not a distribution.",
-                    e.line,
-                )
-            if m.shape == "field":
-                raise CheckError(
-                    f"figure {d.name} lists {e.measure}, which reads a field rather than "
-                    "measuring between two moments. A list is the evidence behind a span, "
-                    "and a field total is a sum.",
+                    f"figure {d.name} lists {said(e.measure)}, which is measured to now. A figure is "
+                    "stored, and a value that depends on the clock is wrong a moment after it is "
+                    "written. Only a live reading, which stores nothing, may measure to now.",
                     e.line,
                 )
             return "list"
 
         if isinstance(e, Sum):
             if e.measure is not None:
-                m = self._require_measure(d.name, e.measure, e.line)
-                if e.set not in sets:
-                    raise CheckError(
-                        f"sum({e.measure} over {e.set}) applies a measure to records, but "
-                        f'"{e.set}" is not a set defined in depends. Left to fall through it '
-                        "would total nothing.",
-                        e.line,
-                    )
+                m = self.measures[e.measure]
                 if m.clock:
                     raise CheckError(
-                        f"figure {d.name} totals {e.measure}, which is measured to now.",
-                        e.line,
-                    )
-                if m.shape == "moment":
-                    raise CheckError(
-                        f"figure {d.name} totals {e.measure}, which names a single instant. "
-                        "Adding two dates together is a date in the future and means nothing.",
+                        f"figure {d.name} adds up {said(e.measure)}, which is measured to now. A stored value "
+                        "that depends on the clock is wrong a moment after it is written.",
                         e.line,
                     )
                 if m.shape == "duration":
                     raise CheckError(
-                        f"figure {d.name} totals {e.measure}, which is the seconds between "
-                        "two moments. Adding waits together is not a quantity anybody asked "
-                        "for; a list is what a span reads.",
+                        f"figure {d.name} adds up {said(e.measure)}, a length of time. Waits added together "
+                        "are not a quantity anybody asked for: `list(...)` keeps each one, and a reading "
+                        "over it takes the mean, the median or the worst.",
                         e.line,
                     )
-                self._measure_matches_set(d.name, m, e.set, sets, e.line)
                 return "number"
             if e.set not in combines:
                 raise CheckError(
-                    f'sum({e.set}) adds up the parts of a dimensioned figure, but "{e.set}" '
-                    "is not bound in combine. Left to fall through it would total a set's "
-                    "ids.",
-                    e.line,
-                )
-            if combines[e.set][1] is None:
-                raise CheckError(
-                    f'figure {d.name} calculates sum({e.set}), which adds up the parts of a '
-                    f'dimensioned figure, but "{e.set}" is bound as a single value. Add '
-                    "`over <fact kind>`, or read it by name.",
+                    f"figure {d.name} has `sum({e.set})` and no `from`, so there are no records to add "
+                    "up. Say which: `from <kind>` and `group by <field>`.",
                     e.line,
                 )
             return "number"
@@ -2042,38 +1729,28 @@ class _Checker:
             bound = _find(self.figures, combines[e.name][0])
             if bound is not None and bound.grain is None:
                 raise CheckError(
-                    f'figure {d.name} is keyed by {self._grain_of(d, combines)} and reads "{e.name}" '
-                    f"as a single value, but {bound.name} holds one value per subject. The "
-                    "coordinate read beside it looks the source up under `subject@bucket` "
-                    "and this one under `subject`, so the scalar resolves to nothing at "
-                    "every coordinate and the figure answers an absence for ever.",
+                    f"figure {d.name} is kept by {self._grain_of(d, combines)} and reads {bound.name}, "
+                    f"which has one value per {scope} and none for any one {self._grain_of(d, combines)}. "
+                    f"Put the two together in a figure kept per {scope}, or keep {bound.name} by "
+                    f"{self._grain_of(d, combines)} as well.",
                     e.line,
                 )
 
         if isinstance(e, Part):
             if e.name not in combines:
                 raise CheckError(
-                    f'calculate reads "{e.name}", which is not defined in combine.', e.line
+                    f'figure {d.name} selects "{e.name}" on its own. Its records each have one, so say '
+                    f"what to make of them: `sum({e.name})`, `latest({e.name})`. A figure or a field of "
+                    f"the {scope} is written in full: `{scope}.{e.name}`.", e.line
                 )
             if combines[e.name][1] is not None:
                 raise CheckError(
-                    f'"{e.name}" is bound as the parts of a dimensioned figure, so it is a '
-                    f"set of values rather than one. Write sum({e.name}).",
+                    f"figure {d.name} reads {e.name} both whole and added up. It is split by "
+                    f"{combines[e.name][1]}, so there is one value per part: use `sum({e.name})`.",
                     e.line,
                 )
             source = _find(self.figures, combines[e.name][0])
             assert source is not None
-            if source.grain is not None:
-                raise CheckError(
-                    f'figure {d.name} reads "{e.name}" bare, and it is one value per '
-                    f"{source.grain} rather than one number. Written plain it reads like a "
-                    "static declaration when it is a point-in-time value -- and with two "
-                    "sequences in one expression nothing says the arithmetic is per "
-                    "coordinate, so the obvious implementation is a positional zip: right "
-                    "until one source starts a bucket later than the other, and then every "
-                    f"number is paired with the wrong one. Write `{e.name}:{{bucket}}`.",
-                    e.line,
-                )
             if source.unit == "level":
                 raise CheckError(
                     f"figure {d.name} reads {source.name}, which stores a word rather than a "
@@ -2126,33 +1803,22 @@ class _Checker:
         if isinstance(e, BucketStat):
             if not d.bucketed:
                 raise CheckError(
-                    f"figure {d.name} takes {e.fn}({e.set}), and it is not `bucketed`. A "
-                    "distribution statistic needs a declared boundary to be a claim about: "
-                    "without one the population is everything ever collected, so the number "
-                    "drifts with the data's age -- it moves when nothing happened, and "
-                    "nobody can say what it is a " + e.fn + " of.",
+                    f"figure {d.name} takes the {e.fn} over everything ever collected, so it drifts as "
+                    "records pile up and nobody can say what it is a " + e.fn + " of. Say of when: "
+                    "`group by <subject>, month(<a time>)`.",
                     e.line,
                 )
-            m = self._require_measure(d.name, e.measure, e.line)
-            self._require_set(d.name, e.set, sets, e.line)
-            if m.shape == "moment":
-                raise CheckError(
-                    f"figure {d.name} takes {e.fn} of {e.measure}, which names an instant. "
-                    "Averaging moments is a date, which is not a quantity anybody asked "
-                    "for.",
-                    e.line,
-                )
+            m = self.measures[e.measure]
             if m.clock:
                 raise CheckError(
-                    f"figure {d.name} takes {e.fn} of {e.measure}, which is measured to now. "
-                    "A stored value may not read a clock.",
+                    f"figure {d.name} takes the {e.fn} of {said(e.measure)}, which is measured to now. A "
+                    "stored value may not depend on the clock.",
                     e.line,
                 )
-            self._measure_matches_set(d.name, m, e.set, sets, e.line)
             return "number"
 
         if isinstance(e, Coord):
-            source = self._coord_source(d, e, combines)
+            source = self._coord_source(e)
             mine = self._grain_of(d, combines)
             if source.grain is not None and mine is not None and mine != source.grain:
                 # Two sequences that are not the same sequence. A coordinate
@@ -2161,49 +1827,28 @@ class _Checker:
                 # and every coordinate would answer an absence, which looks
                 # exactly like a figure waiting to be computed.
                 raise CheckError(
-                    f"figure {d.name} is keyed by {mine} and reads {e.name}, which is "
-                    f"keyed by {source.grain}. A coordinate is the same bucket in both "
-                    "sequences, and these are two different sequences.",
-                    e.line,
-                )
-            if source.grain is None:
-                raise CheckError(
-                    f"figure {d.name} reads {e.name}:{{bucket}}, but {source.name} holds one "
-                    "value per subject rather than a sequence -- there is no coordinate to "
-                    "read it at. Name it bare.",
-                    e.line,
-                )
-            if source.scope != scope:
-                raise CheckError(
-                    f"figure {d.name} reads {e.name}:{{bucket}}, which is one value per "
-                    f"{source.scope}. Different scopes are different id spaces, so every "
-                    "lookup would miss.",
+                    f"figure {d.name} is kept by {mine} and reads {e.name}, which is kept by "
+                    f"{source.grain}. No {mine} is also a {source.grain}, so there is never a value of "
+                    "each to put side by side.",
                     e.line,
                 )
             return "number"
 
         if isinstance(e, FieldPick):
-            self._require_set(d.name, e.set, sets, e.line)
-            self._field_matches_set(d.name, e, sets, e.line)
             return "number"
 
         if isinstance(e, FieldTotal):
-            self._require_set(d.name, e.set, sets, e.line)
-            self._field_matches_set(d.name, e, sets, e.line)
             return "number"
 
         if isinstance(e, FigureTotal):
-            self._require_set(d.name, e.set, sets, e.line)
             grain = self._grain_of(d, combines)
             source = _find(self.figures, e.figure)
             assert source is not None  # bound in `_resolve_figure_reads`
-            spaces = self._spaces_in(sets[e.set], sets) if e.set in sets else set()
+            spaces = self._spaces_in(sets[e.set]) if e.set in sets else set()
             if spaces and source.scope not in spaces:
                 raise CheckError(
-                    f"figure {d.name} totals {e.figure}, which is one value per "
-                    f"{source.scope}, over \"{e.set}\", which holds "
-                    f"{' and '.join(sorted(spaces))} ids. Every lookup would miss and the "
-                    "figure would answer nought for everybody with nothing thrown.",
+                    f"figure {d.name} adds up {e.figure}, which has one value per {source.scope}, and "
+                    f"its records are {' and '.join(sorted(spaces))} ids. Read `from {source.scope}`.",
                     e.line,
                 )
             if source.grain is not None and grain != source.grain:
@@ -2212,16 +1857,9 @@ class _Checker:
                 # against a total cut into days shares no bucket key at all --
                 # every lookup misses and the answer is a confident nought.
                 raise CheckError(
-                    f"figure {d.name} totals {e.figure} at {grain or 'no'} grain, and "
-                    f"{e.figure} is keyed by {source.grain}. A total reads each record at "
-                    "the same bucket it is answering for, and two grains share no bucket "
-                    "key.",
-                    e.line,
-                )
-            if source.grain is not None and grain is None:
-                raise CheckError(
-                    f"figure {d.name} totals {e.figure}, which is time-keyed, but is not "
-                    f"itself `bucketed`. Write `figure {d.name} bucketed:`.",
+                    f"figure {d.name} is kept by {grain or 'nothing'} and adds up {e.figure}, which is "
+                    f"kept by {source.grain}. Each record's value is read at the same time as this "
+                    f"figure's, so keep both by {source.grain}.",
                     e.line,
                 )
             if source.grain is None and grain is not None:
@@ -2232,60 +1870,46 @@ class _Checker:
                 # for every bucket with nothing thrown. Which is the failure the
                 # id-space message above names, arrived at from the other side.
                 raise CheckError(
-                    f"figure {d.name} is keyed by {grain} and totals {e.figure}, which "
-                    "holds one value per subject rather than one per bucket. A total "
-                    "reads each member at the bucket it is answering for, so every "
-                    "lookup would miss. If the intent is to share that one value out "
-                    f"across the buckets, that is `spread({e.figure} over ...)`; if it "
-                    f"is to add up a per-bucket number, {e.figure} needs a sequence of "
-                    "its own.",
+                    f"figure {d.name} is kept by {grain} and adds up {e.figure}, which has one value per "
+                    f"{source.scope} and none for any one {grain}. To share that value out over the "
+                    f"{grain}s, use `spread({e.figure})`. To add up a value for each {grain}, keep "
+                    f"{e.figure} by {grain} too.",
                     e.line,
                 )
             if source.across is not None:
                 raise CheckError(
-                    f"figure {d.name} totals {e.figure}, which is split across "
-                    f"{source.across}. A total reads each member at `<member>@<bucket>`, "
-                    "and a dimensioned figure is stored at `<member>@<part>` -- the two "
-                    "keys are the same shape and mean different things, so every lookup "
-                    "would land on a coordinate nobody wrote.",
+                    f"figure {d.name} adds up {e.figure}, which is split by {source.across}, so each "
+                    "record has several values of it. Add up the figure that totals those.",
                     e.line,
                 )
             return "number"
 
         if isinstance(e, Spread):
-            self._require_set(d.name, e.set, sets, e.line)
             grain = self._grain_of(d, combines)
             source = _find(self.figures, e.figure)
             assert source is not None  # refused in `_resolve_figure_reads`
             if grain is None:
                 raise CheckError(
-                    f"figure {d.name} spreads {e.figure} and is not `bucketed`. Without a "
-                    "sequence there are no buckets to divide across, and the natural "
-                    f"misreading -- divide by one -- is a figure that silently equals "
-                    f"{e.figure}.",
+                    f"figure {d.name} spreads {e.figure} over time and is not kept by time. Add the "
+                    "stretch to share it over: `group by <subject>, week(<from> until <to>)`.",
                     e.line,
                 )
             if source.grain is not None:
                 raise CheckError(
-                    f"figure {d.name} spreads {e.figure}, which is already time-keyed. A "
-                    "spread shares one value out across a sequence; a value that is "
-                    "already one-per-bucket has been shared out by whatever produced it.",
+                    f"figure {d.name} spreads {e.figure}, which is already kept by {source.grain}. "
+                    "`spread` shares out one value; this has one for each time already.",
                     e.line,
                 )
             return "number"
 
         if isinstance(e, Extreme):
-            m = self._require_measure(d.name, e.measure, e.line)
-            self._require_set(d.name, e.set, sets, e.line)
+            m = self.measures[e.measure]
             if m.shape != "moment":
                 raise CheckError(
-                    f"figure {d.name} takes the {e.which} of {e.measure}, which measures "
-                    "a quantity rather than naming an instant. Without that rule this would "
-                    "be a general maximum over a column, which is a construct no definition "
-                    "has asked for.",
+                    f"figure {d.name} takes the {e.which} of {said(e.measure)}, a length of time. "
+                    f"`{e.which}` is for when something last happened: `{e.which}(<a time>)`.",
                     e.line,
                 )
-            self._measure_matches_set(d.name, m, e.set, sets, e.line)
             return "moment"
 
         if isinstance(e, SubjectField):
@@ -2293,9 +1917,7 @@ class _Checker:
 
         if isinstance(e, FigureRef):  # pragma: no cover - band-only
             raise CheckError(
-                f"figure {d.name} reads {e.name} in its calculation. A figure named "
-                "outright is a band's threshold; a calculation reads another figure "
-                "through `combine`.",
+                f"figure {d.name} reads {e.name} in its calculation.",
                 e.line,
             )
 
@@ -2379,9 +2001,8 @@ class _Checker:
         )
         if d.unit is not None and not arithmetic:
             raise CheckError(
-                f'figure {d.name} declares "unit {d.unit}", and its calculation already says '
-                "what the number is. A second place to write it is a first place for the two "
-                "to disagree.",
+                f'figure {d.name} says "unit {d.unit}", and what it selects already says what the '
+                "number is. Leave the unit out.",
                 d.line,
             )
         if arithmetic and d.unit is None:
@@ -2509,9 +2130,9 @@ class _Checker:
             raise CheckError(f'there is no figure called "{figure}".', d.line)
         if source.grain is None:
             raise CheckError(
-                f"{source.name} is not time-keyed -- the group that fans it out must end in "
-                "a time bucket part (`by day`, `by month`, `by first monday of month`, ...) "
-                "for there to be a sequence to read over.",
+                f"{source.name} is not kept by time, so there is no window of it to summarise. Add a "
+                "time to its `group by`: `day(<a time>)`, `month(<a time>)`, or "
+                "`first monday of month(<a time>)`.",
                 d.line,
             )
         if source.scope != scope:
@@ -2584,63 +2205,10 @@ class _Checker:
     ) -> None:
         if d.args:
             raise CheckError(
-                f"reading {d.name} measures records as they stand, so it takes no arguments "
-                "-- there is no range because nothing is stored to pick from. Written "
-                "(range) it would accept a window, ignore it, and return today's answer "
-                "under a heading saying thirty days.",
+                f"reading {d.name} measures records as they stand now, so there is no window to ask "
+                "for. Write `()` after its name.",
                 d.line,
             )
-        m = self.measures.get(measure)
-        if m is None:
-            if _find(self.figures, measure) is not None:
-                raise CheckError(
-                    f"{measure} is a figure, and `over` measures records rather than "
-                    "summarising stored values.",
-                    d.line,
-                )
-            raise CheckError(f'there is no measure called "{measure}".', d.line)
-        if m.shape == "field":
-            raise CheckError(
-                f"reading {d.name} measures {measure}, which reads a field rather than the "
-                "clock or a span.",
-                d.line,
-            )
-
-        # A live reading is fanned out by exactly one scope-bucketed group, and
-        # all three ways of getting that wrong compile and produce a plausible
-        # nothing: a filter addressed by {scope} misses because its bucket is
-        # keyed by the empty string, a group read unbucketed misses the same
-        # way, and a set with no scope anywhere produces no subjects at all
-        # while the empty case holds the whole board's queue.
-        scoped: list[str] = []
-        for name, bucket in _scope_indexes(expr):
-            idx = self.indexes.get(name)
-            if idx is None:
-                raise CheckError(f'there is no group or filter called "{name}".', d.line)
-            if isinstance(bucket, BucketScope):
-                if not idx.bucketed:
-                    raise CheckError(
-                        f"{name} is a filter, so it has a single bucket and cannot "
-                        f"be addressed per subject.",
-                        d.line,
-                    )
-                scoped.append(name)
-            elif idx.bucketed:
-                raise CheckError(
-                    f"{name} buckets by "
-                    f"{' and '.join(p.field for p in _index_fields(idx.spec))}, so it needs a "
-                    f"bucket: write {name}:{{{scope}}}.",
-                    d.line,
-                )
-        if len(scoped) != 1:
-            raise CheckError(
-                f"reading {d.name} is fanned out by {len(scoped)} groups addressed by "
-                f"{{{scope}}}. Exactly one is needed: with none there are no subjects at all, "
-                "and the empty case -- what somebody with nothing looks like -- would hold "
-                "the whole board's answer attributed to nobody.",
-                d.line,
-            )
-
         self._statistics(d, bound, live=True, source=None)
         band, band_on, band_on_rank, band_reads = self._band(d, scope, None)
         self.readings.append(
@@ -3009,58 +2577,19 @@ class _Checker:
     # --------------------------------------------------------- projection --
 
     def _population(self, d: ProjectDecl, kind: str, expr: SetExpr) -> None:
-        """The `from` clause: which records get a row at all.
-
-        The same set language a figure's `depends` speaks, with rules of its
-        own because there is no subject here: `from` decides which records
-        *become* rows, so nothing exists yet to scope a bucket by, and a
-        projection has no depends block for a bare name to refer to. Each
-        refusal below is a case that would otherwise resolve to the empty set
-        -- and an empty population is not an error anybody sees, it is a page
-        with no rows that looks like a complete one.
-        """
+        """The `where` clause: which records get a row at all."""
         if isinstance(expr, SetOp):
             self._population(d, kind, expr.left)
             self._population(d, kind, expr.right)
             return
-        if isinstance(expr, SetRef):
-            raise CheckError(
-                f'projection {d.name} draws its population from "{expr.name}", which is '
-                "not a declared filter. A projection has no depends block to define a "
-                "named set, so `from` may only combine predicate and presence filters.",
-                expr.line,
-            )
         assert isinstance(expr, SetIndex)
-        idx = self.indexes.get(expr.index)
-        if idx is None:
-            raise CheckError(
-                f'there is no group or filter called "{expr.index}". Declared: '
-                f"{', '.join(sorted(self.indexes)) or 'none'}.",
-                expr.line,
-            )
-        if isinstance(expr.bucket, BucketScope):
-            raise CheckError(
-                f"projection {d.name}'s population scopes {expr.index} to a subject, but "
-                "`from` decides which records become rows, so there is no row to scope a "
-                "bucket by. Name the filter on its own.",
-                expr.line,
-            )
-        if idx.bucketed:
-            raise CheckError(
-                f"projection {d.name}'s population reads {expr.index}, a group bucketing "
-                f"by {' and '.join(p.field for p in _index_fields(idx.spec))} rather than "
-                "holding a single bucket. Read whole it looks for a bucket keyed by the "
-                "empty string, finds nothing, and the page is empty while looking "
-                "complete. Only a predicate or a presence filter may appear in `from`.",
-                expr.line,
-            )
+        idx = self.indexes[expr.index]
         if isinstance(idx.spec, ByAge):
             raise CheckError(
-                f"projection {d.name}'s population reads {expr.index}, which narrows by "
-                "age against the clock. Membership there is as stale as the last "
-                "reconcile, and no pointer covers a filter only a `from` reads -- moving "
-                "the dial it names would change which records are on the page and "
-                "nothing would rebuild it. Name a predicate or a presence filter instead.",
+                f"projection {d.name} keeps rows by age: {called(expr.index)}. Records are only filed "
+                "by age once a day, and a page has no number to recalculate when they are, so it "
+                "would show the wrong rows until then. Leave rows out by a value instead: "
+                "`omit when <days> > 20`.",
                 expr.line,
             )
         # Compared in id space, not raw kind: a `keyed as` kind's record keys
@@ -3070,90 +2599,44 @@ class _Checker:
         # stating the opposite of the truth.
         if idx.id_space != self._keyed.get(kind, kind):
             raise CheckError(
-                f"projection {d.name} is over {kind} and its population reads "
-                f"{expr.index}, whose members are {idx.id_space} ids. Ids from another "
-                f"space match no {kind} record, so every row would be filtered away -- "
-                "an empty page that looks like a complete one, with nothing thrown.",
+                f"projection {d.name} has a row for each {kind}, and "
+                f"{called(expr.index)} is about {idx.id_space} records. If the two really "
+                "share their ids, say so on the filter with `keyed as`.",
                 expr.line,
             )
 
-    def _scoped(self, d: ProjectDecl, kind: str) -> None:
-        """`scoped by <index>`: the one composite the request may narrow to
-        a single bucket -- a subject and a calendar period, and nothing
-        looser.
-
-        A projection's `from` refuses a scoped bucket because there is no row
-        yet to scope by; this is the request's own subject, known before any
-        row exists, so the same objection does not apply. What still must
-        hold is that the index actually names a subject crossed with a
-        period -- anything else would let `?subject=` and a window resolve
-        to a key nothing was ever bucketed under, an empty page that looks
-        complete.
-        """
+    def _scoped(self, d: ProjectDecl) -> None:
+        """`scoped by room_id, month(ended_at)`: whose page a request asks for,
+        and which period. Anything looser would let `?subject=` and a window
+        name a bucket nothing was ever filed under, which is an empty page that
+        looks complete."""
         assert d.scoped_by is not None
-        idx = self.indexes.get(d.scoped_by)
-        if idx is None:
-            raise CheckError(
-                f'projection {d.name} is scoped by "{d.scoped_by}", which is not a '
-                f"declared group or filter. Declared: {', '.join(sorted(self.indexes)) or 'none'}.",
-                d.scoped_by_line,
-            )
+        idx = self.indexes[d.scoped_by]
+        said_as = f"projection {d.name} is scoped by {d.scoped_by.partition('.by(')[2][:-1]}"
         if not isinstance(idx.spec, ByComposite) or len(idx.spec.parts) != 2:
             raise CheckError(
-                f"projection {d.name} is scoped by {d.scoped_by}, which is not a subject "
-                "crossed with a calendar period. A request narrows to one bucket by "
-                "naming a subject (`?subject=`) and a window, so the index has to be a "
-                "composite of exactly those two parts -- `group ... from (room_id, "
-                "ended_at by month)` -- or there is no bucket key for the request to "
-                "resolve to.",
+                f"{said_as}. A request names whose page it is and which period, so write "
+                "exactly those two: `scoped by room_id, month(ended_at)`.",
                 d.scoped_by_line,
             )
         subject_part, period_part = idx.spec.parts
         if subject_part.truncate is not None or subject_part.select is not None:
             raise CheckError(
-                f"projection {d.name} is scoped by {d.scoped_by}, whose first part is "
-                "itself a calendar rule. The first part is the subject `?subject=` "
-                "names -- a plain field -- and the second is the period a window "
-                "selects; this index has the shape backwards.",
+                f"{said_as}, which starts with a time. Name whose page it is and then "
+                "when: `scoped by room_id, month(ended_at)`.",
                 d.scoped_by_line,
             )
         if period_part.truncate not in ("week", "month", "quarter"):
-            what = (
-                "selects a calendar component rather than truncating to one"
-                if period_part.select is not None
-                else f"buckets by {period_part.truncate}"
-                if period_part.truncate is not None
-                else "carries no calendar rule at all"
-            )
             raise CheckError(
-                f"projection {d.name} is scoped by {d.scoped_by}, whose second part "
-                f"{what}. A "
-                "scoped page is asked for at week, month or quarter grain -- the grains "
-                "a dashboard actually pages through -- so the period part must truncate "
-                "to one of those.",
+                f"{said_as}. The second part is the period a page covers, so it is a "
+                "`week(...)`, a `month(...)` or a `quarter(...)`.",
                 d.scoped_by_line,
             )
         if period_part.zone is not None:
             raise CheckError(
-                f"projection {d.name} is scoped by {d.scoped_by}, whose period part "
-                "reads a subject's own calendar. A scoped request has no stored subject "
-                "to read a zone off before it has resolved one -- it is given a bare "
-                "`?subject=` id -- so the period here has to be cut in one calendar for "
-                "everybody. Drop the `by ... in ...` zone and let it truncate in UTC.",
-                d.scoped_by_line,
-            )
-        # Compared in id space, not raw kind: see `_population`'s identical
-        # check for why. A `scoped by` index in another kind's id space holds
-        # bucket keys built from that kind's ids, so `?subject=` and the
-        # window would resolve to a key nothing here was ever bucketed
-        # under -- every request served an empty page that looks complete.
-        if idx.id_space != self._keyed.get(kind, kind):
-            raise CheckError(
-                f"projection {d.name} is over {kind} and is scoped by {d.scoped_by}, "
-                f"whose bucket keys are built from {idx.id_space} ids. A `?subject=` "
-                f"naming a {kind} subject resolves to a bucket keyed under a different "
-                "space, matching no bucket this index ever built -- an empty page that "
-                "looks like a complete one, with nothing thrown.",
+                f"{said_as}. A page is asked for by the id of whoever it is about, before "
+                "any record of theirs has been read, so it cannot be cut on their own "
+                "calendar. Leave out the `in ...`.",
                 d.scoped_by_line,
             )
 
@@ -3162,7 +2645,7 @@ class _Checker:
         kind = d.name.split(".", 1)[0]
         self._fact_kind(kind, f"projection {d.name} is over", d.line)
         if d.scoped_by is not None:
-            self._scoped(d, kind)
+            self._scoped(d)
         if d.frm is not None:
             self._population(d, kind, d.frm)
 
@@ -3707,58 +3190,9 @@ class _Checker:
                     e.line,
                 )
             return results[0]
-        if isinstance(e, Coord):
-            raise CheckError(
-                f"{noun} {owner} reads {e.name}:{{bucket}}. A row is one record, not a "
-                "coordinate in a sequence -- a sequenced figure is read over a range by a "
-                "reading.",
-                e.line,
-            )
-        if isinstance(e, (Count, ListOf, Sum, Extreme, FieldPick, FieldTotal, BucketStat)):
-            verb = {
-                "Count": "counts",
-                "ListOf": "lists",
-                "Sum": "totals",
-                "Extreme": "takes the extreme of",
-                # A projection has one record per row already, so "the latest
-                # of a set" is an aggregate here exactly as a count is.
-                "FieldPick": "takes the extreme of",
-                "FieldTotal": "totals",
-                "BucketStat": "averages",
-            }[type(e).__name__]
-            raise CheckError(
-                f"{noun} {owner} {verb} something. A projection aggregates nothing -- those "
-                "are figures, and offering them here would be a second way to compute a "
-                "number this product claims has exactly one.",
-                e.line,
-            )
-        if isinstance(e, FigureRef):  # pragma: no cover - band-only
-            raise CheckError(
-                f"{noun} {owner} names the figure {e.name} outright. A row reads a figure "
-                "through `read:`, which binds it by name.",
-                e.line,
-            )
-        if isinstance(e, SubjectField):  # pragma: no cover - figure-only
-            raise CheckError(
-                f"{noun} {owner} reads {e.kind}.{e.field} off a subject's record. A row "
-                "IS a record: name the field in `field:` and it is bound for the row.",
-                e.line,
-            )
-        if isinstance(e, (FigureTotal, Spread)):
-            # Both aggregate across a *bucket*, and a row has none: a
-            # projection answers one row per record, at the instant it is
-            # asked, over no sequence at all. Refused by name rather than left
-            # to `assert_never`, because the natural misreading -- that this
-            # totals the page -- is a plausible number over a population
-            # nobody chose.
-            word = "totals" if isinstance(e, FigureTotal) else "spreads"
-            raise CheckError(
-                f"{noun} {owner} {word} {e.figure} across \"{e.set}\". That is an "
-                "aggregate over a bucket's members, and a row is one record with no "
-                "sequence behind it. Those are figures.",
-                e.line,
-            )
-        assert_never(e)
+        # The parser lets nothing else be written in a row: a row is one record,
+        # with nothing to count, add up or look back over.
+        raise AssertionError(f"{type(e).__name__} in a row")
 
     def _condition(self, c: Condition, bound: dict[str, str], owner: str, noun: str) -> None:
         self._row_kind(c.left, bound, set(), owner, noun)
@@ -3778,26 +3212,6 @@ class _Checker:
                         "of a reader.",
                         f.line,
                     )
-
-    def _require_set(
-        self, owner: str, name: str, sets: dict[str, SetExpr], line: int
-    ) -> None:
-        if name not in sets:
-            raise CheckError(
-                f'calculate reads "{name}", which is not a set defined in depends. Defined: '
-                f"{', '.join(sorted(sets)) or 'none'}.",
-                line,
-            )
-
-    def _require_measure(self, owner: str, name: str, line: int) -> CompiledMeasure:
-        m = self.measures.get(name)
-        if m is None:
-            raise CheckError(
-                f'there is no measure called "{name}". Declared: '
-                f"{', '.join(sorted(self.measures)) or 'none'}.",
-                line,
-            )
-        return m
 
 
 # ------------------------------------------------------------- helpers --
@@ -3865,20 +3279,6 @@ def _fact_field_hash(fields: tuple[CompiledFactField, ...]) -> list[object]:
     ]
 
 
-def _decl_word(spec: IndexBy) -> str:
-    """The keyword this declaration was written under.
-
-    For messages only: a refusal should speak the author's vocabulary --
-    "group" for the shapes that fan out, "filter" for the ones that narrow --
-    rather than the implementation's collective term for both.
-    """
-    if isinstance(spec, (ByField, ByComposite)):
-        return "group"
-    if isinstance(spec, (ByPredicate, ByPresence, ByCompare, ByEverything, ByAge)):
-        return "filter"
-    assert_never(spec)
-
-
 def _index_fields(spec: IndexBy) -> list[IndexField]:
     if isinstance(spec, ByField):
         return [spec.part]
@@ -3895,11 +3295,18 @@ def _index_fields(spec: IndexBy) -> list[IndexField]:
     assert_never(spec)
 
 
+def _own(expr: SetExpr) -> bool:
+    """Whether everything a set can hold is filed under its subject."""
+    if isinstance(expr, SetIndex):
+        return isinstance(expr.bucket, BucketScope)
+    if expr.op == "intersect":
+        return _own(expr.left) or _own(expr.right)
+    return _own(expr.left) and (expr.op == "difference" or _own(expr.right))
+
+
 def _scope_indexes(expr: SetExpr) -> list[tuple[str, object]]:
     if isinstance(expr, SetIndex):
         return [(expr.index, expr.bucket)]
-    if isinstance(expr, SetRef):
-        return []
     if isinstance(expr, SetOp):
         return _scope_indexes(expr.left) + _scope_indexes(expr.right)
     assert_never(expr)
@@ -4124,8 +3531,6 @@ def _set_hash(expr: SetExpr) -> object:
     if isinstance(expr, SetIndex):
         bucket = "scope" if isinstance(expr.bucket, BucketScope) else "all"
         return {"index": expr.index, "bucket": bucket}
-    if isinstance(expr, SetRef):
-        return {"ref": expr.name}
     if isinstance(expr, SetOp):
         return {"op": expr.op, "left": _set_hash(expr.left), "right": _set_hash(expr.right)}
     assert_never(expr)

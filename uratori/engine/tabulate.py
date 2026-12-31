@@ -16,10 +16,8 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Any, Literal
 
-from ..lang.ast import ByComposite, ByField
+from ..lang.ast import ByComposite
 from ..lang.plan import (
-    CompiledIndex,
-    CompiledMeasure,
     FigurePlan,
     Library,
     ProjectPlan,
@@ -32,16 +30,13 @@ from ..schema import Schema
 from ..store.base import EngineStore, FactSource
 from ..windows import WindowError, WindowSpec, expand_window_args, refuse_reach
 from .buckets import (
-    SEPARATOR,
     compose,
-    measure_of,
     read_path,
     resolve_span,
     subject_of,
     tail_of,
 )
 from .evaluate import band_of
-from .explain import measure_unit
 from .project import ProjectedRow, format_value, ordered, summarise
 from .serve import (
     availability,
@@ -51,7 +46,7 @@ from .serve import (
     thresholds_for,
 )
 
-Kind = Literal["figure", "reading", "projection", "summary", "group", "filter", "measure"]
+Kind = Literal["figure", "reading", "projection", "summary", "filter"]
 
 WHOLE = "all"
 """The one subject of an answer that is about everything at once."""
@@ -206,9 +201,7 @@ async def tabulate(
         summary = library.summary(target.name)
         assert summary is not None
         return await _summary(store, facts, library, schema, tenant, summary, asked)
-    if target.kind == "measure":
-        return await _measure(facts, schema, tenant, library.measures[target.name], asked)
-    return await _index(store, facts, schema, tenant, library.indexes[target.name])
+    return await _filter(store, tenant, target.name)
 
 
 async def _figure(
@@ -389,36 +382,9 @@ async def _summary(
     )
 
 
-async def _index(
-    store: EngineStore, facts: FactSource, schema: Schema, tenant: str, index: CompiledIndex
-) -> Table:
-    if not index.bucketed:
-        held = await store.members(tenant, index.name, "")
-        return Table(("records",), (Answered(WHOLE, "Kept", (float(len(held)),), (f"{len(held):,}",)),))
-    assert isinstance(index.spec, (ByComposite, ByField))
-    parts = index.spec.parts if isinstance(index.spec, ByComposite) else (index.spec.part,)
-    named = [await names(facts, schema, tenant, p.through.kind if p.through else None) for p in parts]
-    rows = []
-    for bucket, members in (await store.all_buckets(tenant, index.name)).items():
-        if members:
-            # A key of one part is whole, whatever is in it: an email is.
-            keys = bucket.split(SEPARATOR) if len(parts) > 1 else [bucket]
-            label = ", ".join(n.get(k, k) for n, k in zip(named, keys, strict=False))
-            rows.append(Answered(bucket, label, (float(len(members)),), (f"{len(members):,}",)))
-    return Table(("records",), tuple(rows))
-
-
-async def _measure(
-    facts: FactSource, schema: Schema, tenant: str, measure: CompiledMeasure, asked: Asked
-) -> Table:
-    named = await names(facts, schema, tenant, measure.kind)
-    rows = []
-    for row in await facts.of_kind(tenant, measure.kind):
-        value = measure_of(measure, row.value, asked.at_ms)
-        rows.append(
-            Answered(row.key, named.get(row.key, row.key), (value,), (shown(value, measure_unit(measure)),))
-        )
-    return Table(("Answer",), tuple(rows))
+async def _filter(store: EngineStore, tenant: str, name: str) -> Table:
+    held = await store.members(tenant, name, "")
+    return Table(("records",), (Answered(WHOLE, "Kept", (float(len(held)),), (f"{len(held):,}",)),))
 
 
 async def comparable(

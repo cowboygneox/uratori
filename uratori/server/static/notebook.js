@@ -31,8 +31,7 @@ const few = (n, one, many) => `${n.toLocaleString('en')} ${n === 1 ? one : many 
 
 const KINDS = [
   ['figure', 'Figures'], ['reading', 'Readings'], ['projection', 'Projections'],
-  ['summary', 'Summaries'], ['bundle', 'Bundles'], ['group', 'Groups'], ['filter', 'Filters'],
-  ['measure', 'Measures'],
+  ['summary', 'Summaries'], ['bundle', 'Bundles'], ['filter', 'Filters'],
 ];
 // Steps that are the working itself, against those that only pick records.
 const CALC = new Set(['read', 'figures', 'fields', 'work', 'check', 'band', 'carry']);
@@ -525,7 +524,7 @@ export async function notebookView(params) {
     const point = (on) => surface.mark(on ? step.line : null);
     const narrows = step.after !== null && (step.before !== null || step.kind === 'choose');
     const parts = body(step, above);
-    const key = `${owner} ${step.set ?? ''} ${step.code}`;
+    const key = `${owner} ${step.code}`;
     const shown = parts.length > 0 && (held.open.get(key) ?? CALC.has(step.kind));
     const box = el('div', { class: 'nb-body', hidden: shown ? undefined : '' });
     // Built on first opening: a step can hold two hundred rows a side.
@@ -547,7 +546,7 @@ export async function notebookView(params) {
       toggles.push(button);
       return button;
     };
-    const code = `${step.set && narrows && step.kind === 'choose' ? `${step.set} = ` : ''}${step.code}`;
+    const code = step.code;
     const said = step.worked ?? step.rule;
     return el('li', {
       // A step that let everything through is quieter than one that decided something.

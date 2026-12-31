@@ -79,60 +79,51 @@ fact shop_limit:
     seconds as number
     set_at as moment
 
-group shop_order.carried_by from courier_id
 filter shop_order.open where status != "delivered"
-group shop_order.delivered_by_day from (courier_id, delivered_at by day in shop_courier.timezone)
-group shop_order.by_tag from tag_ids.tag
-group shop_limit.set_for from courier_id
-group shop_limit.set_by_day from (courier_id, set_at by day)
 
-measure shop_order.riding_seconds = delivered_at - picked_up_at
-measure shop_limit.orders_allowed = orders in count
 
 # How many orders this courier is cleared to hold at once.
 figure shop_courier.hand_limit:
     display "{shop_courier} may hold {value}"
-    depends:
-        set = shop_limit.set_for:{shop_courier}
-    calculate:
-        sum(shop_limit.orders_allowed over set)
+    unit count
+    select sum(orders)
+    from shop_limit
+    group by courier_id
 
 # How long a round is meant to take, as last set -- carried across the days
 # nobody moved it.
-figure shop_courier.ride_budget bucketed:
+figure shop_courier.ride_budget:
     display "{shop_courier} ride budget"
     unit duration
-    depends:
-        set = shop_limit.set_by_day:{shop_courier}
-    calculate:
-        latest(shop_limit.seconds over set) carried forward
+    select latest(seconds) carried forward
+    from shop_limit
+    group by courier_id, day(set_at)
 
 # Orders in hand right now.
 figure shop_courier.carrying:
     display "{shop_courier} has {value} in hand"
-    depends:
-        mine = shop_order.carried_by:{shop_courier} & shop_order.open
-    calculate:
-        count(mine)
+    select count(*)
+    from shop_order
+    where open
+    group by courier_id
+
     band:
         when value >= shop_courier.hand_limit then "over"
         otherwise "ok"
 
 # Every delivery's ride time, day by day.
-figure shop_courier.ride_times bucketed:
+figure shop_courier.ride_times:
     display "{shop_courier} rides"
-    depends:
-        done = shop_order.delivered_by_day:{shop_courier}
-    calculate:
-        list(shop_order.riding_seconds over done)
+    select list(delivered_at - picked_up_at)
+    from shop_order
+    group by courier_id, day(delivered_at) in shop_courier.timezone
 
 # How many orders wear this tag.
 figure shop_tag.orders:
     display "{shop_tag} tagged {value}"
-    depends:
-        tagged = shop_order.by_tag:{shop_tag}
-    calculate:
-        count(tagged)
+    select count(*)
+    from shop_order
+    group by tag_ids.tag
 
 # The typical ride, over a window.
 reading shop_courier.typical_ride(range):
@@ -140,17 +131,13 @@ reading shop_courier.typical_ride(range):
     band on worst:
         when value > shop_courier.ride_budget then "over"
         otherwise "ok"
-    depends:
-        rides = shop_courier.ride_times in range
-    requires:
-        at least 2 values in rides
-    calculate:
-        mean(rides)
-        worst(rides)
+    select mean, worst
+    from shop_courier.ride_times
+    requires at least 2 values
 
 # One row per order, alphabetically.
 projection shop_order.board:
-    sort by ref ascending
+    order by ref
 
     field:
         ref = ref as text
@@ -304,10 +291,8 @@ reading shop_courier.ride_total(range):
     band on sum:
         when value > 10 hours then "over"
         otherwise "ok"
-    depends:
-        rides = shop_courier.ride_times in range
-    calculate:
-        sum(rides)
+    select sum
+    from shop_courier.ride_times
 
 # The band's unwritten default: it judges the mean.
 reading shop_courier.usual_ride(range):
@@ -315,10 +300,8 @@ reading shop_courier.usual_ride(range):
     band:
         when value > 1 hours then "over"
         otherwise "ok"
-    depends:
-        rides = shop_courier.ride_times in range
-    calculate:
-        mean(rides)
+    select mean
+    from shop_courier.ride_times
 """
         put = await http.put("/schema", json=PARITY_SCHEMA)
         assert put.status_code == 200, put.text
@@ -707,10 +690,10 @@ LIVE_TAIL = """
 # Orders in hand right now, against the clock.
 reading shop_courier.queue():
     display "{shop_courier} queue"
-    depends:
-        waiting = shop_order.riding_seconds over (shop_order.carried_by:{shop_courier} & shop_order.open)
-    calculate:
-        count(waiting)
+    select count(*), worst(now - picked_up_at)
+    from shop_order
+    where open
+    group by courier_id
 
 # A tile with a live member.
 bundle shop_courier.live_card:
@@ -960,8 +943,8 @@ async def test_every_threshold_entry_point_reaches_the_page_as_an_edge(
         assert ("figure", "shop_courier.ride_budget") in edges[
             "shop_courier.typical_ride"
         ], "a reading's band threshold"
-        assert ("fact", "shop_courier") in edges["shop_order.delivered_by_day"], (
-            "a group's calendar, which is a field on the subject's record"
+        assert ("fact", "shop_courier") in edges["shop_courier.ride_times"], (
+            "a day's calendar, which is a field on the subject's record"
         )
         # And the closure carries them to the tile, whose page shows the same
         # lines through the same moved_by rendering. `moved_by` is leaves
@@ -1046,7 +1029,7 @@ def test_the_editor_knows_every_word_a_figure_header_can_carry() -> None:
         | set(_parse._Parser._GRAINS)
         | set(_parse._Parser._ORDINALS)
         | set(_parse._Parser._WEEKDAYS)
-        | {"bucketed", "carried", "forward", "until", "excluding", "gone", "carrying", "overdue", "of"}
+        | {"carried", "forward", "until", "excluding", "gone", "carrying", "overdue", "of"}
     )
     for word in sorted(words):
         assert f"'{word}'" in source, (
@@ -1061,9 +1044,8 @@ def test_a_carried_figures_declaration_reaches_the_page_whole() -> None:
 
     It fails quietly when it does not -- the block is not found and the pane
     serves a *blank* formula, which is a figure nobody can read on the very
-    surface that exists so they can. Both new header words are covered
-    together with the calculation's suffix, because all three are new places
-    the pattern could miss.
+    surface that exists so they can. The calculation's suffix is
+    covered too, because it is one more place the pattern could stop short.
     """
     from tests.test_onchange import CARRIED, compile_world
     from uratori.lang.source import declaration_source
@@ -1071,9 +1053,9 @@ def test_a_carried_figures_declaration_reaches_the_page_whole() -> None:
     lib = compile_world(CARRIED)
     text = declaration_source(lib, "site.target_month")
     assert text, "a carried figure served no formula at all"
-    assert "bucketed" in text
+    assert "month(set_at) in site.timezone" in text
     assert "carried forward" in text, (
         "the suffix that says what the buckets between changes mean was cut "
         "from the text a reader checks the number against"
     )
-    assert "latest(setting_change.value over sets)" in text
+    assert "latest(value)" in text

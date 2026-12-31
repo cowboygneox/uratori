@@ -858,19 +858,11 @@ def _keys_for(
             # and no subject to miss on, which is the whole point of it.
             zone_name = part.zone.named
         elif part.zone is not None:
-            assert part.zone.field is not None
-            if subject is not None:
-                # The subject's own calendar. Absent means the subject has no
-                # calendar recorded, and a record cannot be filed under a day
-                # nobody has said how to cut -- so it is in no bucket, never
-                # in UTC's.
-                zone_name = (zones or {}).get(subject)
-            else:
-                # No subject part, so the record is the thing: read the
-                # calendar off it directly. The checker has already required
-                # the kind named to be this record's own.
-                held = read_path(record, part.zone.field)
-                zone_name = str(held[0]) if len(held) == 1 else None
+            # The subject's own calendar. Absent means the subject has no
+            # calendar recorded, and a record cannot be filed under a day
+            # nobody has said how to cut -- so it is in no bucket, never in
+            # UTC's.
+            zone_name = (zones or {}).get(subject) if subject is not None else None
             if zone_name is None:
                 return []
         if part.until is not None:

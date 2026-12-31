@@ -134,28 +134,21 @@ def test_a_delta_cell_is_never_computed_from_a_value_outside_the_points() -> Non
 # --------------------------------------------------------- the grammar --
 
 BASE = """
-group code_change.merged_by_day from (authorAccountId through team_person.accounts.accountId, mergedAt by day)
-group work_issue.delivered_by_day from (assigneeAccountId through team_person.accounts.accountId, completedAt by day)
-group code_review_request.asked_of from reviewerAccountId through team_person.accounts.accountId
 filter code_review_request.pending where pending == true
-measure code_change.open_seconds = mergedAt - createdAt
-measure code_review_request.waiting_seconds = now - requestedAt
 
 # Time to merge.
-figure team_person.time_to_merge bucketed:
+figure team_person.time_to_merge:
     display "{team_person} to merge"
-    depends:
-        merged = code_change.merged_by_day:{team_person}
-    calculate:
-        list(code_change.open_seconds over merged)
+    select list(mergedAt - createdAt)
+    from code_change
+    group by authorAccountId through team_person.accounts.accountId, day(mergedAt)
 
 # Delivered per day.
-figure team_person.delivered bucketed:
+figure team_person.delivered:
     display "{team_person} delivered"
-    depends:
-        done = work_issue.delivered_by_day:{team_person}
-    calculate:
-        count(done)
+    select count(*)
+    from work_issue
+    group by assigneeAccountId through team_person.accounts.accountId, day(completedAt)
 """
 
 
@@ -175,11 +168,8 @@ def test_delta_compiles_over_a_windowed_reading() -> None:
 # How the merge time moved.
 reading team_person.merge_trend(range):
     display "{team_person} merge trend"
-    depends:
-        t = team_person.time_to_merge in range
-    calculate:
-        median(t)
-        delta(t)
+    select median, delta
+    from team_person.time_to_merge
 """
     )
     plan = lib.reading("team_person.merge_trend")
@@ -198,10 +188,8 @@ def test_delta_is_allowed_over_a_count_figure() -> None:
 # How delivery moved.
 reading team_person.delivery_trend(range):
     display "{team_person} delivery trend"
-    depends:
-        d = team_person.delivered in range
-    calculate:
-        delta(d)
+    select delta
+    from team_person.delivered
 """
     )
     assert lib.reading("team_person.delivery_trend") is not None
@@ -216,10 +204,10 @@ def test_a_live_reading_may_not_take_a_delta() -> None:
 # Pending, now.
 reading team_person.pending():
     display "{team_person} pending"
-    depends:
-        waiting = code_review_request.waiting_seconds over (code_review_request.asked_of:{team_person} & code_review_request.pending)
-    calculate:
-        delta(waiting)
+    select delta(now - requestedAt)
+    from code_review_request
+    where pending
+    group by reviewerAccountId through team_person.accounts.accountId
 """,
         "delta",
         "measures records as they stand",
@@ -232,11 +220,8 @@ def test_two_deltas_are_refused_the_way_two_series_are() -> None:
 # Twice over.
 reading team_person.twice(range):
     display "{team_person} twice"
-    depends:
-        t = team_person.time_to_merge in range
-    calculate:
-        delta(t)
-        delta(t)
+    select delta, delta
+    from team_person.time_to_merge
 """,
         "two deltas",
     )
@@ -257,10 +242,8 @@ reading team_person.banded(range):
     band on delta:
         when value > 0 then "over"
         otherwise "ok"
-    depends:
-        t = team_person.time_to_merge in range
-    calculate:
-        delta(t)
+    select delta
+    from team_person.time_to_merge
 """,
         "delta",
         "one cell per bucket",
@@ -268,8 +251,7 @@ reading team_person.banded(range):
 
 
 def test_delta_takes_no_grain() -> None:
-    """No stride and no offset variants either -- each would be a second
-    spelling of a question no definition has asked."""
+    """Its cells are the figure's own buckets, so there is nothing to choose."""
     with pytest.raises(Exception) as caught:
         compile_source(
             BASE
@@ -277,13 +259,11 @@ def test_delta_takes_no_grain() -> None:
 # Grained.
 reading team_person.grained(range):
     display "{team_person} grained"
-    depends:
-        t = team_person.time_to_merge in range
-    calculate:
-        delta(t) by hour
+    select delta by hour
+    from team_person.time_to_merge
 """
         )
-    assert "series" in str(caught.value)
+    assert "write a figure kept that way" in str(caught.value)
 
 
 # ----------------------------------------------- the range really bounds --
@@ -295,11 +275,8 @@ DAILY = compile_source(
 # How the merge time moved, day to day.
 reading team_person.merge_trend(range):
     display "{team_person} merge trend"
-    depends:
-        t = team_person.time_to_merge in range
-    calculate:
-        median(t)
-        delta(t)
+    select median, delta
+    from team_person.time_to_merge
 """
 )
 
@@ -357,7 +334,7 @@ async def _seeded() -> tuple[SpyStore, float]:
             settings_fingerprint="",
         ),
     )
-    await store.set_buckets(tenant, "code_change.merged_by_day", "c1", ["p1@2026-03-10"])
+    await store.set_buckets(tenant, "code_change.by(authorAccountId through team_person.accounts.accountId, day(mergedAt))", "c1", ["p1@2026-03-10"])
     for day, value in (
         ("2026-03-01", [100.0]),  # well before the window -- must never be read
         ("2026-03-07", [900.0]),  # the day *before* the window opens
@@ -452,13 +429,9 @@ async def test_a_failed_floor_withholds_the_delta_with_every_other_statistic() -
 # How the merge time moved, if there is enough of it.
 reading team_person.fussy(range):
     display "{team_person} fussy"
-    depends:
-        t = team_person.time_to_merge in range
-    requires:
-        at least 50 values in t
-    calculate:
-        median(t)
-        delta(t)
+    select median, delta
+    from team_person.time_to_merge
+    requires at least 50 values
 """
     )
     reading = lib.reading("team_person.fussy")
@@ -497,25 +470,20 @@ async def test_the_delta_cells_are_served_rendered_and_signed() -> None:
 AMOUNT_DAILY = compile_source(
     BASE
     + """
-measure work_issue.cost = costCents in amount
 
 # Spend, day by day.
-figure team_person.spend bucketed:
+figure team_person.spend:
     display "{team_person} spend"
-    depends:
-        done = work_issue.delivered_by_day:{team_person}
-    calculate:
-        sum(work_issue.cost over done)
+    unit amount
+    select sum(costCents)
+    from work_issue
+    group by assigneeAccountId through team_person.accounts.accountId, day(completedAt)
 
 # How spend moved, day to day.
 reading team_person.spend_trend(range):
     display "{team_person} spend trend"
-    depends:
-        s = team_person.spend in range
-    calculate:
-        sum(s)
-        series(s)
-        delta(s)
+    select sum, series, delta
+    from team_person.spend
 """
 )
 
@@ -530,7 +498,7 @@ async def _seeded_amount() -> tuple[SpyStore, float]:
         figure.name,
         Pointer(version=figure.version, settings_fingerprint=""),
     )
-    await store.set_buckets(tenant, "work_issue.delivered_by_day", "c1", ["p1@2026-03-10"])
+    await store.set_buckets(tenant, "work_issue.by(assigneeAccountId through team_person.accounts.accountId, day(completedAt))", "c1", ["p1@2026-03-10"])
     for day, value in (
         ("2026-03-01", [100.0]),  # well before the window -- must never be read
         ("2026-03-08", [1547.4899999999998]),  # the window's oldest day
@@ -579,41 +547,32 @@ async def test_an_amount_reading_renders_sum_series_and_delta_compactly() -> Non
 EFFORT_DAILY = compile_source(
     BASE
     + """
-measure work_issue.estimate = estimateSeconds in effort
 
 # Delivered estimate, day by day.
-figure team_person.effort_delivered bucketed:
+figure team_person.effort_delivered:
     display "{team_person} delivered"
-    depends:
-        done = work_issue.delivered_by_day:{team_person}
-    calculate:
-        sum(work_issue.estimate over done)
+    unit effort
+    select sum(estimateSeconds)
+    from work_issue
+    group by assigneeAccountId through team_person.accounts.accountId, day(completedAt)
 
 # Delivered estimate, summed over a window, with its shape and its movement.
 reading team_person.velocity(range):
     display "{team_person} velocity"
-    depends:
-        d = team_person.effort_delivered in range
-    calculate:
-        sum(d)
-        series(d)
-        delta(d)
+    select sum, series, delta
+    from team_person.effort_delivered
 
 # Delivered estimate, per day of the window -- a rate, not a total.
 reading team_person.effort_rate(range):
     display "{team_person} rate"
-    depends:
-        d = team_person.effort_delivered in range
-    calculate:
-        per_bucket(d)
+    select per_bucket
+    from team_person.effort_delivered
 
 # Delivered estimate, the p90 day of the window.
 reading team_person.effort_p90(range):
     display "{team_person} p90"
-    depends:
-        d = team_person.effort_delivered in range
-    calculate:
-        percentile 90 of d
+    select percentile 90
+    from team_person.effort_delivered
 
 # Delivered estimate, banded against a team's own pace.
 reading team_person.effort_banded(range):
@@ -621,10 +580,8 @@ reading team_person.effort_banded(range):
     band on sum:
         when value >= 2 days then "over"
         otherwise "ok"
-    depends:
-        d = team_person.effort_delivered in range
-    calculate:
-        sum(d)
+    select sum
+    from team_person.effort_delivered
 """
 )
 
@@ -639,7 +596,7 @@ async def _seeded_effort() -> tuple[SpyStore, float]:
         figure.name,
         Pointer(version=figure.version, settings_fingerprint=""),
     )
-    await store.set_buckets(tenant, "work_issue.delivered_by_day", "c1", ["p1@2026-03-10"])
+    await store.set_buckets(tenant, "work_issue.by(assigneeAccountId through team_person.accounts.accountId, day(completedAt))", "c1", ["p1@2026-03-10"])
     for day, value in (
         ("2026-03-08", [3600.0]),  # the window's oldest day, 1h
         ("2026-03-09", [7200.0]),  # 2h -- the middle day
@@ -665,7 +622,7 @@ async def _seeded_effort_totalling(seconds: float) -> tuple[SpyStore, float]:
         figure.name,
         Pointer(version=figure.version, settings_fingerprint=""),
     )
-    await store.set_buckets(tenant, "work_issue.delivered_by_day", "c1", ["p1@2026-03-10"])
+    await store.set_buckets(tenant, "work_issue.by(assigneeAccountId through team_person.accounts.accountId, day(completedAt))", "c1", ["p1@2026-03-10"])
     await store.save(
         tenant, figure.name, figure.version, "p1@2026-03-10", [seconds], (), "P One"
     )
@@ -847,15 +804,13 @@ def test_a_delta_over_a_sub_day_figure_is_refused_rather_than_served_empty() -> 
     by a different road.
     """
     sub_day = """
-group work_issue.by_quarter from (assigneeAccountId through team_person.accounts.accountId, completedAt by 15 minutes)
 
 # Delivered per quarter-hour.
-figure team_person.quarter_volume bucketed:
+figure team_person.quarter_volume:
     display "{team_person} per quarter"
-    depends:
-        done = work_issue.by_quarter:{team_person}
-    calculate:
-        count(done)
+    select count(*)
+    from work_issue
+    group by assigneeAccountId through team_person.accounts.accountId, 15 minutes(completedAt)
 """
     refuses(
         sub_day
@@ -863,10 +818,8 @@ figure team_person.quarter_volume bucketed:
 # Trend, too finely.
 reading team_person.quarter_trend(range):
     display "{team_person} quarter trend"
-    depends:
-        q = team_person.quarter_volume in range
-    calculate:
-        delta(q)
+    select delta
+    from team_person.quarter_volume
 """,
         "15 minutes",
         "the raw collection the payload exists to withhold",
@@ -879,10 +832,8 @@ reading team_person.quarter_trend(range):
 # Trend, at the day.
 reading team_person.day_trend(range):
     display "{team_person} day trend"
-    depends:
-        d = team_person.delivered in range
-    calculate:
-        delta(d)
+    select delta
+    from team_person.delivered
 """
     ).reading("team_person.day_trend") is not None
 
@@ -899,10 +850,8 @@ reading team_person.banded_series(range):
     band on series:
         when value > 0 then "over"
         otherwise "ok"
-    depends:
-        t = team_person.time_to_merge in range
-    calculate:
-        series(t)
+    select series
+    from team_person.time_to_merge
 """,
         "series",
         "one cell per bucket",
@@ -918,11 +867,8 @@ reading team_person.banded_median(range):
     band on median:
         when value > 7 days then "over"
         otherwise "ok"
-    depends:
-        t = team_person.time_to_merge in range
-    calculate:
-        median(t)
-        delta(t)
+    select median, delta
+    from team_person.time_to_merge
 """
     ).reading("team_person.banded_median") is not None
 
@@ -939,10 +885,8 @@ def test_adding_a_delta_moves_the_readings_version_and_nothing_elses() -> None:
 # Merge pace.
 reading team_person.pace(range):
     display "{team_person} pace"
-    depends:
-        t = team_person.time_to_merge in range
-    calculate:
-        median(t)
+    select median
+    from team_person.time_to_merge
 """
     )
     with_delta = compile_source(
@@ -951,11 +895,8 @@ reading team_person.pace(range):
 # Merge pace.
 reading team_person.pace(range):
     display "{team_person} pace"
-    depends:
-        t = team_person.time_to_merge in range
-    calculate:
-        median(t)
-        delta(t)
+    select median, delta
+    from team_person.time_to_merge
 """
     )
     before = without.reading("team_person.pace")

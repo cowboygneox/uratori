@@ -20,7 +20,7 @@ import uuid
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import fields, is_dataclass
 from datetime import UTC, datetime, timedelta
-from typing import Any, get_args
+from typing import Any, get_args, get_type_hints
 
 import asyncpg
 import pytest
@@ -37,6 +37,7 @@ from uratori import (
 from uratori.engine import serve
 from uratori.engine.engine import ENGINE
 from uratori.lang import ast
+from uratori.lang.parse import parse
 from uratori.store import Pointer
 from uratori.store.postgres import PostgresEngineStore
 
@@ -63,6 +64,7 @@ fact order:
     depot as text
     status as text
     parent as text
+    rush as flag
     weight as number
     score as number
     placed as moment
@@ -90,117 +92,126 @@ fact depot:
 """
 
 FIGURES = """
-group order.by_day from (courier, placed by day{zone})
-group order.by_month from (courier, placed by month)
-group order.by_depot from (courier, depot)
-group order.weeks from (courier, placed until due by week)
-group order.by_courier from courier{hop}
-group order.by_quarter from (courier, placed by quarter)
-group order.by_hour from (courier, placed by hour)
-group order.by_slot from (courier, placed by 15 minutes)
-group order.by_minute from (courier, placed by minute)
-group order.by_week from (courier, placed by week in "Asia/Tokyo")
-group order.first_mondays from (courier, placed by first monday of month)
-group order.weeks_left from (courier, placed until due by week excluding weeks gone)
-group order.weeks_late from (courier, placed until due by week carrying overdue weeks)
-group order.itself from ref
-group order.under from parent
-group order.own_weeks from (ref, placed until due by week)
-group touch.by_week from (order, at by week)
-group touch.by_order from order
-group touch.by_month from (order, at by month)
-group order.months from (courier, placed until due by month)
-group order.days_left from (courier, placed until due by day excluding days gone in "Asia/Tokyo")
 filter order.recent where placed younger than 30 days
 filter order.lapsed where placed older than score
-measure order.taken = due - placed
-measure order.when = moment placed
 filter order.open where status != "done"
 filter order.scored where score is set
 filter order.unscored where score is not set
 filter order.old where placed older than 20 days
-filter order.heavy where weight > 2
-filter order.not_light where weight >= 2
-filter order.light where weight < 2
-filter order.not_heavy where weight <= 2
 filter order.stale where placed older than {stale}
 filter inspection.passed keyed as order where passed == true
-measure order.kilos = weight in count
 
 # Open orders.
 figure courier.carrying:
     display "x"
-    depends:
-        mine = order.by_courier:{courier} & order.open
-    calculate:
-        count(mine)
+    select count(*)
+    from order
+    where open
+    group by courier{hop}
 
-# Every way of combining sets.
+# Every way of combining conditions.
 figure courier.mixed:
     display "x"
+    select count(*)
+    from order
+    where (scored or old) and not stale
+    group by courier{hop}
+
+# See above, and a condition on another kind under the same keys.
+figure courier.mixed_good:
+    display "x"
+    select count(*)
+    from order
+    where (scored or old) and not stale and inspection.passed
+    group by courier{hop}
+
+# One of those less the other.
+figure courier.mixed_bad:
+    display "x"
     unit count
-    depends:
-        mine = order.by_courier:{courier} & (order.scored | order.old) - order.stale
-        good = mine & inspection.passed
-    calculate:
-        count(mine) - count(good)
+    select courier.mixed - courier.mixed_good
 
 # Every way of comparing a record's number with a written one.
-figure courier.compared:
+figure courier.heavy:
     display "x"
-    unit count
-    depends:
-        heavy = order.by_courier:{courier} & order.heavy
-        not_light = order.by_courier:{courier} & order.not_light
-        light = order.by_courier:{courier} & order.light
-        not_heavy = order.by_courier:{courier} - order.not_heavy
-    calculate:
-        count(heavy) + count(not_light) * 100 + count(light) * 10000 + count(not_heavy) * 1000000
+    select count(*)
+    from order
+    where weight > 2
+    group by courier{hop}
 
-# A measure, summed.
+# See above.
+figure courier.not_light:
+    display "x"
+    select count(*)
+    from order
+    where weight >= 2
+    group by courier{hop}
+
+# See above.
+figure courier.light:
+    display "x"
+    select count(*)
+    from order
+    where weight < 2
+    group by courier{hop}
+
+# See above, turned round.
+figure courier.not_heavy:
+    display "x"
+    select count(*)
+    from order
+    where not weight <= 2
+    group by courier{hop}
+
+# A list to be in, and a yes-or-no field.
+figure courier.listed:
+    display "x"
+    select count(*)
+    from order
+    where status in ("done", "open") and not rush
+    group by courier{hop}
+
+# A field, summed over some.
 figure courier.load:
     display "x"
-    depends:
-        mine = order.by_courier:{courier} & order.unscored
-    calculate:
-        sum(order.kilos over mine)
+    unit count
+    select sum(weight)
+    from order
+    where unscored
+    group by courier{hop}
 
 # A field, summed.
 figure courier.weight:
     display "x"
     unit count
-    depends:
-        mine = order.by_courier:{courier}
-    calculate:
-        sum(order.weight over mine)
+    select sum(weight)
+    from order
+    group by courier{hop}
 
-# The subject's own record, beside a set.
+# The subject's own record, beside a count.
 figure courier.spare:
     display "x"
     unit count
-    depends:
-        mine = order.by_courier:{courier}
-    calculate:
-        courier.limit - count(mine)
+    select courier.limit - count(*)
+    from order
+    group by courier{hop}
 
-# The subject's own record, beside another figure and no set at all.
+# The subject's own record, beside another figure and no records at all.
 figure courier.room:
     display "x"
     unit count
-    calculate:
-        courier.limit - courier.carrying
+    select courier.limit - courier.carrying
 
 # A figure over that one.
 figure courier.room_doubled:
     display "x"
     unit count
-    calculate:
-        courier.room * 2
+    select courier.room * 2
 
 # A ladder that reads the record.
 figure courier.level:
     display "x"
-    calculate:
+    select
         when courier.carrying > courier.limit then "over"
         otherwise "ok"
 
@@ -208,91 +219,82 @@ figure courier.level:
 figure order.beside:
     display "x"
     unit count
-    depends:
-        mine = order.under:{order}
-    calculate:
-        order.weight + sum(order.weight over mine)
+    select order.weight + sum(weight)
+    from order
+    group by parent
 
 # How often an order was handled at all.
 figure order.handled:
     display "x"
-    depends:
-        mine = touch.by_order:{order}
-    calculate:
-        count(mine)
+    select count(*)
+    from touch
+    group by order
 
-# That, over orders that need not be the courier's.
-figure courier.everyones_handled:
+# That, over the orders a courier has.
+figure courier.all_handled:
     display "x"
-    depends:
-        either = order.by_courier:{courier} | order.scored
-    calculate:
-        sum(order.handled over either)
+    select sum(order.handled)
+    from order
+    where open or scored
+    group by courier{hop}
 
 # What the orders weigh, shared across every week there are orders in: one
 # order lasting longer thins every week's share.
-figure courier.weekly_budget bucketed:
+figure courier.weekly_budget:
     display "x"
-    depends:
-        mine = order.weeks:{courier}
-    calculate:
-        spread(courier.weight over mine)
+    select spread(courier.weight)
+    from order
+    group by courier, week(placed until due)
 
 # A pair that reads the courier's own record, and a pair that reads that one.
-figure courier.room_there across depot:
+figure courier.room_there:
     display "x"
     unit count
-    depends:
-        mine = order.by_depot:{courier}
-    calculate:
-        courier.limit - count(mine)
+    select courier.limit - count(*)
+    from order
+    group by courier, depot as depot
 
 # See above.
-figure courier.room_there_twice across depot:
+figure courier.room_there_twice:
     display "x"
     unit count
-    depends:
-        mine = order.by_depot:{courier}
-    calculate:
-        courier.room_there + count(mine)
+    select courier.room_there + count(*)
+    from order
+    group by courier, depot as depot
 
 # A list carried forward, whose months can be emptied without leaving.
-figure courier.times bucketed:
+figure courier.times:
     display "x"
-    depends:
-        mine = order.by_month:{courier}
-    calculate:
-        list(order.taken over mine) carried forward
+    select list(due - placed) carried forward
+    from order
+    group by courier, month(placed)
 
 # A carried value, added up by somebody else: a month beginning moves both.
-figure order.goal bucketed:
+figure order.goal:
     display "x"
     unit count
-    depends:
-        mine = touch.by_month:{order}
-    calculate:
-        latest(touch.value over mine) carried forward
+    select latest(value) carried forward
+    from touch
+    group by order, month(at)
 
 # See above.
-figure courier.goals bucketed:
+figure courier.goals:
     display "x"
-    depends:
-        mine = order.months:{courier}
-    calculate:
-        sum(order.goal over mine)
+    select sum(order.goal)
+    from order
+    group by courier, month(placed until due)
 
 # Days still to come, by a calendar that is not UTC.
-figure courier.days_left bucketed:
+figure courier.days_left:
     display "x"
-    depends:
-        mine = order.days_left:{courier}
-    calculate:
-        count(mine)
+    select count(*)
+    from order
+    group by courier, day(placed until due) excluding days gone in "Asia/Tokyo"
 
 # Every way one number can be held against another.
 figure courier.against_limit:
     display "x"
-    calculate:
+    select
         when courier.limit is nothing then "no limit"
         when courier.carrying == courier.limit then "at it"
         when courier.carrying <= 1 then "hardly any"
@@ -303,271 +305,254 @@ figure courier.against_limit:
         otherwise "over"
 
 # Split across a second subject, and added back up.
-figure courier.by_depot across depot:
+figure courier.by_depot:
     display "{courier} {depot}"
-    depends:
-        mine = order.by_depot:{courier} & order.open
-    calculate:
-        count(mine)
+    select count(*)
+    from order
+    where open
+    group by courier, depot as depot
 
 # The parts, added up.
 figure courier.all_depots:
     display "x"
-    calculate:
-        sum(courier.by_depot)
+    select sum(courier.by_depot)
 
 # One value a day.
-figure courier.daily bucketed:
+figure courier.daily:
     display "x"
-    depends:
-        mine = order.by_day:{courier}
-    calculate:
-        count(mine)
+    select count(*)
+    from order
+    group by courier, day(placed){zone}
 
 # One value a day, off the figure above and the subject's own record.
-figure courier.daily_room bucketed:
+figure courier.daily_room:
     display "x"
     unit count
-    calculate:
-        courier.limit - courier.daily:{bucket}
+    select courier.limit - courier.daily
 
 # One value a week, for every week an order spans.
-figure courier.weekly bucketed:
+figure courier.weekly:
     display "x"
-    depends:
-        mine = order.weeks:{courier} & order.open
-    calculate:
-        count(mine)
+    select count(*)
+    from order
+    where open
+    group by courier, week(placed until due)
 
 # The month's last weight, carried across the months without one.
-figure courier.monthly bucketed:
+figure courier.monthly:
     display "x"
     unit count
-    depends:
-        mine = order.by_month:{courier}
-    calculate:
-        latest(order.weight over mine) carried forward
+    select latest(weight) carried forward
+    from order
+    group by courier, month(placed)
 
 # One value a month, off the figure above and the subject's own record.
-figure courier.monthly_room bucketed:
+figure courier.monthly_room:
     display "x"
     unit count
-    calculate:
-        courier.limit - courier.monthly:{bucket}
+    select courier.limit - courier.monthly
+
+# One value a month, and none carried.
+figure courier.monthly_count:
+    display "x"
+    select count(*)
+    from order
+    group by courier, month(placed)
+
+# See above, some of them.
+figure courier.monthly_open:
+    display "x"
+    select count(*)
+    from order
+    where open
+    group by courier, month(placed)
+
+# One month over the same month.
+figure courier.monthly_share:
+    display "x"
+    unit share
+    select courier.monthly_open / courier.monthly_count
+
+# One depot over the same depot.
+figure courier.depot_share:
+    display "x"
+    unit share
+    select courier.by_depot / courier.room_there
 """
 
 MORE = """
 # Orders that week.
-figure courier.week_tokyo bucketed:
+figure courier.week_tokyo:
     display "x"
-    depends:
-        mine = order.by_week:{courier}
-    calculate:
-        count(mine)
+    select count(*)
+    from order
+    group by courier, week(placed) in "Asia/Tokyo"
 
 # Orders that quarter.
-figure courier.quarterly bucketed:
+figure courier.quarterly:
     display "x"
-    depends:
-        mine = order.by_quarter:{courier}
-    calculate:
-        count(mine)
+    select count(*)
+    from order
+    group by courier, quarter(placed)
 
 # Orders that hour.
-figure courier.hourly bucketed:
+figure courier.hourly:
     display "x"
-    depends:
-        mine = order.by_hour:{courier}
-    calculate:
-        count(mine)
+    select count(*)
+    from order
+    group by courier, hour(placed)
 
 # Orders that quarter of an hour.
-figure courier.slots bucketed:
+figure courier.slots:
     display "x"
-    depends:
-        mine = order.by_slot:{courier}
-    calculate:
-        count(mine)
+    select count(*)
+    from order
+    group by courier, 15 minutes(placed)
 
 # Orders that minute.
-figure courier.minutes bucketed:
+figure courier.minutes:
     display "x"
-    depends:
-        mine = order.by_minute:{courier}
-    calculate:
-        count(mine)
+    select count(*)
+    from order
+    group by courier, minute(placed)
 
 # Orders on the first Monday.
-figure courier.mondays bucketed:
+figure courier.mondays:
     display "x"
-    depends:
-        mine = order.first_mondays:{courier}
-    calculate:
-        count(mine)
+    select count(*)
+    from order
+    group by courier, first monday of month(placed)
 
 # Weeks still to run.
-figure courier.ahead bucketed:
+figure courier.ahead:
     display "x"
-    depends:
-        mine = order.weeks_left:{courier}
-    calculate:
-        count(mine)
+    select count(*)
+    from order
+    group by courier, week(placed until due) excluding weeks gone
 
 # Overdue, in the week it is now.
-figure courier.late bucketed:
+figure courier.late:
     display "x"
-    depends:
-        mine = order.weeks_late:{courier}
-    calculate:
-        count(mine)
+    select count(*)
+    from order
+    group by courier, week(placed until due) carrying overdue weeks
 
 # Filters whose line is on the clock, and on the record.
 figure courier.aged:
     display "x"
-    depends:
-        mine = order.by_courier:{courier} & (order.recent | order.lapsed)
-    calculate:
-        count(mine)
+    select count(*)
+    from order
+    where recent or lapsed
+    group by courier{hop}
 
 # How long each order that day took.
-figure courier.took bucketed:
+figure courier.took:
     display "x"
-    depends:
-        mine = order.by_day:{courier}
-    calculate:
-        list(order.taken over mine)
+    select list(due - placed)
+    from order
+    group by courier, day(placed){zone}
 
 # The middle one that month.
-figure courier.typical bucketed:
+figure courier.typical:
     display "x"
-    depends:
-        mine = order.by_month:{courier}
-    calculate:
-        median(order.taken over mine)
+    select median(due - placed)
+    from order
+    group by courier, month(placed)
+
+# The middle weight that month.
+figure courier.typical_weight:
+    display "x"
+    unit count
+    select median(weight)
+    from order
+    group by courier, month(placed)
 
 # The newest order.
 figure courier.newest:
     display "x"
-    depends:
-        mine = order.by_courier:{courier}
-    calculate:
-        latest(order.when over mine)
+    select latest(placed)
+    from order
+    group by courier{hop}
 
 # The oldest order.
 figure courier.oldest:
     display "x"
-    depends:
-        mine = order.by_courier:{courier}
-    calculate:
-        earliest(order.when over mine)
+    select earliest(placed)
+    from order
+    group by courier{hop}
 
 # The larger of two figures.
 figure courier.most:
     display "x"
     unit count
-    calculate:
-        max(courier.carrying, min(courier.load, courier.limit))
+    select max(courier.carrying, min(courier.load, courier.limit))
 
 # One order's weight.
 figure order.own_weight:
     display "x"
-    depends:
-        mine = order.itself:{order}
-    calculate:
-        sum(order.kilos over mine)
+    unit count
+    select sum(weight)
+    from order
+    group by ref
 
 # What the orders beneath this one weigh: its own kind, counted by itself.
 figure order.beneath:
     display "x"
-    depends:
-        mine = order.under:{order}
-    calculate:
-        sum(order.kilos over mine)
+    unit count
+    select sum(weight)
+    from order
+    group by parent
 
 # The same, off each one's own figure, and its own beside it.
 figure order.family:
     display "x"
     unit count
-    depends:
-        mine = order.under:{order}
-    calculate:
-        sum(order.own_weight over mine) + order.own_weight
+    select sum(order.own_weight) + order.own_weight
+    from order
+    group by parent
 
 # Another kind's figure, added up for whoever holds them.
 figure courier.own_weights:
     display "x"
-    depends:
-        mine = order.by_courier:{courier} & order.open
-    calculate:
-        sum(order.own_weight over mine)
-
-# This courier's orders against everybody's open ones.
-figure courier.share:
-    display "x"
-    unit share
-    depends:
-        mine = order.by_courier:{courier} & order.open
-        everyones = order.open
-    calculate:
-        count(mine) / count(everyones)
-
-# What everybody's open orders weigh, beside the courier's own.
-figure courier.others:
-    display "x"
-    unit count
-    depends:
-        mine = order.by_courier:{courier}
-        others = order.open - mine
-    calculate:
-        sum(order.kilos over others) - sum(order.weight over mine)
-
-# The same off each order's own figure.
-figure courier.everyones_weight:
-    display "x"
-    depends:
-        either = order.by_courier:{courier} | order.scored
-    calculate:
-        sum(order.own_weight over either)
+    select sum(order.own_weight)
+    from order
+    where open
+    group by courier{hop}
 
 # That weight, shared across the weeks the order spans.
-figure order.weekly_weight bucketed:
+figure order.weekly_weight:
     display "x"
-    depends:
-        mine = order.own_weeks:{order}
-    calculate:
-        spread(order.own_weight over mine)
+    select spread(order.own_weight)
+    from order
+    group by ref, week(placed until due)
 
 # How often an order was handled, each week.
-figure order.touched bucketed:
+figure order.touched:
     display "x"
-    depends:
-        mine = touch.by_week:{order}
-    calculate:
-        count(mine)
+    select count(*)
+    from touch
+    group by order, week(at)
 
 # Those shares, added up for the courier.
-figure courier.weekly_weight bucketed:
+figure courier.weekly_weight:
     display "x"
-    depends:
-        mine = order.weeks:{courier}
-    calculate:
-        sum(order.weekly_weight over mine)
+    select sum(order.weekly_weight)
+    from order
+    group by courier, week(placed until due)
 
 # Every handling of a courier's orders, each week.
-figure courier.weekly_touches bucketed:
+figure courier.weekly_touches:
     display "x"
-    depends:
-        mine = order.weeks:{courier}
-    calculate:
-        sum(order.touched over mine)
+    select sum(order.touched)
+    from order
+    group by courier, week(placed until due)
 
 # A word judged against the subject's own record.
 figure courier.pressure:
     display "x"
-    depends:
-        mine = order.by_courier:{courier}
-    calculate:
-        count(mine)
+    select count(*)
+    from order
+    group by courier{hop}
     band:
         when value > courier.limit then "over"
         otherwise "ok"
@@ -575,10 +560,10 @@ figure courier.pressure:
 # A word judged against another figure.
 figure courier.against:
     display "x"
-    depends:
-        mine = order.by_courier:{courier} & order.open
-    calculate:
-        count(mine)
+    select count(*)
+    from order
+    where open
+    group by courier{hop}
     band:
         when value >= courier.room then "over"
         otherwise "ok"
@@ -589,59 +574,44 @@ reading courier.pace(range):
     band on per_bucket:
         when value > courier.daily_room then "over"
         otherwise "ok"
-    depends:
-        t = courier.daily in range
-    calculate:
-        per_bucket(t)
+    select per_bucket
+    from courier.daily
 
 # Orders, over a range.
 reading courier.total(range):
     display "x"
-    depends:
-        t = courier.daily in range
-    calculate:
-        sum(t)
+    select sum
+    from courier.daily
 
 # Orders a day, day by day.
 reading courier.shape(range):
     display "x"
-    depends:
-        t = courier.daily in range
-    calculate:
-        series(t)
-        delta(t)
+    select series, delta
+    from courier.daily
 
 # How long orders took, over a range.
 reading courier.speed(range):
     display "x"
-    depends:
-        t = courier.took in range
-    requires:
-        at least 2 values in t
-    calculate:
-        median(t)
-        mean(t)
-        worst(t)
-        percentile 90 of t
+    select median, mean, worst, percentile 90
+    from courier.took
+    requires at least 2 values
+
 # The carried value, month by month.
 reading courier.history(range):
     display "x"
-    depends:
-        t = courier.monthly in range
-    calculate:
-        series(t)
+    select series
+    from courier.monthly
 
 # The goal, month by month.
 reading order.goal_trend(range):
     display "x"
-    depends:
-        t = order.goal in range
-    calculate:
-        series(t)
+    select series
+    from order.goal
 
 # One row per order.
 projection order.item:
-    from order.open - order.scored
+    from order
+    where open and not scored
     field:
         label = ref as text
         weight = weight as number
@@ -656,7 +626,7 @@ projection order.item:
         label "Heavy"
         detail "{label} is heavy."
         severity info
-    sort by weight descending
+    order by weight descending
     limit 5
 
 # One row per courier.
@@ -737,6 +707,7 @@ def record(kind: str, key: str, r: random.Random) -> dict[str, Any]:
         "depot": r.choice(["d0", "d1", None]),
         "parent": r.choice(["o0", "o1", "o2", None]),
         "status": r.choice(["done", "open", "", None]),
+        "rush": r.choice([True, False, None]),
         "weight": r.choice([None, 0, 1, 2.5]),
         "score": r.choice([None, 0, 4]),
         "placed": r.choice([placed, placed, None]),
@@ -880,6 +851,11 @@ async def check(
             if plan.across is not None and plan.scope_index is not None
             for key in await new.bucket_keys(world.tenant, plan.scope_index)
         }
+        for plan in world.library.figures:
+            # One over figures alone has the pairs they have, and is listed
+            # after every one of them.
+            if plan.across is not None and plan.scope_index is None:
+                filed |= {(plan.name, key) for name, key in filed if name in plan.reads}
         pairs = {plan.name for plan in world.library.figures if plan.across is not None}
         updated = {k: v for k, v in after.items() if k[0] not in pairs or k in filed}
         wrong = differing(updated, fresh)
@@ -973,19 +949,22 @@ async def test_those_edits_move_every_figure(through: bool) -> None:
 REWORDINGS = [
     ('status != "done"', 'status != "open"'),
     ("score is set", "weight is set"),
-    ("measure order.kilos = weight", "measure order.kilos = score"),
+    ("group by ref\n", "group by parent\n"),
+    ("median(weight)", "median(score)"),
+    ("not weight <= 2", "weight <= 2"),
+    ("group by courier, month(placed)\n", "group by courier, month(due)\n"),
     ("courier.room * 2", "courier.room * 3"),
-    ("courier.limit - count(mine)", "count(mine) - courier.limit"),
+    ("courier.limit - count(*)", "count(*) - courier.limit"),
     ("older than 20 days", "older than 5 days"),
-    ("latest(order.weight over mine)", "earliest(order.weight over mine)"),
-    ("spread(order.own_weight over mine)", "count(mine)"),
+    ("latest(weight)", "earliest(weight)"),
+    ("spread(order.own_weight)", "count(*)"),
 ]
 """Edits to the definitions, each reaching some figures and not others."""
 
 
 def reworded(r: random.Random, *, through: bool) -> Library:
     text = source(through=through)
-    for name in ("courier.against_limit", "courier.others", "courier.typical"):
+    for name in ("courier.against_limit", "courier.mixed_bad", "courier.typical"):
         if r.random() < 0.3:
             # Taken out, and by a later deploy put back as it was.
             text, found = re.subn(rf"(# .*\n)+figure {name}\b[^#]*", "", text)
@@ -1084,11 +1063,12 @@ async def test_postgres_keeps_up_the_same_way(pg_pool: asyncpg.Pool[Any]) -> Non
 
 NEVER_STORED = {
     "DaysBetween": "reads the clock, and only a projection may",
-    "Setting": "how a name is spelled before the checker says what it names",
     "ByEverything": "a figure takes away from its `group by`; only a projection starts from all",
     "FigureRef": "a band's threshold, judged when served; the bands above have them",
 }
 """Parts of the language no stored figure can hold, and why."""
+
+ONLY_IN_READINGS = ("mean", "worst")
 
 
 def test_the_world_above_uses_everything_a_figure_can_be_written_with() -> None:
@@ -1097,6 +1077,14 @@ def test_the_world_above_uses_everything_a_figure_can_be_written_with() -> None:
     parts: set[str] = set()
     words: set[str] = set()
     compared: set[str] = set()
+    asked: set[str] = set()
+
+    def inside(node: object) -> list[object]:
+        if isinstance(node, (tuple, list)):
+            return [found for part in node for found in inside(part)]
+        if not is_dataclass(node):
+            return []
+        return [node, *(f for part in fields(node) for f in inside(getattr(node, part.name)))]
 
     def walk(node: object) -> None:
         if isinstance(node, str):
@@ -1112,6 +1100,11 @@ def test_the_world_above_uses_everything_a_figure_can_be_written_with() -> None:
                 walk(getattr(node, part.name))
 
     for through in (True, False):
+        # As written, then as the engine is given it.
+        for decl in parse(source(through=through)).decls:
+            if isinstance(decl, ast.FigureDecl):
+                walk([decl.calculate, decl.query])
+                asked |= {part.fn for part in inside(decl.calculate) if isinstance(part, ast.Agg)}
         library = compile_source(source(through=through), WORLD)
         for plan in library.figures:
             walk([plan.calculate, *plan.sets.values()])
@@ -1119,13 +1112,15 @@ def test_the_world_above_uses_everything_a_figure_can_be_written_with() -> None:
             walk(index.spec)
     wanted = {
         part.__name__
-        for union in (ast.CalcExpr, ast.SetExpr, ast.IndexBy)
+        for union in (ast.CalcExpr, ast.SetExpr, ast.IndexBy, ast.Cond)
         for part in get_args(union)
     }
     assert wanted - parts == set(NEVER_STORED), "add it to a figure above, or say why not"
     for vocabulary in (ast.Truncation, ast.ArithOperator, ast.Comparison, ast.AbsenceTest):
         assert not set(get_args(vocabulary)) - words
     assert compared == {">", ">=", "<", "<="}
+    aggregates = set(get_args(get_type_hints(ast.Agg)["fn"]))
+    assert aggregates - asked == set(ONLY_IN_READINGS)
 
 
 # ------------------------------------------------- each route, on its own --
@@ -1208,7 +1203,7 @@ async def test_what_an_older_engine_left_wrong_is_put_right_by_the_next_pass(wro
         if wrong in ("everything", name):
             await board.store.save(tenant, name, version, subject, 99.0, row.members, row.label)
     if wrong == "everything":
-        await board.store.remove_member("t", "order.by_courier", "o2")
+        await board.store.remove_member("t", "order.by(courier)", "o2")
     await board.write("depot", "d1", name="North")
     assert {plan.name: board.value(plan.name) for plan in board.library.figures} == right
 
@@ -1239,23 +1234,20 @@ async def test_a_library_emptied_and_filled_again_starts_over() -> None:
 async def test_a_name_lent_to_a_reading_comes_back_as_a_new_figure() -> None:
     figure = """
 # Lent.
-figure courier.lent bucketed:
+figure courier.lent:
     display "x"
     unit count
-    depends:
-        mine = order.by_month:{courier}
-    calculate:
-        sum(order.weight over mine)
+    select sum(weight)
+    from order
+    group by courier, month(placed)
 """
     other = figure.replace("courier.lent", "courier.kept")
     reading = """
 # Borrowed.
 reading courier.lent(range):
     display "x"
-    depends:
-        t = courier.kept in range
-    calculate:
-        sum(t)
+    select sum
+    from courier.kept
 """
     base = source(through=False)
     first, lent = (compile_source(base + t, WORLD) for t in (figure + other, other + reading))
@@ -1272,27 +1264,27 @@ reading courier.lent(range):
     assert row is not None and row.value == 50.0
 
 
-async def test_an_edit_nothing_counts_does_not_recalculate_everybody() -> None:
-    """A share of everybody's orders moves for everybody when one opens. It
-    has nothing to do with an order's reference."""
+async def test_an_edit_reaches_whoever_it_is_about_and_nobody_else() -> None:
+    """The cost of an edit is the records of whoever it names, however many
+    others there are. Nothing can be written that would make it everybody's."""
     board = Board()
-    for n in range(3):
-        await board.write("courier", f"c{n}", name="Aki")
-    body = {"courier": "c1", "status": "open", "weight": 2}
+    for n in range(4):
+        await board.write("courier", f"c{n}", name="Aki", limit=3)
+    body = {"courier": "c1", "status": "open", "weight": 2, "placed": "2026-08-05T09:00:00Z"}
     await board.write("order", "o1", ref="A", **body)
-    board.facts.put("t", "order", "o1", {"ref": "B", **body})
-    quiet = await board.engine.execute("t", written={"order": ["o1"]}, at_ms=NOW)
-    assert "courier.share" not in quiet.rebuilt
-    board.facts.put("t", "order", "o1", {"ref": "B", **body, "status": "done"})
-    loud = await board.engine.execute("t", written={"order": ["o1"]}, at_ms=NOW)
-    assert "courier.share" in loud.rebuilt
-    # Finished and nobody's: `others` weighs open orders, and this is in no
-    # set of its, whatever it weighs.
-    board.facts.put("t", "order", "o2", {"ref": "C", "status": "done", "weight": 1})
-    await board.engine.execute("t", written={"order": ["o2"]}, at_ms=NOW)
-    board.facts.put("t", "order", "o2", {"ref": "C", "status": "done", "weight": 9})
-    unheld = await board.engine.execute("t", written={"order": ["o2"]}, at_ms=NOW)
-    assert "courier.others" not in unheld.rebuilt
+    asked: set[str] = set()
+    save = board.store.save
+
+    async def saves(*args: Any) -> None:
+        asked.add(args[3].split("@")[0])
+        await save(*args)
+
+    board.store.save = saves  # type: ignore[method-assign]
+    await board.write("order", "o1", ref="A", **{**body, "status": "done", "weight": 7})
+    assert asked == {"c1", "o1"}
+    asked.clear()
+    await board.write("order", "o1", ref="A", **{**body, "courier": "c2"})
+    assert asked == {"c1", "c2", "o1"}
 
 
 @pytest.mark.parametrize("zone", ['"Asia/Tokyo"', "courier.timezone"], ids=["written", "theirs"])

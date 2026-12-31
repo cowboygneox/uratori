@@ -44,7 +44,6 @@ fact shop_order:
     status as text
     seconds as number
 
-group shop_order.carried_by from courier_id
 
 # Not handed over yet.
 filter shop_order.open where status != "delivered"
@@ -52,20 +51,16 @@ filter shop_order.open where status != "delivered"
 # Orders in hand.
 figure shop_courier.carrying:
     display "{value} in hand"
-
-    depends:
-        mine = shop_order.carried_by:{shop_courier} & shop_order.open
-
-    calculate:
-        count(mine)
+    select count(*)
+    from shop_order
+    where open
+    group by courier_id
 
 # Room left.
 figure shop_courier.room:
     display "room for {value}"
     unit count
-
-    calculate:
-        shop_courier.max_orders - shop_courier.carrying
+    select shop_courier.max_orders - shop_courier.carrying
 
     band:
         when value <= 0 then "full"
@@ -91,12 +86,10 @@ LOAD = """
 figure shop_courier.load:
     display "{value}"
     unit count
-
-    depends:
-        mine = shop_order.carried_by:{shop_courier} & shop_order.open
-
-    calculate:
-        sum(shop_order.seconds over mine)
+    select sum(seconds)
+    from shop_order
+    where open
+    group by courier_id
 """
 
 
@@ -251,9 +244,7 @@ async def test_the_steps_account_for_every_record(pg_dsn: str) -> None:
             ("o2", ["delivered"])
         ]
         assert "with no status kept" in keep["warnings"][0]
-        assert keep["line"] == LOAD.split("\n").index(
-            "        mine = shop_order.carried_by:{shop_courier} & shop_order.open"
-        ) + 1
+        assert keep["line"] == LOAD.split("\n").index("    where open") + 1
 
         assert [(r["value"], r["running"]) for r in read["kept"]["rows"]] == [
             ("600", "600"),
@@ -297,8 +288,7 @@ async def test_a_figure_read_twice_is_filed_once(pg_dsn: str) -> None:
 # How loaded.
 figure shop_courier.word:
     display "{value}"
-
-    calculate:
+    select
         when shop_courier.carrying >= 9 then "swamped"
         when shop_courier.carrying >= 2 then "busy"
         otherwise "free"
@@ -320,52 +310,18 @@ figure shop_courier.word:
         assert page.status_code == 200 and page.json()["stored"] == "busy"
 
 
-async def test_each_count_follows_the_records_it_counts(pg_dsn: str) -> None:
-    share = """
-# Share in hand.
-figure shop_courier.share:
-    display "{value}"
-    unit share
-
-    depends:
-        all = shop_order.carried_by:{shop_courier}
-        held = shop_order.carried_by:{shop_courier} & shop_order.open
-
-    calculate:
-        count(held) / count(all)
-"""
-    async with serve(pg_dsn) as http:
-        await _taught(http)
-        ran = await _run(http, share)
-        found = await _steps(http, ran["run"], "shop_courier.share", "c1")
-        assert [(s["set"], s["kind"]) for s in found["sections"][0]["steps"]] == [
-            ("held", "choose"), ("held", "keep"), ("held", "read"),
-            ("all", "choose"), ("all", "read"),
-            (None, "work"),
-        ]
-        assert found["sections"][0]["steps"][-1]["worked"] == "2 / 3"
-
-
 # ------------------------------------------------------- every other kind --
 
 SERVED = """
-# Orders handed over, by day.
-group shop_order.by_day from (courier_id, done_at by day)
 
-# Orders by month.
-group shop_order.by_month from (courier_id, done_at by month)
 
-measure shop_order.wait = done_at - placed_at
 
 # Deliveries a day.
-figure shop_courier.done_by_day bucketed:
+figure shop_courier.done_by_day:
     display "{value}"
-
-    depends:
-        mine = shop_order.by_day:{shop_courier}
-
-    calculate:
-        count(mine)
+    select count(*)
+    from shop_order
+    group by courier_id, day(done_at)
 
 # Deliveries over a window.
 reading shop_courier.pace(range):
@@ -374,40 +330,28 @@ reading shop_courier.pace(range):
         when value >= 3 then "good"
         otherwise "warn"
 
-    depends:
-        days = shop_courier.done_by_day in range
-
-    calculate:
-        sum(days)
-        series(days)
+    select sum, series
+    from shop_courier.done_by_day
 
 # How long each took.
-figure shop_courier.waits_by_day bucketed:
+figure shop_courier.waits_by_day:
     display "{value}"
-
-    depends:
-        mine = shop_order.by_day:{shop_courier}
-
-    calculate:
-        list(shop_order.wait over mine)
+    select list(done_at - placed_at)
+    from shop_order
+    group by courier_id, day(done_at)
 
 # The usual wait.
 reading shop_courier.usual(range):
     display "{value}"
 
-    depends:
-        waits = shop_courier.waits_by_day in range
-
-    calculate:
-        mean(waits)
-        median(waits)
-        worst(waits)
-        percentile 90 of waits
+    select mean, median, worst, percentile 90
+    from shop_courier.waits_by_day
 
 # Every order.
 projection shop_order.page:
-    from shop_order.open
-    sort by late descending
+    from shop_order
+    where open
+    order by late descending
     limit 2
 
     field:
@@ -436,7 +380,7 @@ summarise shop_order.all over shop_order.page:
         share in share = big / orders
 
 # One courier's month.
-projection shop_order.month scoped by shop_order.by_month:
+projection shop_order.month scoped by courier_id, month(placed_at):
     field:
         ref = ref as text
 
@@ -485,7 +429,7 @@ async def test_a_reading_shows_its_buckets_its_sums_and_its_band(pg_dsn: str) ->
         steps = (await _steps(http, ran["run"], "shop_courier.pace", "c1"))["sections"][0]["steps"]
         assert [r["value"] for r in steps[0]["kept"]["rows"]] == ["1", "2"]
         worked = {s["code"]: (s["worked"], s["result"]) for s in steps if s["kind"] == "work"}
-        assert worked == {"sum(days)": ("1 + 2", "3")}
+        assert worked == {"sum(shop_courier.done_by_day)": ("1 + 2", "3")}
         assert (steps[-1]["worked"], steps[-1]["result"]) == ("3 >= 3", "good")
 
         # The window is a question, so asking another needs no other run.
@@ -571,32 +515,18 @@ async def test_a_scoped_projection_is_one_subjects_bucket(pg_dsn: str) -> None:
         mine = {a["subject"] for a in page["answers"]}
         assert {"o1", "o2"} <= mine <= {"o1", "o2", "o3"}
         found = await _steps(http, ran["run"], "shop_order.month", "o1", scope="c1")
-        assert found["sections"][0]["steps"][1]["code"] == "scoped by shop_order.by_month"
+        assert found["sections"][0]["steps"][1]["code"] == "scoped by courier_id, month(placed_at)"
 
 
-@pytest.mark.parametrize(
-    ("name", "kind", "subject", "cell"),
-    [
-        ("shop_order.carried_by", "group", "c1", "3"),
-        ("shop_order.open", "filter", "all", "4"),
-        ("shop_order.wait", "measure", "o1", "1.5m"),
-    ],
-)
-async def test_the_parts_of_a_figure_run_alone(
-    pg_dsn: str, name: str, kind: str, subject: str, cell: str
-) -> None:
+async def test_a_filter_runs_alone(pg_dsn: str) -> None:
     async with serve(pg_dsn) as http:
         source = await _served(http)
-        ran = await _run(http, extract(source, [name]))
-        assert [t["kind"] for t in ran["targets"]] == [kind]
-        page = await _answers(http, ran["run"], name)
-        held = {a["subject"]: a["cells"][0] for a in page["answers"]}
-        if kind != "measure":
-            assert held[subject] == cell
-        found = await _steps(http, ran["run"], name, subject)
+        ran = await _run(http, extract(source, ["shop_order.open"]))
+        assert [t["kind"] for t in ran["targets"]] == ["filter"]
+        page = await _answers(http, ran["run"], "shop_order.open")
+        assert {a["subject"]: a["cells"][0] for a in page["answers"]} == {"all": "4"}
+        found = await _steps(http, ran["run"], "shop_order.open", "all")
         assert found["sections"][0]["steps"]
-        if kind == "measure":
-            assert held[subject] == found["result"]
 
 
 # ------------------------------------------------- what review turned up --
@@ -628,33 +558,23 @@ def test_merging_keeps_banners_and_refuses_a_name_written_twice() -> None:
 
 
 def test_a_figure_that_reads_itself_is_told_so() -> None:
-    draft = extract(TAUGHT, ["shop_courier.carrying"]).replace("count(mine)", "shop_courier.room + 1")
+    draft = extract(TAUGHT, ["shop_courier.carrying"]).replace(
+        "count(*)", "count(*) + shop_courier.room"
+    )
     with pytest.raises(DraftError, match=r"reading itself, through shop_courier\.room"):
         assemble(TAUGHT, draft)
 
 
 async def test_records_and_subtotals_are_in_their_own_unit(pg_dsn: str) -> None:
-    share = """
-measure shop_order.work = seconds in effort
-
-# Share of the work still open.
-figure shop_courier.open_share:
-    display "{value}"
-    unit share
-
-    depends:
-        all = shop_order.carried_by:{shop_courier}
-        held = shop_order.carried_by:{shop_courier} & shop_order.open
-
-    calculate:
-        sum(shop_order.work over held) / sum(shop_order.work over all)
-"""
+    share = LOAD.replace("unit count", "unit share").replace(
+        "sum(seconds)", "sum(seconds) / shop_courier.max_orders"
+    )
     async with serve(pg_dsn) as http:
         await _taught(http)
         ran = await _run(http, share)
-        found = await _steps(http, ran["run"], "shop_courier.open_share", "c1")
+        found = await _steps(http, ran["run"], "shop_courier.load", "c1")
         steps = found["sections"][0]["steps"]
-        assert steps[-1]["result"] == "68.8%"
+        assert steps[-1]["result"] == "16500.0%"
         shown = [r["value"] for s in steps if s["kind"] == "read" for r in s["kept"]["rows"]]
         assert shown and not any("%" in v for v in [*shown, steps[-1]["worked"]])
 
@@ -667,24 +587,22 @@ filter shop_order.gone where status == "delivered"
 # Open, less the long ones not gone.
 figure shop_courier.short:
     display "{value}"
-
-    depends:
-        mine = shop_order.carried_by:{shop_courier} - (shop_order.long - shop_order.gone)
-
-    calculate:
-        count(mine)
+    select count(*)
+    from shop_order
+    where not (long and not gone)
+    group by courier_id
 """
     async with serve(pg_dsn) as http:
         await _taught(http)
         ran = await _run(http, nested)
         steps = (await _steps(http, ran["run"], "shop_courier.short", "c1"))["sections"][0]["steps"]
-        assert steps[-2]["code"] == "- (shop_order.long - shop_order.gone)"
-        assert steps[0]["set"] == "(shop_order.long - shop_order.gone)"
+        assert steps[-2]["code"] == "where not (long and not gone)"
+        assert [s["code"] for s in steps[:2]] == ["long", "and not gone"]
         assert steps[-1]["result"] == "2"
 
 
 async def test_a_small_change_to_a_big_number_is_still_a_change(pg_dsn: str) -> None:
-    big = LOAD.replace("sum(shop_order.seconds over mine)", "sum(shop_order.seconds over mine) + 2000000")
+    big = LOAD.replace("sum(seconds)", "sum(seconds) + 2000000")
     async with serve(pg_dsn) as http:
         await _taught(http)
         first = await _run(http, big)
@@ -706,18 +624,14 @@ fact shop_goal:
     value as number
     set_at as moment
 
-group shop_goal.by_month from (room_id, set_at by month)
 
 # The goal in force.
-figure shop_room.goal bucketed:
+figure shop_room.goal:
     display "{value}"
     unit count
-
-    depends:
-        sets = shop_goal.by_month:{shop_room}
-
-    calculate:
-        latest(shop_goal.value over sets) carried forward
+    select latest(value) carried forward
+    from shop_goal
+    group by room_id, month(set_at)
 """
 
 
@@ -779,12 +693,12 @@ async def test_faults_below_the_run_are_said_and_not_a_crash(
 async def test_a_fault_points_at_the_drafts_own_line(pg_dsn: str) -> None:
     async with serve(pg_dsn) as http:
         await _taught(http)
-        bad = LOAD.replace("shop_order.seconds", "shop_order.secnds")
+        bad = LOAD.replace("sum(seconds)", "sum(secnds)")
         refusal = (await _run(http, bad))["refusal"]
         assert refusal["line"] == next(
             n for n, line in enumerate(bad.split("\n"), 1) if "secnds" in line
         )
-        broken = (await _run(http, "figure shop_courier.x:\n    calculate\n"))["refusal"]
+        broken = (await _run(http, "figure shop_courier.x:\n    select\n"))["refusal"]
         assert broken["line"] is not None
 
 
@@ -920,11 +834,8 @@ async def test_a_reading_over_a_carried_figure_is_not_compared(pg_dsn: str) -> N
 reading shop_room.goals(range):
     display "{value}"
 
-    depends:
-        goals = shop_room.goal in range
-
-    calculate:
-        sum(goals)
+    select sum
+    from shop_room.goal
 """
     async with serve(pg_dsn) as http:
         await _room(http, taught)
@@ -975,9 +886,7 @@ def test_a_figure_now_reading_a_later_one_is_merged_below_it() -> None:
 figure shop_courier.spare:
     display "{value}"
     unit count
-
-    calculate:
-        shop_courier.carrying + 1
+    select shop_courier.carrying + 1
 """
     draft = extract(TAUGHT, ["shop_courier.room"]).replace(
         "shop_courier.max_orders - shop_courier.carrying", "shop_courier.spare - shop_courier.carrying"
@@ -1006,30 +915,6 @@ async def test_a_fault_found_in_merging_points_at_the_drafts_line(pg_dsn: str) -
         assert ran["refusal"]["line"] == got["refusal"]["line"]
 
 
-async def test_a_group_keyed_by_an_address_shows_all_of_it(pg_dsn: str) -> None:
-    async with serve(pg_dsn) as http:
-        await _taught(http)
-        writes = {"shop_order": {
-            "e1": {"courier_id": "a@one.test"}, "e2": {"courier_id": "b@two.test"},
-        }}
-        assert (await http.post("/tenants/t1/facts", json={"writes": writes})).status_code == 200
-        ran = await _run(http, extract(TAUGHT, ["shop_order.carried_by"]))
-        page = await _answers(http, ran["run"], "shop_order.carried_by")
-        assert {"a@one.test", "b@two.test"} <= {a["name"] for a in page["answers"]}
-        found = await _steps(http, ran["run"], "shop_order.carried_by", "a@one.test")
-        assert found["sections"][0]["steps"][0]["rule"] == "courier_id = a@one.test"
-
-
-async def test_a_group_does_not_borrow_a_record_of_its_own_kinds_name(pg_dsn: str) -> None:
-    async with serve(pg_dsn) as http:
-        await _taught(http)
-        writes = {"shop_order": {"c1": {"ref": "WRONG", "courier_id": "c2"}}}
-        assert (await http.post("/tenants/t1/facts", json={"writes": writes})).status_code == 200
-        ran = await _run(http, extract(TAUGHT, ["shop_order.carried_by"]))
-        found = await _steps(http, ran["run"], "shop_order.carried_by", "c1")
-        assert found["sections"][0]["steps"][0]["rule"] == "courier_id = c1"
-
-
 def test_a_close_comparison_is_written_out() -> None:
     assert apart("5.0h", "5.0h", 18001.0, 18000.0) == ("18001", "18000")
     assert apart("5.0h", "5.0h", 18000.0, 18000.0) == ("5.0h", "5.0h")
@@ -1040,7 +925,7 @@ def test_a_banner_is_kept_though_the_same_words_stand_elsewhere() -> None:
     taught = "# Checked weekly.\n\n\n" + TAUGHT.lstrip("\n")
     new = (
         "# Checked weekly.\n\n\n# A spare.\nfigure shop_courier.spare:\n    display \"{value}\"\n"
-        "    unit count\n\n    calculate:\n        shop_courier.carrying + 1\n"
+        "    unit count\n    select shop_courier.carrying + 1\n"
     )
     once = merged(taught, new)
     assert once.count("# Checked weekly.") == 2
@@ -1048,6 +933,8 @@ def test_a_banner_is_kept_though_the_same_words_stand_elsewhere() -> None:
 
 
 def test_a_loop_is_refused_when_merging_as_it_is_when_running() -> None:
-    draft = extract(TAUGHT, ["shop_courier.carrying"]).replace("count(mine)", "shop_courier.room + 1")
+    draft = extract(TAUGHT, ["shop_courier.carrying"]).replace(
+        "count(*)", "count(*) + shop_courier.room"
+    )
     with pytest.raises(DraftError, match=r"ends up reading itself, through shop_courier\.room"):
         merged(TAUGHT, draft)

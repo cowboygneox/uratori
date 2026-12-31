@@ -222,9 +222,7 @@ h2.subject {
 .badge.projection { color: #7cc7ce; border-color: #2b5c61; background: rgba(124, 199, 206, 0.07); }
 .badge.summary    { color: #8eccb2; border-color: #315e4c; background: rgba(142, 204, 178, 0.07); }
 /* Warm: structure with no version of its own. */
-.badge.group      { color: #d9a662; border-color: #6b5127; background: rgba(217, 166, 98, 0.07); }
 .badge.filter     { color: #cdb46b; border-color: #63562b; background: rgba(205, 180, 107, 0.07); }
-.badge.measure    { color: #dd9679; border-color: #6d4633; background: rgba(221, 150, 121, 0.07); }
 /* The leaves. */
 .badge.fact       { color: #93c880; border-color: #43602f; background: rgba(147, 200, 128, 0.07); }
 .badge.setting    { color: var(--ink-dim); border-style: dashed; }
@@ -540,12 +538,6 @@ dl.kv {
    long citation list stays a list rather than a wall of buttons. */
 .trace { color: var(--ink-faint); font-size: 0.85em; white-space: nowrap; }
 .trace:hover { color: var(--accent); }
-
-/* The bucket the reader is standing in, marked the way the roster marks the
-   open declaration: an accent rule plus the roster's raised surface — the
-   rule alone disappears at a glance on rows this wide. */
-tr.here > td { background: var(--surface-2); }
-tr.here td:first-child { box-shadow: inset 2px 0 0 var(--accent); }
 
 /* Verdict and value tables hug their content. The default full-width table
    puts 400px of dead canvas between a label and its verdict, and a verdict

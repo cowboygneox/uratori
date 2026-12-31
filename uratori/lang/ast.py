@@ -524,12 +524,6 @@ class SetIndex:
 
 
 @dataclass(frozen=True)
-class SetRef:
-    name: str
-    line: int = 0
-
-
-@dataclass(frozen=True)
 class SetOp:
     op: Literal["intersect", "union", "difference"]
     left: SetExpr
@@ -537,7 +531,7 @@ class SetOp:
     line: int = 0
 
 
-SetExpr: TypeAlias = SetIndex | SetRef | SetOp
+SetExpr: TypeAlias = SetIndex | SetOp
 """A set of record ids.
 
 There is no filter here on purpose: `depends` may narrow only by set
@@ -1237,37 +1231,6 @@ CalcExpr: TypeAlias = (
 
 
 @dataclass(frozen=True)
-class Combine:
-    """`sources = team_person.open_mrs_by_source over data_connection`
-
-    One figure read by another. Its own block rather than an entry in `depends`,
-    because the two bind different kinds of thing: a `depends` set is a set of
-    *record ids* combined with `&`, `|` and `-`; this is a set of *stored
-    values*, and no operation means anything applied to both. Sharing the block
-    would also make the grammar ambiguous where it is currently decidable -- both
-    are dotted names, so the parser would have to guess which namespace was
-    meant and a typo in an index name would be reported as a missing figure.
-
-    **`over` absent means the source is read as a single value**, not as a set of
-    parts: the one value under this same subject. The two are one keyword apart
-    and mean entirely different things, so which is which is decided by the
-    source's own shape rather than by the reader's expectation. Neither mistake
-    fails loudly -- a bare read of a dimensioned figure takes whichever part
-    sorts first, and a rollup of an undimensioned one totals a single value and
-    looks right for ever -- so the checker refuses both by name.
-
-    `over` is deliberately redundant with the source's own `across`, so the two
-    can be checked against each other: a source later split across something else
-    fails the build here rather than quietly changing what this is a total of.
-    """
-
-    name: str
-    figure: str
-    over: str | None = None
-    line: int = 0
-
-
-@dataclass(frozen=True)
 class NamedSet:
     name: str
     expr: SetExpr
@@ -1423,17 +1386,6 @@ class FigureDecl:
 
     unit: DeclaredUnit | None = None
     sets: tuple[NamedSet, ...] = ()
-    combines: tuple[Combine, ...] = ()
-    """The retired `combine:` block, parsed only so the checker can refuse it
-    with the line it becomes.
-
-    It was four lines and a name for one operation whose only legal consumer
-    was the `sum` immediately below it. `sum(<figure>)` in `calculate:` is the
-    rollup now; a figure still has `depends` or a rollup and never both,
-    because reading indexes *and* another figure's parts would be two
-    populations arriving at one calculation with no rule for how they
-    relate."""
-
     band: Ladder | None = None
     """The second thing this figure answers: which band its number falls in.
 

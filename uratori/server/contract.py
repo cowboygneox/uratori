@@ -73,7 +73,7 @@ class DeclarationOut(BaseModel):
     apply to a declaration's kind is null/empty rather than invented.
 
     `prose` is the `#` explanation above the declaration (required for the
-    four rendered kinds, best-effort for groups, filters and measures) and `source`
+    four rendered kinds, best-effort for filters) and `source`
     is the formula as written, display template stripped -- the same split
     `declaration_prose`/`declaration_source` make for embedding hosts, so the
     two doors describe one library identically.

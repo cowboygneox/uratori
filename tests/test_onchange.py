@@ -63,11 +63,6 @@ fact job:
     finished_at as moment
 
 filter setting_change.target where setting == "target_minutes"
-group setting_change.at_site from site_id
-group setting_change.by_month from (site_id, set_at by month in site.timezone)
-group job.by_month from (site_id, finished_at by month in site.timezone)
-group job.at_site from site_id
-measure job.length = finished_at - started_at
 '''
 
 
@@ -88,14 +83,12 @@ def refuses(extra: str, *fragments: str) -> str:
 # once here because most tests below are a variation on it.
 GOAL = '''
 # The target in force each month.
-figure site.target_month bucketed:
+figure site.target_month:
     display "{site} target"
-
-    depends:
-        sets = setting_change.by_month:{site} & setting_change.target
-
-    calculate:
-        count(sets)
+    select count(*)
+    from setting_change
+    where target
+    group by site_id, month(set_at) in site.timezone
 '''
 
 
@@ -109,130 +102,16 @@ def test_a_bucketed_figure_over_a_sequenced_group_compiles() -> None:
     assert plan.grain == "month"
 
 
-def test_a_sequenced_figure_without_bucketed_is_refused_and_names_the_group() -> None:
-    """The declaration is the whole point of the keyword.
-
-    Without it a reader of the figure cannot tell that it holds one value per
-    month rather than one per site -- and every reader downstream is then
-    silently wrong in a different way: a projection binds a column that will
-    never resolve, a bundle subscribes to every stored bucket of every
-    subject, a rollup totals a sequence as though it were a scalar. It is the
-    same argument `across` makes, which is why the two are refused in the
-    same place.
-
-    The message names the *group*, because that is where the disagreement
-    lives: the figure says one value per subject and the group says one per
-    subject per month, and only one of them can be right.
-    """
-    message = refuses(
-        '''
-# The target in force each month.
-figure site.target_month:
-    display "{site} target"
-
-    depends:
-        sets = setting_change.by_month:{site} & setting_change.target
-
-    calculate:
-        count(sets)
-''',
-        "setting_change.by_month",
-        "bucketed",
-        "month",
-    )
-    assert "site.target_month" in message
-
-
-def test_bucketed_on_a_figure_with_no_sequence_is_refused() -> None:
-    """The mirror refusal, and it is not symmetry for its own sake: a figure
-    declaring a sequence it does not have would have readings written over it
-    that resolve to no buckets at all, and answer an absence for ever."""
-    refuses(
-        '''
-# How many changes have ever been made here.
-figure site.changes bucketed:
-    display "{site} changes"
-
-    depends:
-        sets = setting_change.at_site:{site} & setting_change.target
-
-    calculate:
-        count(sets)
-''',
-        "bucketed",
-    )
-
-
-def test_bucketed_and_across_cannot_both_be_declared() -> None:
-    """A bucket of time is not a dimension -- it has no roster and no name --
-    so a figure claiming both is claiming two different things about one
-    second key.
-
-    The message is asserted, not just the refusal: unasserted, this stayed
-    green for a missing `#` comment, a renamed group, or any future rule
-    that happened to fire first.
-    """
-    refuses(
-        '''
-# Both at once.
-figure site.confused bucketed across job:
-    display "{site} confused"
-
-    depends:
-        sets = setting_change.by_month:{site}
-
-    calculate:
-        count(sets)
-''',
-        "A bucket of time is not a dimension",
-        "site.confused",
-    )
-
-    # The control: each alone compiles, so the refusal is about the pair.
-    assert compile_world(GOAL).figure("site.target_month") is not None
-
-
-def test_bucketed_is_not_in_the_version_hash() -> None:
-    """The keyword is a checker-verified *mirror* of the group's spec, and
-    the group's spec is already hashed everywhere it is read.
-
-    So it earns its place the way `keyed as` does: it decides what the
-    checker permits, never what the arithmetic produces. Hashing it would
-    have made a required keyword a history-rebuilding change -- every
-    sequenced figure in every deployment recomputed to store byte-identical
-    values under a new version.
-
-    Pinned against the versions these two figures had *before* the keyword
-    existed, because that is the actual claim: not that the flag hashes
-    consistently, but that adding it moved nothing that was already stored.
-
-    The pin moved once, deliberately: `team_person.time_to_merge` buckets by
-    day, and the calendar that decides which day is a field on the subject's
-    record rather than a tenant dial. That changes the group's spec, so it
-    changes what the figure hashes -- a real rebuild, for a real change in
-    what a bucket means. The claim the pin makes is unchanged, and it is
-    still the claim that matters: nothing *incidental* moves a version.
-    """
-    from .test_lang import BASE
-    from .world import compile_source as compile_suite
-
-    lib = compile_suite(BASE)
-    versions = {f.name: f.version for f in lib.figures}
-    assert versions["team_person.time_to_merge"] == "5b655b06ef70", (
-        "a sequenced figure's version moved when `bucketed` became required; "
-        "every tenant would rebuild its whole history to store the same numbers"
-    )
-    assert versions["team_person.wip"] == "d7fe57cb385c", (
-        "an unsequenced figure's version moved, which the keyword cannot even "
-        "be written on"
-    )
+def test_a_time_has_no_kind_of_record_to_be_split_by() -> None:
+    """A month has no roster and no name, so it cannot be a second kind."""
+    with pytest.raises(SyntaxError_, match="a time is not a record"):
+        compile_world(GOAL.replace("in site.timezone", "in site.timezone as job"))
 
 
 def test_a_bucketed_figures_formula_is_still_served() -> None:
-    """The header pattern that finds a declaration's own text has to admit
-    the new keyword.
+    """The block that is a declaration's own text is found by a pattern.
 
-    It does not fail loudly when it does not: the block is simply not found
+    It does not fail loudly when it misses: the block is simply not found
     and the definition serves a **blank** formula to the very page that
     exists to show it. A figure whose formula is only readable by checking
     the repository out is the thing this project is arranged against, so the
@@ -244,8 +123,7 @@ def test_a_bucketed_figures_formula_is_still_served() -> None:
     lib = compile_world(GOAL)
     text = declaration_source(lib, "site.target_month")
     assert text, "a bucketed figure served no formula at all"
-    assert "bucketed" in text
-    assert "count(sets)" in text, "the block was found but truncated"
+    assert "month(set_at) in site.timezone" in text, "the block was found but truncated"
 
 
 # ------------------------------------------- reading a declared field --
@@ -259,15 +137,13 @@ def test_a_bucketed_figures_formula_is_still_served() -> None:
 CARRIED = '''
 # The target in force each month: the latest one set within the month,
 # carried across the months where nobody changed it.
-figure site.target_month bucketed:
+figure site.target_month:
     display "{site} target"
     unit duration
-
-    depends:
-        sets = setting_change.by_month:{site} & setting_change.target
-
-    calculate:
-        latest(setting_change.value over sets) carried forward
+    select latest(value) carried forward
+    from setting_change
+    where target
+    group by site_id, month(set_at) in site.timezone
 '''
 
 
@@ -294,39 +170,17 @@ def test_the_latest_of_a_field_is_ordered_by_the_groups_own_time_part() -> None:
     assert plan.ordered_by == "set_at"
 
 
-def test_a_field_read_over_a_kind_the_set_does_not_hold_is_refused() -> None:
-    """The same silence a measure over the wrong kind produces: every lookup
-    misses and the figure answers nothing, for everybody, for ever."""
-    refuses(
-        '''
-# Wrong kind.
-figure site.confused bucketed:
-    display "{site} confused"
-    unit count
-
-    depends:
-        sets = setting_change.by_month:{site} & setting_change.target
-
-    calculate:
-        latest(job.cost over sets) carried forward
-''',
-        "holds setting_change ids",
-    )
-
-
 def test_a_field_that_does_not_exist_is_refused_with_what_the_record_carries() -> None:
     refuses(
         '''
 # Typo.
-figure site.typo bucketed:
+figure site.typo:
     display "{site} typo"
     unit count
-
-    depends:
-        sets = setting_change.by_month:{site} & setting_change.target
-
-    calculate:
-        latest(setting_change.valeu over sets) carried forward
+    select latest(valeu) carried forward
+    from setting_change
+    where target
+    group by site_id, month(set_at) in site.timezone
 ''',
         "valeu",
     )
@@ -339,15 +193,13 @@ def test_reading_a_text_field_is_refused() -> None:
     refuses(
         '''
 # Who set it.
-figure site.who bucketed:
+figure site.who:
     display "{site} who"
     unit count
-
-    depends:
-        sets = setting_change.by_month:{site} & setting_change.target
-
-    calculate:
-        latest(setting_change.set_by over sets) carried forward
+    select latest(set_by) carried forward
+    from setting_change
+    where target
+    group by site_id, month(set_at) in site.timezone
 ''',
         "set_by",
     )
@@ -367,14 +219,12 @@ def test_a_field_read_must_declare_its_unit() -> None:
     refuses(
         '''
 # No unit.
-figure site.unitless bucketed:
+figure site.unitless:
     display "{site} unitless"
-
-    depends:
-        sets = setting_change.by_month:{site} & setting_change.target
-
-    calculate:
-        latest(setting_change.value over sets) carried forward
+    select latest(value) carried forward
+    from setting_change
+    where target
+    group by site_id, month(set_at) in site.timezone
 ''',
         "unit",
     )
@@ -389,17 +239,14 @@ def test_a_measure_extreme_still_returns_an_instant() -> None:
     """
     lib = compile_world(
         '''
-measure setting_change.when = moment set_at
 
 # When this site was last reconfigured.
 figure site.last_change:
     display "{site} last change"
-
-    depends:
-        sets = setting_change.at_site:{site} & setting_change.target
-
-    calculate:
-        latest(setting_change.when over sets)
+    select latest(set_at)
+    from setting_change
+    where target
+    group by site_id
 '''
     )
     plan = lib.figure("site.last_change")
@@ -712,18 +559,15 @@ async def test_a_carried_grain_finer_than_a_pass_can_honour_is_refused() -> None
     """
     refuses(
         '''
-group setting_change.by_minute from (site_id, set_at by minute)
 
 # Far too fine.
-figure site.target_minute bucketed:
+figure site.target_minute:
     display "{site} target"
     unit count
-
-    depends:
-        sets = setting_change.by_minute:{site} & setting_change.target
-
-    calculate:
-        latest(setting_change.value over sets) carried forward
+    select latest(value) carried forward
+    from setting_change
+    where target
+    group by site_id, minute(set_at)
 ''',
         "minute",
         "carried",
@@ -735,12 +579,8 @@ PACE = CARRIED + '''
 reading site.target_pace(range):
     display "{site} target pace"
 
-    depends:
-        t = site.target_month in range
-
-    calculate:
-        median(t)
-        delta(t)
+    select median, delta
+    from site.target_month
 '''
 
 
@@ -889,24 +729,19 @@ async def test_the_run_log_names_the_figures_a_pass_carried() -> None:
 
 MEDIAN = '''
 # The median job length each month.
-figure site.actual_month bucketed:
+figure site.actual_month:
     display "{site} actual"
-
-    depends:
-        done = job.by_month:{site}
-
-    calculate:
-        median(job.length over done)
+    select median(finished_at - started_at)
+    from job
+    group by site_id, month(finished_at) in site.timezone
 '''
 
 DELTA_FIGURE = MEDIAN + CARRIED + '''
 # How far each month ran over or under the target in force that month.
-figure site.gap_month bucketed:
+figure site.gap_month:
     display "{site} gap"
     unit duration
-
-    calculate:
-        site.actual_month:{bucket} - site.target_month:{bucket}
+    select site.actual_month - site.target_month
 
     band:
         when value > 0 then "over"
@@ -921,28 +756,17 @@ def test_two_sequenced_figures_join_per_coordinate() -> None:
     assert plan.grain == "month"
 
 
-def test_a_bare_sequenced_name_in_calculate_is_refused() -> None:
-    """`goal` on its own reads like a static declaration, and it is a
-    point-in-time value.
-
-    Worse than unclear: with two sequences in one expression there is nothing
-    saying the arithmetic is per coordinate, so the obvious implementation is
-    a positional zip -- which is right until one source starts a month later
-    than the other, and then every number is silently paired with the wrong
-    month.
-    """
-    refuses(
-        MEDIAN + CARRIED + '''
-# Bare.
-figure site.bare bucketed:
-    display "{site} bare"
+def test_a_figure_kept_by_month_reads_another_at_the_same_month() -> None:
+    """Written plainly, and paired by month rather than by position."""
+    plan = compile_world(MEDIAN + CARRIED + '''
+# Side by side.
+figure site.gap:
+    display "{site} gap"
     unit duration
-
-    calculate:
-        site.actual_month - site.target_month
-''',
-        "bucket",
-    )
+    select site.actual_month - site.target_month
+''').figure("site.gap")
+    assert plan is not None and plan.grain == "month"
+    assert plan.reads == ("site.actual_month", "site.target_month")
 
 
 def test_a_band_rung_may_compare_against_the_same_coordinate() -> None:
@@ -951,17 +775,14 @@ def test_a_band_rung_may_compare_against_the_same_coordinate() -> None:
         + CARRIED
         + '''
 # The month's actual, banded against the target in force that month.
-figure site.actual_banded bucketed:
+figure site.actual_banded:
     display "{site} actual"
-
-    depends:
-        done = job.by_month:{site}
-
-    calculate:
-        median(job.length over done)
+    select median(finished_at - started_at)
+    from job
+    group by site_id, month(finished_at) in site.timezone
 
     band:
-        when value > site.target_month:{bucket} then "over"
+        when value > site.target_month then "over"
         otherwise "ok"
 '''
     )
@@ -970,27 +791,24 @@ figure site.actual_banded bucketed:
     assert plan.band is not None
 
 
-def test_a_band_rung_naming_a_sequenced_figure_bare_is_refused() -> None:
-    refuses(
+def test_a_band_reads_a_monthly_goal_at_the_same_month() -> None:
+    plan = compile_world(
         MEDIAN
         + CARRIED
         + '''
-# Bare in a rung.
-figure site.rung_bare bucketed:
+# Judged month by month.
+figure site.judged:
     display "{site} actual"
-
-    depends:
-        done = job.by_month:{site}
-
-    calculate:
-        median(job.length over done)
+    select median(finished_at - started_at)
+    from job
+    group by site_id, month(finished_at) in site.timezone
 
     band:
         when value > site.target_month then "over"
         otherwise "ok"
-''',
-        "bucket",
-    )
+'''
+    ).figure("site.judged")
+    assert plan is not None and plan.band_reads == ("site.target_month",)
 
 
 def test_a_threshold_dial_keeps_its_bare_spelling() -> None:
@@ -1001,14 +819,11 @@ def test_a_threshold_dial_keeps_its_bare_spelling() -> None:
         MEDIAN
         + '''
 # Actual, against a fixed dial.
-figure site.actual_dialled bucketed:
+figure site.actual_dialled:
     display "{site} actual"
-
-    depends:
-        done = job.by_month:{site}
-
-    calculate:
-        median(job.length over done)
+    select median(finished_at - started_at)
+    from job
+    group by site_id, month(finished_at) in site.timezone
 
     band:
         when value > 0 then "over"
@@ -1032,15 +847,13 @@ def test_an_offset_selector_does_not_exist() -> None:
             + CARRIED
             + '''
 # Offset.
-figure site.offset bucketed:
+figure site.offset:
     display "{site} offset"
     unit duration
-
-    calculate:
-        site.actual_month:{bucket} - site.target_month:{bucket - 1}
+    select site.actual_month - site.target_month:{bucket - 1}
 '''
         )
-    assert "bucket - 1" in caught.value.message, (
+    assert "no way to ask for a different one" in caught.value.message, (
         "the refusal must name the thing that does not exist, so an author "
         "reaching for an offset is told it is absent rather than mistyped"
     )
@@ -1055,25 +868,18 @@ def test_a_coordinate_read_of_an_unsequenced_figure_is_refused() -> None:
 # A plain per-site count.
 figure site.changes:
     display "{site} changes"
+    select count(*)
+    from setting_change
+    group by site_id
 
-    depends:
-        sets = setting_change.at_site:{site}
-
-    calculate:
-        count(sets)
-
-# Selector over a scalar, beside one that really is sequenced -- so the
-# figure has a sequence and the refusal is about the scalar, not about a
-# missing `bucketed`.
-figure site.nonsense bucketed:
+# One value for the site, beside one for each month.
+figure site.nonsense:
     display "{site} nonsense"
     unit count
-
-    calculate:
-        site.actual_month:{bucket} - site.changes:{bucket}
+    select site.actual_month - site.changes
 ''',
         "site.changes",
-        "one value per subject",
+        "no one value of each",
     )
 
 
@@ -1105,14 +911,11 @@ def test_a_distribution_statistic_outside_a_bucketed_figure_is_refused() -> None
 # Everything, ever.
 figure site.all_time:
     display "{site} all time"
-
-    depends:
-        done = job.at_site:{site}
-
-    calculate:
-        median(job.length over done)
+    select median(finished_at - started_at)
+    from job
+    group by site_id
 ''',
-        "bucketed",
+        "Say of when",
     )
 
 
@@ -1129,11 +932,9 @@ def test_a_bucket_statistic_may_not_run_over_a_combined_figure() -> None:
         MEDIAN
         + '''
 # Median of medians.
-figure site.worse bucketed:
+figure site.worse:
     display "{site} worse"
-
-    calculate:
-        median(site.actual_month over site.actual_month)
+    select median(site.actual_month)
 ''',
         "m",
     )
@@ -1344,12 +1145,10 @@ def test_carried_forward_on_a_figure_with_no_records_of_its_own_is_refused() -> 
         + CARRIED
         + '''
 # Carried, but built on figures.
-figure site.echo_month bucketed:
+figure site.echo_month:
     display "{site} echo"
     unit duration
-
-    calculate:
-        site.target_month:{bucket} carried forward
+    select site.target_month carried forward
 ''',
         "carried forward",
         "records",
@@ -1366,20 +1165,15 @@ def test_a_coordinate_read_beside_a_scalar_read_is_refused() -> None:
 # A plain per-site count.
 figure site.changes:
     display "{site} changes"
-
-    depends:
-        sets = setting_change.at_site:{site}
-
-    calculate:
-        count(sets)
+    select count(*)
+    from setting_change
+    group by site_id
 
 # One of each.
-figure site.mixed bucketed:
+figure site.mixed:
     display "{site} mixed"
     unit count
-
-    calculate:
-        site.actual_month:{bucket} - site.changes
+    select site.actual_month - site.changes
 ''',
         "site.changes",
     )
@@ -1398,11 +1192,9 @@ def test_a_coordinate_passthrough_keeps_the_sources_unit() -> None:
         CARRIED
         + '''
 # The target, echoed.
-figure site.echo_month bucketed:
+figure site.echo_month:
     display "{site} echo"
-
-    calculate:
-        site.target_month:{bucket}
+    select site.target_month
 '''
     )
     plan = lib.figure("site.echo_month")
@@ -1425,28 +1217,22 @@ async def test_a_reach_refusal_does_not_take_the_rest_of_the_pass_down() -> None
     from uratori import MemoryEngineStore, MemoryFactStore, Uratori
 
     daily = '''
-group setting_change.by_day from (site_id, set_at by day)
 
 # A target carried day by day, whose first change is far older than the reach.
-figure site.target_day bucketed:
+figure site.target_day:
     display "{site} daily target"
     unit duration
-
-    depends:
-        sets = setting_change.by_day:{site} & setting_change.target
-
-    calculate:
-        latest(setting_change.value over sets) carried forward
+    select latest(value) carried forward
+    from setting_change
+    where target
+    group by site_id, day(set_at)
 
 # An ordinary figure that must keep working.
 figure site.changes:
     display "{site} changes"
-
-    depends:
-        sets = setting_change.at_site:{site}
-
-    calculate:
-        count(sets)
+    select count(*)
+    from setting_change
+    group by site_id
 '''
     facts = MemoryFactStore()
     store = MemoryEngineStore()
@@ -1710,18 +1496,15 @@ async def test_one_subject_reaching_too_far_back_does_not_lose_the_others() -> N
     from uratori import MemoryEngineStore, MemoryFactStore, Uratori
 
     daily = '''
-group setting_change.by_day from (site_id, set_at by day)
 
 # A target carried day by day.
-figure site.target_day bucketed:
+figure site.target_day:
     display "{site} daily target"
     unit duration
-
-    depends:
-        sets = setting_change.by_day:{site} & setting_change.target
-
-    calculate:
-        latest(setting_change.value over sets) carried forward
+    select latest(value) carried forward
+    from setting_change
+    where target
+    group by site_id, day(set_at)
 '''
     facts = MemoryFactStore()
     store = MemoryEngineStore()
@@ -2012,14 +1795,12 @@ def test_a_field_read_outside_a_sequence_is_refused_by_the_rule_that_names_it() 
 figure site.target_now:
     display "{site} target"
     unit duration
-
-    depends:
-        sets = setting_change.at_site:{site} & setting_change.target
-
-    calculate:
-        latest(setting_change.value over sets)
+    select latest(value)
+    from setting_change
+    where target
+    group by site_id
 ''',
-        "no sequence of buckets",
+        "what makes a record the latest",
     )
 
 
@@ -2049,18 +1830,15 @@ fact setting_change:
         amount as number
 
 filter setting_change.target where setting == "target_minutes"
-group setting_change.by_month from (site_id, set_at by month in site.timezone)
 
 # The revised target each month.
-figure site.revised bucketed:
+figure site.revised:
     display "{site} revised"
     unit duration
-
-    depends:
-        sets = setting_change.by_month:{site} & setting_change.target
-
-    calculate:
-        latest(setting_change.revision.amount over sets) carried forward
+    select latest(revision.amount) carried forward
+    from setting_change
+    where target
+    group by site_id, month(set_at) in site.timezone
 '''
     with pytest.raises(CheckError) as caught:
         compile_source(world, ONCHANGE)
@@ -2139,12 +1917,12 @@ async def test_a_reading_is_judged_against_a_goal_carried_as_far_as_it_is() -> N
     from uratori.engine.serve import serve_reading
 
     goal = CARRIED.replace("site.target_month", "site.goal_month")
-    judged = PACE.replace("    depends:\n        t =", """    band on median:
+    judged = PACE.replace("    select median, delta\n", """    band on median:
         when value >= site.goal_month then "met"
         otherwise "short"
 
-    depends:
-        t =""")
+    select median, delta
+""")
     assert judged != PACE
     library = compile_world(judged + goal)
     _, _, _, facts = await _paced(at=AT)

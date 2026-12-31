@@ -1,21 +1,26 @@
-"""`select / from / where / group by`: the same figures, said in one place.
+"""`select / from / where / group by`, held to what it says.
 
-Each is written both ways, and both are held to the same stored values through
-the same random edits. What it means is the older spelling's business, tested
-where that is; this is about the two agreeing.
+Every query below has its answer written beside it in plain Python, and the two
+are compared after every random edit. Then what is refused, and whether the
+refusal says what to write instead.
 """
 
 from __future__ import annotations
 
 import random
 import re
+from datetime import datetime
+from statistics import median
 from typing import Any
+from zoneinfo import ZoneInfo
 
 import pytest
 
 from uratori import CheckError, MemoryEngineStore, MemoryFactStore, Schema, Uratori, compile_source
 from uratori.engine.explain import explain
 from uratori.engine.serve import project_rows
+from uratori.lang.ast import BucketAll, BucketScope, SetIndex, SetOp
+from uratori.lang.check import _own
 from uratori.lang.lex import DefinitionError
 
 WORLD = Schema(kinds=frozenset())
@@ -53,81 +58,62 @@ filter order.open where status != "done"
 filter order.stale where placed older than 20 days
 """
 
-HEADS = """
-group order.of from courier
-group order.of_handle from handle through courier.handles.login
-group order.months from (courier, placed by month)
-group order.days from (courier, placed by day in courier.timezone)
-group order.slots from (courier, placed by 15 minutes)
-group order.weeks from (courier, placed until due by week excluding weeks gone in "Asia/Tokyo")
-group order.mondays from (courier, placed by first monday of month)
-group order.depots from (courier, depot)
-filter order.rushed where rush == true
-filter order.done where status == "done"
-filter order.lost where status == "lost"
-filter order.weighed where weight is set
-measure order.taken = due - placed
-measure order.when = moment placed
-measure order.kilos = weight in count
-"""
-
-PAIRS: list[tuple[str, str, str]] = [
-    # name and head, the older body, the query
-    ("count", "depends:\n mine = order.of:{courier}\ncalculate:\n count(mine)",
-     "select count(*)\nfrom order\ngroup by courier"),
-    ("where", "depends:\n mine = order.of:{courier} & order.open & order.rushed\ncalculate:\n count(mine)",
-     "select count(*)\nfrom order\nwhere open and rush\ngroup by courier"),
-    ("either", "depends:\n mine = order.of:{courier} & (order.done | order.lost | order.stale)\ncalculate:\n count(mine)",
-     'select count(*)\nfrom order\nwhere status in ("done", "lost") or stale\ngroup by courier'),
-    ("neither", "depends:\n mine = order.of:{courier} - (order.done | order.rushed)\ncalculate:\n count(mine)",
-     'select count(*)\nfrom order\nwhere not (status = "done" or rush = true)\ngroup by courier'),
-    ("negated_side", "depends:\n g = order.of:{courier}\n mine = g & (order.rushed | (g - order.open))\ncalculate:\n count(mine)",
-     "select count(*)\nfrom order\nwhere rush or not open\ngroup by courier"),
-    ("nested", "depends:\n mine = order.of:{courier} & order.open & (order.rushed | (order.weighed - order.stale))\ncalculate:\n count(mine)",
-     "select count(*)\nfrom order\nwhere open and (rush or weight is set and not stale)\ngroup by courier"),
-    ("through", "depends:\n mine = order.of_handle:{courier}\ncalculate:\n count(mine)",
-     "select count(*)\nfrom order\ngroup by handle through courier.handles.login"),
-    ("total", "unit count\ndepends:\n mine = order.of:{courier}\ncalculate:\n sum(order.weight over mine)",
-     "unit count\nselect sum(weight)\nfrom order\ngroup by courier"),
-    ("spare", "unit count\ndepends:\n mine = order.of:{courier}\ncalculate:\n courier.limit - count(mine) * 2",
-     "unit count\nselect courier.limit - count(*) * 2\nfrom order\ngroup by courier"),
-    ("last", "depends:\n mine = order.of:{courier}\ncalculate:\n latest(order.when over mine)",
-     "select latest(placed)\nfrom order\ngroup by courier"),
-    ("gaps", "depends:\n mine = order.of:{courier}\ncalculate:\n list(order.taken over mine)",
-     "select list(due - placed)\nfrom order\ngroup by courier"),
-    ("ladder", 'depends:\n mine = order.of:{courier}\ncalculate:\n when count(mine) > courier.limit then "over"\n otherwise "ok"',
-     'select\n when count(*) > courier.limit then "over"\n otherwise "ok"\nfrom order\ngroup by courier'),
-    ("typical bucketed", "depends:\n mine = order.months:{courier}\ncalculate:\n median(order.kilos over mine)",
-     "unit count\nselect median(weight)\nfrom order\ngroup by courier, month(placed)"),
-    ("in_force bucketed", "unit count\ndepends:\n mine = order.months:{courier}\ncalculate:\n latest(order.weight over mine) carried forward",
-     "unit count\nselect latest(weight) carried forward\nfrom order\ngroup by courier, month(placed)"),
-    ("daily bucketed", "depends:\n mine = order.days:{courier}\ncalculate:\n count(mine)",
-     "select count(*)\nfrom order\ngroup by courier, day(placed) in courier.timezone"),
-    ("slots bucketed", "depends:\n mine = order.slots:{courier}\ncalculate:\n count(mine)",
-     "select count(*)\nfrom order\ngroup by courier, 15 minutes(placed)"),
-    ("weeks_left bucketed", "depends:\n mine = order.weeks:{courier}\ncalculate:\n count(mine)",
-     'select count(*)\nfrom order\ngroup by courier, week(placed until due) excluding weeks gone in "Asia/Tokyo"'),
-    ("mondays bucketed", "depends:\n mine = order.mondays:{courier}\ncalculate:\n count(mine)",
-     "select count(*)\nfrom order\ngroup by courier, first monday of month(placed)"),
-    ("there across depot", "depends:\n mine = order.depots:{courier}\ncalculate:\n count(mine)",
-     "select count(*)\nfrom order\ngroup by courier, depot as depot"),
-    ("rushed_there across depot", "depends:\n mine = order.depots:{courier} & order.rushed\ncalculate:\n count(mine)",
-     "select count(*)\nfrom order\nwhere rush\ngroup by courier, depot as depot"),
-    ("rushed_monthly bucketed", "depends:\n mine = order.months:{courier} & order.rushed\ncalculate:\n count(mine)",
-     "select count(*)\nfrom order\nwhere rush\ngroup by courier, month(placed)"),
-    ("monthly bucketed", "depends:\n mine = order.months:{courier}\ncalculate:\n count(mine)",
-     "select count(*)\nfrom order\ngroup by courier, month(placed)"),
-    # Ratios: one figure over two sets, against two figures and one over them.
-    ("rate", "unit share\ndepends:\n mine = order.of:{courier}\n some = mine & order.open & order.rushed\ncalculate:\n count(some) / count(mine)",
-     "unit share\nselect courier.where / courier.count"),
-    ("monthly_rate bucketed", "unit share\ndepends:\n mine = order.months:{courier}\n some = mine & order.rushed\ncalculate:\n count(some) / count(mine)",
-     "unit share\nselect courier.rushed_monthly / courier.monthly"),
-    ("rate_there across depot", "unit share\ndepends:\n mine = order.depots:{courier}\n some = mine & order.rushed\ncalculate:\n count(some) / count(mine)",
-     "unit share\nselect courier.rushed_there / courier.there"),
-    ("all_there", "calculate:\n sum(courier.there)", "select sum(courier.there)"),
-    ("shared bucketed", "depends:\n mine = order.months:{courier}\ncalculate:\n spread(courier.total over mine)",
-     "select spread(courier.total)\nfrom order\ngroup by courier, month(placed)"),
-]
+QUERIES: dict[str, str] = {
+    "count":
+        "select count(*)\nfrom order\ngroup by courier",
+    "where":
+        "select count(*)\nfrom order\nwhere open and rush\ngroup by courier",
+    "either":
+        'select count(*)\nfrom order\nwhere status in ("done", "lost") or stale\ngroup by courier',
+    "neither":
+        'select count(*)\nfrom order\nwhere not (status = "done" or rush = true)\ngroup by courier',
+    "negated_side":
+        "select count(*)\nfrom order\nwhere rush or not open\ngroup by courier",
+    "nested":
+        "select count(*)\nfrom order\nwhere open and (rush or weight is set and not stale)\ngroup by courier",
+    "through":
+        "select count(*)\nfrom order\ngroup by handle through courier.handles.login",
+    "total":
+        "unit count\nselect sum(weight)\nfrom order\ngroup by courier",
+    "spare":
+        "unit count\nselect courier.limit - count(*) * 2\nfrom order\ngroup by courier",
+    "last":
+        "select latest(placed)\nfrom order\ngroup by courier",
+    "gaps":
+        "select list(due - placed)\nfrom order\ngroup by courier",
+    "ladder":
+        'select\n when count(*) > courier.limit then "over"\n otherwise "ok"\nfrom order\ngroup by courier',
+    "typical":
+        "unit count\nselect median(weight)\nfrom order\ngroup by courier, month(placed)",
+    "in_force":
+        "unit count\nselect latest(weight) carried forward\nfrom order\ngroup by courier, month(placed)",
+    "daily":
+        "select count(*)\nfrom order\ngroup by courier, day(placed) in courier.timezone",
+    "slots":
+        "select count(*)\nfrom order\ngroup by courier, 15 minutes(placed)",
+    "weeks_left":
+        'select count(*)\nfrom order\ngroup by courier, week(placed until due) excluding weeks gone in "Asia/Tokyo"',
+    "mondays":
+        "select count(*)\nfrom order\ngroup by courier, first monday of month(placed)",
+    "there":
+        "select count(*)\nfrom order\ngroup by courier, depot as depot",
+    "rushed_there":
+        "select count(*)\nfrom order\nwhere rush\ngroup by courier, depot as depot",
+    "rushed_monthly":
+        "select count(*)\nfrom order\nwhere rush\ngroup by courier, month(placed)",
+    "monthly":
+        "select count(*)\nfrom order\ngroup by courier, month(placed)",
+    "rate":
+        "unit share\nselect courier.where / courier.count",
+    "monthly_rate":
+        "unit share\nselect courier.rushed_monthly / courier.monthly",
+    "rate_there":
+        "unit share\nselect courier.rushed_there / courier.there",
+    "all_there":
+        "select sum(courier.there)",
+    "shared":
+        "select spread(courier.total)\nfrom order\ngroup by courier, month(placed)",
+}
 
 
 def _block(header: str, body: str) -> str:
@@ -135,10 +121,7 @@ def _block(header: str, body: str) -> str:
     return "\n".join(["", "# Why.", f"figure {header}:", '    display "x"', *lines, ""])
 
 
-OLD = compile_source(
-    FACTS + HEADS + "".join(_block(f"courier.{h}", old) for h, old, _ in PAIRS), WORLD
-)
-NEW_SOURCE = FACTS + "".join(_block(f"courier.{h.split()[0]}", new) for h, _, new in PAIRS)
+NEW_SOURCE = FACTS + "".join(_block(f"courier.{name}", body) for name, body in QUERIES.items())
 NEW = compile_source(NEW_SOURCE, WORLD)
 
 
@@ -173,16 +156,104 @@ def _edit(r: random.Random) -> tuple[str, str, dict[str, Any] | None]:
     }
 
 
+Order = dict[str, Any]
+
+ELSEWHERE = {"in_force", "weeks_left", "shared"}
+"""Carrying, spans and spreading: held to theirs in the files about them."""
+
+
+def _month(record: Order) -> str | None:
+    return None if record["placed"] is None else record["placed"][:7]
+
+
+def _instant(text: str | None) -> float | None:
+    return None if text is None else datetime.fromisoformat(text).timestamp() * 1000
+
+
+def _expected(
+    orders: list[Order], couriers: dict[str, Any], depots: dict[str, Any], now: float
+) -> dict[tuple[str, str], Any]:
+    """What each query says, worked out the long way round."""
+
+    def is_open(o: Order) -> bool:
+        return bool(o["status"] != "done")
+
+    def stale(o: Order) -> bool:
+        placed = _instant(o["placed"])
+        midnight = now - now % 86_400_000
+        return placed is not None and midnight - placed >= 20 * 86_400_000
+
+    out: dict[tuple[str, str], Any] = {}
+    for c, body in couriers.items():
+        mine = [o for o in orders if o["courier"] == c]
+        weights = [o["weight"] for o in mine if o["weight"] is not None]
+        placed = [at for o in mine if (at := _instant(o["placed"])) is not None]
+        gaps = [
+            (due - at) / 1000
+            for o in sorted(mine, key=lambda o: str(o["ref"]))
+            if (at := _instant(o["placed"])) is not None
+            and (due := _instant(o["due"])) is not None
+        ]
+        rushed = [o for o in mine if o["rush"] is True]
+        handles = {h["login"] for h in body["handles"]}
+        wanted = [o for o in mine if is_open(o) and o["rush"] is True]
+        limit = body["limit"]
+        out |= {
+            ("count", c): len(mine),
+            ("where", c): len(wanted),
+            ("either", c): sum(o["status"] in ("done", "lost") or stale(o) for o in mine),
+            ("neither", c): sum(not (o["status"] == "done" or o["rush"] is True) for o in mine),
+            ("negated_side", c): sum(o["rush"] is True or not is_open(o) for o in mine),
+            ("nested", c): sum(
+                # `is set` takes a nought for nobody having said.
+                is_open(o) and (o["rush"] is True or bool(o["weight"] and not stale(o)))
+                for o in mine
+            ),
+            ("through", c): sum(o["handle"] in handles for o in orders),
+            ("total", c): sum(weights),
+            ("spare", c): None if limit is None else limit - len(mine) * 2,
+            ("last", c): max(placed, default=None),
+            ("gaps", c): gaps,
+            ("ladder", c): None if limit is None else "over" if len(mine) > limit else "ok",
+            ("rate", c): len(wanted) / len(mine) if mine else None,
+        }
+        for month in {m for o in mine if (m := _month(o)) is not None}:
+            then = [o for o in mine if _month(o) == month]
+            quick = [o for o in rushed if _month(o) == month]
+            row = f"{c}@{month}"
+            out["monthly", row] = len(then)
+            if quick:
+                out["rushed_monthly", row] = len(quick)
+                out["monthly_rate", row] = len(quick) / len(then)
+            weighed = [o["weight"] for o in then if o["weight"] is not None]
+            out["typical", row] = median(weighed) if weighed else None
+        for d in {o["depot"] for o in mine if o["depot"] in depots}:
+            row, there = f"{c}@{d}", [o for o in mine if o["depot"] == d]
+            quick = [o for o in there if o["rush"] is True]
+            out["there", row], out["rushed_there", row] = len(there), len(quick)
+            out["rate_there", row] = len(quick) / len(there)
+        out["all_there", c] = sum(o["depot"] in depots for o in mine)
+        for day in {str(o["placed"])[:10] for o in mine if o["placed"] is not None}:
+            on = datetime.fromisoformat(day)
+            if on.weekday() == 0 and on.day <= 7:
+                out["mondays", f"{c}@{day}"] = sum(str(o["placed"])[:10] == day for o in mine)
+        for zone, name, width in ((body["timezone"], "daily", 10), ("UTC", "slots", 16)):
+            for o in mine:
+                if o["placed"] is not None:
+                    at = datetime.fromisoformat(o["placed"]).astimezone(ZoneInfo(zone))
+                    at = at.replace(minute=at.minute // 15 * 15)
+                    key = (name, f"{c}@{at.strftime('%Y-%m-%dT%H:%M')[:width]}")
+                    out[key] = out.get(key, 0) + 1
+    return out
+
+
 @pytest.mark.parametrize("seed", range(12))
-async def test_both_spellings_hold_the_same_values_through_the_same_edits(seed: int) -> None:
+async def test_a_query_answers_what_it_says_through_every_edit(seed: int) -> None:
     r = random.Random(seed)
-    facts = MemoryFactStore()
-    sides = []
-    for library in (OLD, NEW):
-        store = MemoryEngineStore()
-        engine = Uratori(schema=WORLD, library=library, store=store, facts=facts)
-        await engine.execute("t", full=True, at_ms=NOW)
-        sides.append((engine, store))
+    facts, store = MemoryFactStore(), MemoryEngineStore()
+    engine = Uratori(schema=WORLD, library=NEW, store=store, facts=facts)
+    held: dict[str, dict[str, dict[str, Any]]] = {"order": {}, "courier": {}, "depot": {}}
+    await engine.execute("t", full=True, at_ms=NOW)
     now = NOW
     for _ in range(12):
         written: dict[str, list[str]] = {}
@@ -193,36 +264,26 @@ async def test_both_spellings_hold_the_same_values_through_the_same_edits(seed: 
                 lot[kind] = [k for k in lot.get(kind, []) if k != key]
             if body is None:
                 facts.drop("t", kind, key)
+                held[kind].pop(key, None)
                 gone[kind].append(key)
             else:
                 facts.put("t", kind, key, body)
+                held[kind][key] = body
                 written[kind].append(key)
         now += r.choice([0, 0, 1, 9]) * 86_400_000
-        held = []
-        for engine, store in sides:
-            await engine.execute("t", written=written, deleted=gone, at_ms=now)
-            held.append(
-                {(k[1], k[3]): (v.value, v.label) for k, v in store._values.items()}
-            )
-        old, new = held
-        # A ratio takes its rows from the figures under it; a row that says
-        # nothing and no row at all are the same answer.
+        await engine.execute("t", written=written, deleted=gone, at_ms=now)
+        stored = {(k[1].split(".")[1], k[3]): v.value for k, v in store._values.items()}
+        right = _expected(list(held["order"].values()), held["courier"], held["depot"], now)
+        # A row that says nothing or counts nothing, and no row, are one answer
+        # here: a pair keeps its row once it has appeared.
         differ = {
-            k: (old.get(k), new.get(k))
-            for k in old.keys() | new.keys()
-            if old.get(k, (None,))[0] != new.get(k, (None,))[0]
+            key: (stored.get(key), right.get(key))
+            for key in stored.keys() | right.keys()
+            if key[0] not in ELSEWHERE and (stored.get(key) or None) != (right.get(key) or None)
         }
-        assert not differ
-        again = await sides[1][0].execute("t", full=True, at_ms=now)
+        assert not differ, "(stored, what the query says)"
+        again = await engine.execute("t", full=True, at_ms=now)
         assert not again.changes
-
-
-def test_everything_said_both_ways_is_grouped_and_banded_alike() -> None:
-    for h, _, _ in PAIRS:
-        old, new = (lib.figure(f"courier.{h.split()[0]}") for lib in (OLD, NEW))
-        assert old is not None and new is not None
-        for part in ("scope", "across", "grain", "unit", "carried", "display"):
-            assert getattr(old, part) == getattr(new, part), (h, part)
 
 
 def test_figures_grouped_alike_share_a_group_and_spacing_changes_nothing() -> None:
@@ -243,7 +304,7 @@ def test_figures_grouped_alike_share_a_group_and_spacing_changes_nothing() -> No
         ("select count(*)\nfrom order, depot\ngroup by courier", "one kind of record"),
         ("select count(*)\nfrom order\ngroup by month(placed)", "groups by time first"),
         ("select count(*)\nfrom order\ngroup by courier, depot", "depot as <kind>"),
-        ("select count(*)\nfrom order\ngroup by courier, month(placed) as depot", "end of the line"),
+        ("select count(*)\nfrom order\ngroup by courier, month(placed) as depot", "a time is not a record"),
         ("select count(*)\nfrom order\ngroup by courier, depot as depot, status", "3 things"),
         ("select count(*)\nfrom order\nwhere nonsense\ngroup by courier", "open, stale"),
         ("select count(*)\nfrom order\nwhere weight\ngroup by courier", "weight is set"),
@@ -252,7 +313,7 @@ def test_figures_grouped_alike_share_a_group_and_spacing_changes_nothing() -> No
         ("select courier.count\nwhere rush", "no `from`"),
         ("unit count\nselect courier.monthly - courier.count", "not grouped alike"),
         ("from order\ngroup by courier", "no `select`"),
-        ("select count(*)\nfrom order\ngroup by courier\ncalculate:\n 1", "two ways at once"),
+        ("select count(*)\nfrom order\ngroup by courier\ncalculate:\n 1", "`calculate:` is now `select`"),
         ("select count(*)\nfrom order\nwhere weight > limit\ngroup by courier", "a written number"),
         ('select count(*)\nfrom order\nwhere weight > "3"\ngroup by courier', "a written number"),
         ("select count(*)\nfrom order\nwhere status > 3\ngroup by courier", "a text, with a number"),
@@ -331,7 +392,7 @@ async def test_an_answer_is_explained_in_the_authors_words() -> None:
                 name, re.findall(r".{40}(?:\.by\(|\.where\(|order\.\(|over rows|rows =|set=').{60}", text)[:3],
             )
         told.add(name)
-    assert told == {f"courier.{h.split()[0]}" for h, _, _ in PAIRS}
+    assert told == {f"courier.{name}" for name in QUERIES}
 
 
 def _condition(r: random.Random, deep: int = 0) -> tuple[str, Any]:
@@ -408,39 +469,8 @@ async def test_a_condition_keeps_exactly_the_records_it_says(seed: int) -> None:
                 assert got[f"courier.f{n}", c] == sum(bool(test(o)) for o in mine), said
 
 
-READINGS = [
-    (
-        "days(range)",
-        "depends:\n d = courier.daily in range\nrequires:\n at least 2 values in d\n"
-        "calculate:\n sum(d)\n series(d)",
-        "select sum, series\nfrom courier.daily\nrequires at least 2 values",
-    ),
-    (
-        "waiting()",
-        "depends:\n w = order.waits over (order.of:{courier} & order.open - order.rushed)\n"
-        "calculate:\n count(w)\n worst(w)\n percentile 90 of w",
-        "select count(*), worst(now - placed), percentile 90(now - placed)\nfrom order\n"
-        "where open and not rush\ngroup by courier",
-    ),
-]
-
-
 def _reading(header: str, body: str) -> str:
     return _block(f"courier.{header}", body).replace("figure ", "reading ")
-
-
-def test_a_reading_said_both_ways_reads_the_same() -> None:
-    for header, old, new in READINGS:
-        name = f"courier.{header.split('(')[0]}"
-        heads = FACTS + HEADS + "measure order.waits = now - placed\n"
-        daily = _block("courier.daily", "select count(*)\nfrom order\ngroup by courier, day(placed)")
-        before = compile_source(heads + daily + _reading(header, old), WORLD).reading(name)
-        after = compile_source(FACTS + daily + _reading(header, new), WORLD).reading(name)
-        assert before is not None and after is not None
-        assert [(s.fn, s.rank) for s in before.calculate] == [(s.fn, s.rank) for s in after.calculate]
-        assert [r.count for r in before.requires] == [r.count for r in after.requires]
-        assert (before.mode, before.unit, before.source) == (after.mode, after.unit, after.source)
-        assert (before.live_set is None) == (after.live_set is None)
 
 
 @pytest.mark.parametrize(
@@ -456,7 +486,7 @@ def test_a_reading_said_both_ways_reads_the_same() -> None:
         ("r()", "select count(*)\nfrom order\ngroup by courier", "write a figure"),
         ("r()", "select worst(now - placed)\nfrom order", "needs a `group by`"),
         ("r()", "select best\nfrom order", "not a statistic"),
-        ("r(range)", "select sum\nfrom courier.daily\ncalculate:\n sum(d)", "two ways at once"),
+        ("r(range)", "select sum\nfrom courier.daily\ncalculate:\n sum(d)", "`calculate:` is now `select`"),
         ("r(range)", "select sum\nfrom courier.daily\nlimit 3", "no `limit`"),
     ],
 )
@@ -481,11 +511,11 @@ projection order.page:
     [
         ("from depot", "has a row for each order"),
         ("where open", "no `from`"),
-        ("from order\n    where stale", "clock"),
-        ("from order\n    where placed younger than 3 days", "clock"),
+        ("from order\n    where stale", "keeps rows by age"),
+        ("from order\n    where placed younger than 3 days", "keeps rows by age"),
         ("from order\n    order by weight desc", "`descending`"),
         ("from order\n    order by weight, ref", "by one value"),
-        ("from order\n    group by courier", "expected"),
+        ("from order\n    group by courier", "in the figure that needs it"),
     ],
 )
 def test_a_projection_refused_says_what_to_write(clauses: str, said: str) -> None:
@@ -533,3 +563,57 @@ async def test_a_projection_shows_exactly_the_rows_it_says(seed: int) -> None:
             assert plan is not None
             rows, _, _ = await project_rows(store, facts, library, "t", plan, NOW)
             assert {row.id for row in rows} == {k for k, o in held.items() if test(o)}, said
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        "select sum(order.weight)\nfrom order\ngroup by courier",
+        "select count(*)\nfrom order\ngroup by order.courier",
+        "select count(*)\nfrom order\ngroup by courier, month(order.placed)",
+        "select count(*)\nfrom order\nwhere order.weight > 2\ngroup by courier",
+        "select list(due - order.placed)\nfrom order\ngroup by courier",
+    ],
+)
+def test_a_field_is_written_without_the_kind_it_is_read_from(body: str) -> None:
+    """Accepted, it would be a field called `order` inside the record: nothing
+    has one, and the figure would read nought for everybody."""
+    with pytest.raises(DefinitionError, match=re.escape("Leave out `order.`")):
+        compile_source(NEW_SOURCE + _block("courier.n", "unit count\n" + body), WORLD)
+
+
+@pytest.mark.parametrize(
+    ("one", "other"),
+    [
+        ("group by courier", "group by courier, month(placed)"),
+        ("group by courier, day(placed)", "group by courier, month(placed)"),
+        ("group by courier, depot as depot", "group by courier, month(placed)"),
+        ('group by courier, day(placed) in "Asia/Tokyo"', "group by courier, week(placed)"),
+    ],
+)
+def test_figures_grouped_unalike_are_never_put_in_one_sum(one: str, other: str) -> None:
+    """There is no row the two share, and taking one from each side would be
+    whichever sorted first."""
+    halves = "".join(
+        _block(f"courier.{name}", f"select count(*)\nfrom order\n{by}")
+        for name, by in (("one", one), ("other", other))
+    )
+    for sum_ in ("courier.one / courier.other", "courier.other / courier.one"):
+        with pytest.raises(DefinitionError) as refused:
+            compile_source(
+                FACTS + halves + _block("courier.n", f"unit share\nselect {sum_}"), WORLD
+            )
+        assert re.search(r"kept by|not grouped alike|split by", str(refused.value)), refused.value
+
+
+def test_a_set_that_could_hold_somebody_elses_records_is_not_a_figures() -> None:
+    """Nothing written today can make one. What an edit costs, and whether it
+    reaches everybody it should, both rest on that staying so."""
+    mine = SetIndex("order.by(courier)", BucketScope("courier"))
+    everybodys = SetIndex("order.open", BucketAll())
+    assert _own(mine)
+    assert _own(SetOp("intersect", mine, everybodys))
+    assert _own(SetOp("difference", mine, everybodys))
+    assert not _own(everybodys)
+    assert not _own(SetOp("union", mine, everybodys))
+    assert not _own(SetOp("difference", everybodys, mine))

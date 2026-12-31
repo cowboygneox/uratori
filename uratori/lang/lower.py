@@ -156,12 +156,25 @@ class _Lowering:
         )
         mine = SetIndex(index=group, bucket=BucketScope(variable=subject), line=q.line)
         rows = mine if q.where is None else self._kept(q.where, mine, mine, q.kind)
+        for e in _leaves(d.calculate):
+            source = self._figures.get(e.path) if isinstance(e, Setting) else None
+            if source is None or source.query is not None:
+                continue
+            if (source.across, source.bucketed) != (across, timed):
+                raise CheckError(
+                    f"figure {d.name} is grouped {_grouped_text(across, timed)} and reads "
+                    f"{source.name}, which is grouped "
+                    f"{_grouped_text(source.across, source.bucketed)}. There is no one value "
+                    "of each to put side by side. Group both the same way.",
+                    e.line,
+                )
         unit = d.unit
         calculate, spent = self._select(d, d.calculate, q.kind)
         return replace(
             d,
             query=None,
             calculate=calculate,
+            band=self._band(d),
             sets=(NamedSet(name=ROWS, expr=rows, line=q.line),),
             across=across,
             bucketed=timed,
@@ -183,6 +196,8 @@ class _Lowering:
             self._figures[e.path]
             for e in _leaves(d.calculate)
             if isinstance(e, Setting) and e.path in self._figures
+            # One declared further down is refused by name, later on.
+            and self._figures[e.path].query is None
         ]
         grouped = {f.name: (f.across, f.bucketed) for f in read}
         if len(set(grouped.values())) > 1:
@@ -195,8 +210,21 @@ class _Lowering:
         across, bucketed = next(iter(grouped.values()), (None, False))
         calculate, _ = self._select(d, d.calculate, None)
         return replace(
-            d, query=None, calculate=calculate, across=across, bucketed=bucketed
+            d,
+            query=None,
+            calculate=calculate,
+            band=self._band(d),
+            across=across,
+            bucketed=bucketed,
         )
+
+    def _band(self, d: FigureDecl) -> Ladder | None:
+        """A threshold kept by the month is this figure's own month of it."""
+        if d.band is None:
+            return None
+        band, _ = self._select(d, d.band, None)
+        assert isinstance(band, Ladder)
+        return band
 
     # ------------------------------------------ readings and projections --
 
@@ -427,6 +455,9 @@ class _Lowering:
         if e.fn == "count":
             return Count(set=ROWS, line=e.line), False
         assert e.field is not None
+        for path in (e.field, e.minus or ""):
+            if path not in self._figures:
+                self._bare(kind, path, e.line)
         if e.minus is not None:
             gap = f"{kind}.({e.field} - {e.minus})"
             self._made.setdefault(
@@ -450,14 +481,24 @@ class _Lowering:
                 "shares one figure's value out over the buckets its subject has records in.",
                 e.line,
             )
+        if e.fn == "list":
+            raise CheckError(
+                f"figure {d.name} lists {e.field}. `list` keeps lengths of time, for a "
+                "reading to take the mean or the median of: `list(<later> - <earlier>)`. To "
+                f"add a field up, use `sum({e.field})`.",
+                e.line,
+            )
         field = self._field(kind, e.field)
         if e.fn in ("latest", "earliest"):
-            if field is None or field.type != "moment":
+            # A kind with no `fact` has no types to go by, so there it is the
+            # figure's `unit` that says a number is meant. A moment takes none.
+            typed = kind in self._facts
+            if d.unit is not None or (typed and (field is None or field.type != "moment")):
                 return _over(e, f"{kind}.{e.field}"), False
             when = f"{kind}.({e.field})"
             self._made.setdefault(when, MomentMeasure(when, kind, e.field, line=e.line))
             return _over(e, when), False
-        if e.fn == "sum":
+        if e.fn == "sum" and kind in self._facts:
             return _over(e, f"{kind}.{e.field}"), False
         if d.unit not in ("effort", "count", "amount"):
             raise CheckError(
@@ -472,8 +513,22 @@ class _Lowering:
     # ----------------------------------------------------------- lookups --
 
     def _index(self, name: str, kind: str, spec: IndexBy, line: int) -> str:
+        parts = spec.parts if isinstance(spec, ByComposite) else (
+            (spec.part,) if isinstance(spec, ByField) else ()
+        )
+        for path in [p.field for p in parts] + [getattr(spec, "field", "")]:
+            self._bare(kind, path, line)
         self._made.setdefault(name, IndexDecl(name=name, kind=kind, spec=spec, line=line))
         return name
+
+    def _bare(self, kind: str, path: str, line: int) -> None:
+        """One spelling: the `from` has already said whose field it is."""
+        if path.startswith(f"{kind}."):
+            raise CheckError(
+                f"Leave out `{kind}.`: this reads `from {kind}`, so `{path}` is "
+                f"`{path[len(kind) + 1:]}`.",
+                line,
+            )
 
     def _field(self, kind: str, path: str) -> FactField | None:
         fact = self._facts.get(kind)
@@ -559,7 +614,7 @@ def _agg_text(e: Agg) -> str:
 def _grouped_text(across: str | None, bucketed: bool) -> str:
     if bucketed:
         return "by time"
-    return f"by {across} as well" if across is not None else "by nothing more"
+    return f"by {across} as well" if across is not None else "by its subject alone"
 
 
 __all__ = ["ROWS", "lower"]

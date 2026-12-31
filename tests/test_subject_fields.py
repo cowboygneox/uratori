@@ -57,19 +57,15 @@ fact shop_depot:
     name name
     name as text
 
-group shop_order.carried_by from courier_id
-group shop_order.by_depot from (courier_id, depot_id)
 filter shop_order.open where status != "delivered"
 
 # Orders in hand right now, against this courier's own limit.
 figure shop_courier.carrying:
     display "{shop_courier} has {value} in hand"
-
-    depends:
-        mine = shop_order.carried_by:{shop_courier} & shop_order.open
-
-    calculate:
-        count(mine)
+    select count(*)
+    from shop_order
+    where open
+    group by courier_id
 
     band:
         when value > shop_courier.max_orders then "over"
@@ -84,12 +80,10 @@ ROOM = '''
 figure shop_courier.room:
     display "{shop_courier} has room for {value} more"
     unit count
-
-    depends:
-        mine = shop_order.carried_by:{shop_courier} & shop_order.open
-
-    calculate:
-        shop_courier.max_orders - count(mine)
+    select shop_courier.max_orders - count(*)
+    from shop_order
+    where open
+    group by courier_id
 '''
 
 
@@ -161,19 +155,16 @@ async def test_the_threshold_costs_no_declarations() -> None:
     however the feature behaves.
     """
     scaffolding = '''
-group shop_courier.themselves from name
 
-measure shop_courier.cleared_for = max_orders in count
 
 # The limit on this courier's record, the long way round.
 figure shop_courier.allowance:
     display "{shop_courier} may hold {value}"
 
-    depends:
-        me = shop_courier.themselves:{shop_courier}
-
-    calculate:
-        sum(shop_courier.cleared_for over me)
+    unit count
+    select sum(max_orders)
+    from shop_courier
+    group by name
 '''
     # Spliced in above the figure, because a band names a figure declared
     # before it -- which is itself part of what the long road costs.
@@ -184,7 +175,7 @@ figure shop_courier.allowance:
         ),
         WORLD,
     )
-    assert len(long_road.figures) == 2 and len(long_road.measures) == 1
+    assert len(long_road.figures) == 2
 
     facts = MemoryFactStore()
     engine = Uratori(
@@ -201,7 +192,7 @@ figure shop_courier.allowance:
     await engine.run("t1", full=True)
     [row] = (await _one(engine, "shop_courier.carrying")).subjects
     assert row.level == "over", (
-        f"the three-declaration road answers {row.level!r} where the "
+        f"the two-figure road answers {row.level!r} where the "
         "no-declaration road answers 'over'"
     )
 
@@ -256,19 +247,14 @@ async def test_a_record_with_no_value_there_withholds_the_word() -> None:
 
 
 SEQUENCED_ROOM = '''
-# Orders by courier and day.
-group shop_order.dropped_by_day from (courier_id, delivered_at by day)
 
 # How much room this courier had left that day.
-figure shop_courier.room_that_day bucketed:
+figure shop_courier.room_that_day:
     display "{shop_courier} had room for {value} more"
     unit count
-
-    depends:
-        done = shop_order.dropped_by_day:{shop_courier}
-
-    calculate:
-        shop_courier.max_orders - count(done)
+    select shop_courier.max_orders - count(*)
+    from shop_order
+    group by courier_id, day(delivered_at)
 '''
 
 
@@ -326,14 +312,12 @@ def test_a_field_of_another_kind_is_not_the_subjects() -> None:
 figure shop_courier.crossed:
     display "x"
     unit count
-
-    depends:
-        mine = shop_order.carried_by:{shop_courier} & shop_order.open
-
-    calculate:
-        shop_order.weight - count(mine)
+    select shop_order.weight - count(*)
+    from shop_order
+    where open
+    group by courier_id
 ''',
-        "is not what this value is about",
+        "no shop_order of its own",
     )
 
 
@@ -344,12 +328,10 @@ def test_a_field_that_does_not_exist_is_refused() -> None:
 figure shop_courier.typo:
     display "x"
     unit count
-
-    depends:
-        mine = shop_order.carried_by:{shop_courier} & shop_order.open
-
-    calculate:
-        shop_courier.max_order - count(mine)
+    select shop_courier.max_order - count(*)
+    from shop_order
+    where open
+    group by courier_id
 ''',
         "max_order",
     )
@@ -362,12 +344,10 @@ def test_a_word_field_is_refused_where_a_number_is_wanted() -> None:
 figure shop_courier.worded:
     display "x"
     unit count
-
-    depends:
-        mine = shop_order.carried_by:{shop_courier} & shop_order.open
-
-    calculate:
-        shop_courier.name - count(mine)
+    select shop_courier.name - count(*)
+    from shop_order
+    where open
+    group by courier_id
 ''',
         "text",
     )
@@ -382,12 +362,10 @@ def test_a_figure_may_not_take_a_name_a_field_of_its_scope_already_has() -> None
 # A figure wearing a field's name.
 figure shop_courier.max_orders:
     display "x"
-
-    depends:
-        mine = shop_order.carried_by:{shop_courier} & shop_order.open
-
-    calculate:
-        count(mine)
+    select count(*)
+    from shop_order
+    where open
+    group by courier_id
 ''',
         "max_orders",
         "field",
@@ -424,13 +402,12 @@ TOTALLED = '''
 # What this courier is carrying, in kilos.
 figure shop_courier.load:
     display "{shop_courier} carrying {value}"
+
     unit count
-
-    depends:
-        mine = shop_order.carried_by:{shop_courier} & shop_order.open
-
-    calculate:
-        sum(shop_order.weight over mine)
+    select sum(weight)
+    from shop_order
+    where open
+    group by courier_id
 '''
 
 
@@ -467,7 +444,7 @@ def test_a_summed_field_must_declare_the_figures_unit() -> None:
 
 def test_a_summed_field_must_belong_to_the_sets_kind() -> None:
     refuses(
-        TOTALLED.replace("shop_order.weight", "shop_courier.max_orders"),
+        TOTALLED.replace("sum(weight)", "sum(shop_courier.max_orders)"),
         "shop_courier",
     )
 
@@ -478,7 +455,7 @@ def test_a_summed_field_must_be_a_number() -> None:
     and the total of nothing at all is 0.0 -- a confident nought about a
     column of words, on every subject, for ever."""
     refuses(
-        TOTALLED.replace("shop_order.weight", "shop_order.status"),
+        TOTALLED.replace("sum(weight)", "sum(status)"),
         "status",
         "text",
     )
@@ -491,26 +468,22 @@ def test_a_summed_field_may_not_cross_a_list() -> None:
     number computed over the subset of records that happened to hold exactly
     one. The evidence cites only those, and reads as consistent."""
     refuses(
-        TOTALLED.replace("shop_order.weight", "shop_order.parcels.grams"),
+        TOTALLED.replace("sum(weight)", "sum(parcels.grams)"),
         "parcels.grams",
         "list",
     )
 
 
-def test_a_measure_may_not_take_a_name_a_field_of_its_kind_already_has() -> None:
-    """A measure wins where both could match, so declaring one silently
-    changes what an already-written `sum(kind.field over set)` computes --
-    the exact thing the resolution order was documented as preventing. The
-    figure rule refuses the mirror-image collision; this is the same rule
-    from the measure's side."""
-    refuses(
-        '''
-# The surcharge, under a name an order's own field already has.
-measure shop_order.weight = shop_order.status in count
-''',
-        "shop_order.weight",
-        "already has as a field",
-    )
+def test_a_field_is_written_without_its_kind() -> None:
+    """The `from` has said whose field it is. Two spellings of one thing would
+    be two names for one stored grouping, and two versions of one figure."""
+    for old, new in (
+        ("sum(weight)", "sum(shop_order.weight)"),
+        ("where open", 'where shop_order.status = "riding"'),
+        ("where open", "where shop_order.status is set"),
+        ("by courier_id", "by shop_order.courier_id"),
+    ):
+        refuses(TOTALLED.replace(old, new), "Leave out `shop_order.`")
 
 
 def test_a_bare_subject_field_names_the_unit_it_cannot_derive() -> None:
@@ -523,12 +496,10 @@ def test_a_bare_subject_field_names_the_unit_it_cannot_derive() -> None:
 # The budget on the courier's own record, read straight off it.
 figure shop_courier.budget:
     display "{shop_courier} budget"
-
-    depends:
-        mine = shop_order.carried_by:{shop_courier} & shop_order.open
-
-    calculate:
-        shop_courier.max_orders
+    select shop_courier.max_orders
+    from shop_order
+    where open
+    group by courier_id
 ''',
         "unit",
     )
@@ -539,7 +510,7 @@ def test_a_field_read_names_the_field_once() -> None:
     a doubled clause in the middle of it is a real cost: `reads
     shop_courier.max_order reads "max_order"` reads as two different names."""
     message = refuses(
-        TOTALLED.replace("shop_order.weight", "shop_order.nope"),
+        TOTALLED.replace("sum(weight)", "sum(nope)"),
         "nope",
     )
     assert message.count("reads") <= 1, message
@@ -550,8 +521,8 @@ def test_latest_still_needs_a_sequence_because_it_needs_an_ordering() -> None:
     know which record came last, and that ordering is the group's own time
     part. A sum needs no ordering, which is why it never needed the rule."""
     refuses(
-        TOTALLED.replace("sum(shop_order.weight over mine)", "latest(shop_order.weight over mine)"),
-        "sequence of buckets",
+        TOTALLED.replace("sum(weight)", "latest(weight)"),
+        "what makes a record the latest",
     )
 
 
@@ -560,14 +531,11 @@ def test_latest_still_needs_a_sequence_because_it_needs_an_ordering() -> None:
 
 ACROSS = '''
 # Orders in hand, split by the depot they came from.
-figure shop_courier.by_depot across shop_depot:
+figure shop_courier.by_depot:
     display "{shop_courier} from {shop_depot}"
-
-    depends:
-        mine = shop_order.by_depot:{shop_courier}
-
-    calculate:
-        count(mine)
+    select count(*)
+    from shop_order
+    group by courier_id, depot_id as shop_depot
 '''
 
 
@@ -589,9 +557,7 @@ async def test_a_rollup_is_one_line_in_the_calculation() -> None:
 # Orders in hand, every status together.
 figure shop_courier.holding:
     display "{shop_courier} in hand"
-
-    calculate:
-        sum(shop_courier.by_depot)
+    select sum(shop_courier.by_depot)
 '''
     )
     engine = Uratori(
@@ -627,35 +593,10 @@ def test_a_rollup_of_a_figure_with_no_dimension_is_refused() -> None:
 # The count, totalled.
 figure shop_courier.doubled:
     display "x"
-
-    calculate:
-        sum(shop_courier.carrying)
+    select sum(shop_courier.carrying)
 ''',
         "shop_courier.carrying",
-        "across",
-    )
-
-
-def test_the_combine_block_is_refused_with_the_line_it_becomes() -> None:
-    """A block that survived as a wrapper around one expression. Refused with
-    the rewrite rather than left working, because two spellings of one
-    operation is the thing this language is arranged against -- and the
-    version hash would fork between them for no semantic reason."""
-    refuses(
-        ACROSS
-        + '''
-# Orders in hand, every depot together.
-figure shop_courier.holding:
-    display "{shop_courier} in hand"
-
-    combine:
-        parts = shop_courier.by_depot over shop_depot
-
-    calculate:
-        sum(parts)
-''',
-        "combine block",
-        "sum(shop_courier.by_depot)",
+        "nothing to add",
     )
 
 
@@ -667,8 +608,7 @@ def test_a_figure_reading_another_needs_no_group_of_its_own() -> None:
 # Whether this courier is over.
 figure shop_courier.state:
     display "x"
-
-    calculate:
+    select
         when shop_courier.carrying > shop_courier.max_orders then "over"
         otherwise "ok"
 '''

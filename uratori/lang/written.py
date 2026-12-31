@@ -17,21 +17,13 @@ from .ast import (
     SetExpr,
     SetIndex,
     SetOp,
-    SetRef,
     Spread,
     Sum,
 )
 from .lower import ROWS
-from .plan import FigurePlan
 
 POPULATION = "from"
 """What a projection's rows are called while they are explained."""
-
-
-def is_query(plan: FigurePlan) -> bool:
-    return set(plan.sets) == {POPULATION} or (
-        set(plan.sets) == {ROWS} and ".by(" in (plan.scope_index or "")
-    )
 
 
 def measure(name: str) -> str:
@@ -47,10 +39,29 @@ def declared(name: str) -> str | None:
     return None if "(" in name else name
 
 
-def aggregate(e: CalcExpr, plan: FigurePlan) -> str | None:
-    """`count(*)`, `sum(weight)`: None where this is no aggregate of a query."""
-    if not is_query(plan):
-        return None
+def called(name: str) -> str:
+    """What to call a grouping, a condition or a measure when it is at fault."""
+    kind, _, said = name.partition(".")
+    for prefix, clause in (("by(", "group by"), ("where(", "where")):
+        if said.startswith(prefix):
+            return f"`{clause} {said[len(prefix):-1]}` over {kind}"
+    if said.startswith("("):
+        return f"`{measure(name)}` over {kind}"
+    return f"filter {name}"
+
+
+def clause(name: str) -> str:
+    """A generated name as the text it stands for: `group by courier`,
+    `where status = "open"`, `due - placed`."""
+    said = name.partition(".")[2]
+    for prefix, word in (("by(", "group by"), ("where(", "where")):
+        if said.startswith(prefix):
+            return f"{word} {said[len(prefix):-1]}"
+    return measure(name)
+
+
+def aggregate(e: CalcExpr) -> str | None:
+    """`count(*)`, `sum(weight)`: None where this is not taken over records."""
     if isinstance(e, Count):
         return "count(*)"
     if isinstance(e, Sum) and e.measure is not None:
@@ -95,8 +106,6 @@ def scope(index: str) -> str:
 def condition(expr: SetExpr) -> str:
     """What a record has to meet. The subject's own group is not part of it:
     every condition is asked only of records already in that."""
-    if isinstance(expr, SetRef):
-        return expr.name
     if isinstance(expr, SetIndex):
         _, _, said = expr.index.partition(".where(")
         return said[:-1] if said else expr.index.split(".", 1)[1]

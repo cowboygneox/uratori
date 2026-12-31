@@ -194,7 +194,7 @@ async function render() {
 
 // -------------------------------------------------------- definitions --
 
-const KIND_ORDER = ['bundle', 'figure', 'reading', 'projection', 'summary', 'group', 'filter', 'measure', 'fact'];
+const KIND_ORDER = ['bundle', 'figure', 'reading', 'projection', 'summary', 'filter', 'fact'];
 
 function namespaceOf(name) {
   const dot = name.indexOf('.');
@@ -497,15 +497,10 @@ async function declarationPane(name, params) {
     parts.push(el('h2', {}, 'Records — tenant ',
       el('span', { class: 'verbatim' }, tenant() || '?')));
     parts.push(await factCountLine(declaration));
-  } else if (declaration.kind === 'group' || declaration.kind === 'filter') {
-    parts.push(el('h2', {},
-      declaration.kind === 'filter' ? 'Matching records — tenant ' : 'Buckets — tenant ',
+  } else if (declaration.kind === 'filter') {
+    parts.push(el('h2', {}, 'Matching records — tenant ',
       el('span', { class: 'verbatim' }, tenant() || '?')));
     parts.push(await membershipSection(declaration, params));
-  } else if (declaration.kind === 'measure') {
-    parts.push(el('h2', {}, 'Measurements — tenant ',
-      el('span', { class: 'verbatim' }, tenant() || '?')));
-    parts.push(await measuredSection(declaration, params));
   } else {
     // The tenant id rides in a verbatim span: the label style uppercases,
     // and a case-mangled identifier on this page would be a small lie.
@@ -516,7 +511,7 @@ async function declarationPane(name, params) {
   return parts;
 }
 
-// ------------------------------------------------- membership & measures --
+// ------------------------------------------------- what a filter kept --
 
 // A fact declaration's data section: the count from the same endpoint the
 // Facts tab reads, and the door to the records themselves.
@@ -545,112 +540,43 @@ async function factCountLine(declaration) {
 
 async function membershipSection(declaration, params) {
   if (!tenant()) return el('p', { class: 'faint' }, 'No tenant to ask.');
-  const bq = new URLSearchParams();
-  const bafter = params.get('bafter');
-  if (bafter) bq.set('buckets_after', bafter);
   const answer = await get(
-    `tenants/${encodeURIComponent(tenant())}/membership/`
-    + `${encodeURIComponent(declaration.name)}${bq.toString() ? '?' + bq : ''}`);
+    `tenants/${encodeURIComponent(tenant())}/membership/${encodeURIComponent(declaration.name)}`);
   if (!answer.ok) return problem(answer, 'The engine declined to answer:');
   const m = answer.body;
   if (!m.state.ok) return unavailable(m.state);
-  const blocks = [];
   // Chrome, not a computation: every number in these sentences arrived from
   // the server; this only places them side by side. Under `keyed as` the
   // members are another kind's ids, so "N of M records" would compare two
   // different populations — the sentence says what the ids are instead.
-  const keyed = m.fact_kind !== m.id_space;
-  blocks.push(el('p', { class: 'dim' },
-    keyed
-      ? [`${m.members} `, el('span', { class: 'mono' }, m.id_space),
-         ' ids are filed, keyed from ', el('span', { class: 'mono' }, m.fact_kind),
-         ' records',
-         m.kind === 'group' ? ` across ${m.buckets_total} buckets.` : '.']
-      : [`${m.members} of ${m.population} `, el('span', { class: 'mono' }, m.id_space),
-         m.kind === 'filter'
-           ? ' records match.'
-           : ` records are filed, across ${m.buckets_total} buckets.`]));
-  if (m.note) blocks.push(el('p', { class: 'faint' }, m.note));
-
-  const chosen = m.kind === 'filter' ? '' : params.get('bucket');
-  // A bucket chosen from a worksheet is what an iframe reader came for --
-  // "which records were in this bucket" -- so its list goes first, right
-  // under the counts sentence. The ledger that names every OTHER bucket is
-  // the browsing tool, not the answer, and folds under <details> so it does
-  // not push the answer below the fold; with no bucket chosen there is no
-  // answer yet, so the ledger is what there is and opens as it always did.
-  if (chosen !== null) {
-    blocks.push(await memberList(declaration, m, chosen, params));
-  }
-  if (m.kind === 'group') {
-    const lastBucket = m.buckets.length ? m.buckets[m.buckets.length - 1].bucket : null;
-    const ledger = [
-      el('table', { class: 'ledger' },
-        el('tr', {}, el('th', {}, 'bucket'), el('th', { class: 'num' }, 'records')),
-        m.buckets.map((b) => el('tr', { class: b.bucket === chosen ? 'here' : '' },
-          el('td', {},
-            el('a', {
-              class: 'mono',
-              href: defHash(declaration.name, { bucket: b.bucket, bafter, btrail: params.get('btrail') }),
-              ...(b.bucket === chosen ? { 'aria-current': 'true' } : {}),
-            }, b.label || b.bucket),
-            b.label ? el('span', { class: 'faint' }, ' ', b.bucket) : null,
-            b.coordinate ? el('span', { class: 'dim' }, ` × ${b.coordinate}`) : null),
-          el('td', { class: 'mono num' }, String(b.members))))),
-    ];
-    if (m.buckets_total > m.buckets.length || m.buckets_more || params.get('btrail')) {
-      ledger.push(el('div', { class: 'controls' },
-        el('span', { class: 'spacer' }),
-        pager(params, m.buckets_more, lastBucket, (nextAfter, trail) => {
-          location.hash = defHash(declaration.name, { bafter: nextAfter, btrail: trail });
-        }, { after: 'bafter', trail: 'btrail' })));
-    }
-    blocks.push(el('details', { open: chosen === null ? '' : undefined },
-      el('summary', {}, `${m.buckets_total} buckets`),
-      ...ledger));
-    if (chosen === null) {
-      blocks.push(el('p', { class: 'faint' }, 'Pick a bucket to see the records it holds.'));
-    }
-  }
-  return el('div', {}, blocks);
+  return el('div', {},
+    el('p', { class: 'dim' },
+      m.fact_kind !== m.id_space
+        ? [`${m.members} `, el('span', { class: 'mono' }, m.id_space),
+           ' ids match, keyed from ', el('span', { class: 'mono' }, m.fact_kind), ' records.']
+        : [`${m.members} of ${m.population} `, el('span', { class: 'mono' }, m.id_space),
+           ' records match.']),
+    m.note ? el('p', { class: 'faint' }, m.note) : null,
+    await memberList(declaration, m, params));
 }
 
-async function memberList(declaration, m, bucket, params) {
-  const query = new URLSearchParams();
-  query.set('bucket', bucket);
+async function memberList(declaration, m, params) {
   const after = params.get('after');
-  if (after) query.set('after', after);
   const answer = await get(
     `tenants/${encodeURIComponent(tenant())}/membership/`
-    + `${encodeURIComponent(declaration.name)}/members?${query}`);
+    + `${encodeURIComponent(declaration.name)}/members`
+    + (after ? `?after=${encodeURIComponent(after)}` : ''));
   if (!answer.ok) return problem(answer, 'Could not read the members:');
   const page = answer.body;
   const lastKey = page.records.length ? page.records[page.records.length - 1].key : null;
   const go = (nextAfter, trail) => {
-    location.hash = defHash(declaration.name, {
-      bucket: m.kind === 'group' ? bucket : null,
-      bafter: params.get('bafter'), btrail: params.get('btrail'),
-      after: nextAfter, trail,
-    });
+    location.hash = defHash(declaration.name, { after: nextAfter, trail });
   };
-  // The label the ledger would show for this same bucket, served here too
-  // because this page is reachable for a bucket the ledger's current page
-  // does not carry -- a hand-typed cursor, or a worksheet link straight to
-  // an older bucket.
-  const heading = page.subject_kind
-    ? el('a', { href: recordHash(page.subject_kind, page.subject) }, page.label || page.subject)
-    : (page.label || page.subject);
   return el('div', {},
     // Count and pager in one bar, above the rows: a pager fifty rows below
     // the total is a pager the reader has already lost their place by.
     el('div', { class: 'controls' },
-      el('span', { class: 'dim' },
-        m.kind === 'group'
-          ? ['bucket ', heading,
-             page.coordinate ? ` × ${page.coordinate}` : '',
-             el('span', { class: 'faint' }, ' ', bucket),
-             ` — ${page.total} records`]
-          : `${page.total} records`),
+      el('span', { class: 'dim' }, `${page.total} records`),
       el('span', { class: 'spacer' }),
       pager(params, page.more, lastKey, go)),
     page.records.length
@@ -668,48 +594,6 @@ async function memberList(declaration, m, bucket, params) {
           // Reachable by a hand-typed cursor: the population is above, so
           // "nothing" here means past-the-cursor, and ← back is the way out.
           page.total ? 'No records past this cursor.' : 'Nothing here.'));
-}
-
-async function measuredSection(declaration, params) {
-  if (!tenant()) return el('p', { class: 'faint' }, 'No tenant to ask.');
-  const after = params.get('after');
-  const answer = await get(
-    `tenants/${encodeURIComponent(tenant())}/measured/${encodeURIComponent(declaration.name)}`
-    + (after ? `?after=${encodeURIComponent(after)}` : ''));
-  if (!answer.ok) return problem(answer, 'The engine declined to answer:');
-  const page = answer.body;
-  if (!page.total) {
-    // total, not this page's rows: an empty page past a cursor is not an
-    // empty population, and claiming "nothing collected" over 17,000 records
-    // strands the reader on a lie.
-    return el('p', { class: 'faint' },
-      'Nothing collected for ', el('span', { class: 'mono' }, page.fact_kind),
-      ', so there is nothing to measure.');
-  }
-  const lastKey = page.records.length ? page.records[page.records.length - 1].key : null;
-  const go = (nextAfter, trail) => {
-    location.hash = defHash(declaration.name, { after: nextAfter, trail });
-  };
-  return el('div', {},
-    el('div', { class: 'controls' },
-      el('span', { class: 'dim' },
-        `${page.total} `, el('span', { class: 'mono' }, page.fact_kind), ' records'),
-      el('span', { class: 'spacer' }),
-      pager(params, page.more, lastKey, go)),
-    page.records.length
-      ? el('table', { class: 'ledger' },
-          el('tr', {}, el('th', {}, 'key'), el('th', {}, 'name'),
-            el('th', { class: 'num' }, 'measures as')),
-          page.records.map((record) => el('tr', {},
-            el('td', {}, el('a', {
-              class: 'mono', href: recordHash(page.fact_kind, record.key),
-            }, record.key)),
-            el('td', {}, record.name ?? el('span', { class: 'faint' }, '—')),
-            // null is the server saying "no measurement for this record" — an
-            // absence to show as one, never a rendered nought.
-            el('td', { class: 'mono num' },
-              record.display ?? el('span', { class: 'faint' }, '— no measurement')))))
-      : el('p', { class: 'faint' }, 'No records past this cursor.'));
 }
 
 async function answerSection(declaration) {
@@ -1061,14 +945,10 @@ function workingTree(step, opts) {
 
 function workLabelLink(step) {
   // The label goes to the most specific place there is: an operand that is
-  // itself a stored value opens ITS worksheet; a set's index opens the very
-  // bucket; only a measure or a set-less definition falls back to the
-  // declaration page, because nothing more specific exists for it.
+  // itself a stored value opens ITS worksheet; anything else that was
+  // written down opens its definition.
   if (step.figure && step.figure_subject) {
     return el('a', { class: 'mono', href: workHash(step.figure, step.figure_subject) }, step.label);
-  }
-  if (step.definition && step.bucket) {
-    return el('a', { class: 'mono', href: defHash(step.definition, { bucket: step.bucket }) }, step.label);
   }
   if (step.definition) {
     return el('a', { class: 'mono', href: defHash(step.definition) }, step.label);
@@ -1449,7 +1329,7 @@ async function recordView(kind, key) {
   // Both verdict sections are tenant-scoped, and must say so the way every
   // definition page does — switching the tenant switches every verdict here.
   const bare = !world.declarations.length;
-  parts.push(el('h2', {}, 'Filed under — tenant ',
+  parts.push(el('h2', {}, 'Filters — tenant ',
     el('span', { class: 'verbatim' }, tenant() || '?')));
   if (bare) {
     parts.push(el('p', { class: 'faint' },
@@ -1458,47 +1338,33 @@ async function recordView(kind, key) {
     parts.push(unavailable(record.filed_state));
   } else if (!record.filed.length) {
     parts.push(el('p', { class: 'faint' },
-      'No group or filter is keyed by ', el('span', { class: 'mono' }, kind), ' ids.'));
+      'No filter reads ', el('span', { class: 'mono' }, kind), ' records.'));
   } else {
-    // Every grouping over this kind reports, the rejections included: "this
+    // Every filter over this kind reports, the rejections included: "this
     // filter did not take it" is exactly the verdict a verifier came to check.
     parts.push(el('table', { class: 'ledger' },
-      el('tr', {}, el('th', {}, 'declaration'), el('th', {}, 'kind'),
-        el('th', {}, 'verdict')),
+      el('tr', {}, el('th', {}, 'filter'), el('th', {}, 'verdict')),
       record.filed.map((filed) => el('tr', {},
-        el('td', {}, el('a', {
-          class: 'mono', href: `#/definitions/${encodeURIComponent(filed.index)}`,
-        }, filed.index)),
-        el('td', {}, el('span', { class: `badge ${filed.kind}` }, filed.kind)),
-        el('td', { class: 'mono' },
-          filed.kind === 'filter'
-            ? (filed.member ? 'matches'
-               : el('span', { class: 'dim' }, 'does not match'))
-            : (filed.member
-               ? ['in ', filed.buckets.map((bucket, i) => [
-                   i ? ', ' : null,
-                   el('a', { class: 'mono', href: defHash(filed.index, { bucket }) }, bucket),
-                 ])]
-               : el('span', { class: 'dim' }, 'in no bucket')))))));
+        el('td', {}, el('a', { class: 'mono', href: defHash(filed.filter) }, filed.filter)),
+        el('td', { class: 'mono' }, filed.member
+          ? 'matches' : el('span', { class: 'dim' }, 'does not match'))))));
   }
 
-  parts.push(el('h2', {}, 'Measured as — tenant ',
+  parts.push(el('h2', {}, 'Values read — tenant ',
     el('span', { class: 'verbatim' }, tenant() || '?')));
   if (bare) {
     parts.push(el('p', { class: 'faint' },
       'No definitions are loaded, so there is nothing to measure with.'));
   } else if (!record.measured.length) {
     parts.push(el('p', { class: 'faint' },
-      'No measure reads ', el('span', { class: 'mono' }, kind), ' records.'));
+      'No definition works a value out of ', el('span', { class: 'mono' }, kind), ' records.'));
   } else {
     parts.push(el('table', { class: 'ledger' },
-      el('tr', {}, el('th', {}, 'measure'), el('th', { class: 'num' }, 'value')),
+      el('tr', {}, el('th', {}, 'read as'), el('th', { class: 'num' }, 'value')),
       record.measured.map((entry) => el('tr', {},
-        el('td', {}, el('a', {
-          class: 'mono', href: `#/definitions/${encodeURIComponent(entry.measure)}`,
-        }, entry.measure)),
+        el('td', { class: 'mono' }, entry.measure),
         el('td', { class: 'mono num' },
-          entry.display ?? el('span', { class: 'faint' }, '— no measurement'))))));
+          entry.display ?? el('span', { class: 'faint' }, '— nothing'))))));
   }
 
   // The upward half: what the library made of this record. Three verdicts,
@@ -2043,15 +1909,12 @@ async function activityView(params) {
 // rather than served because they are compile-time constants of the engine
 // build this page shipped inside -- the world-dependent lists (kinds, fields,
 // declared names) DO arrive from the server, on /ui/api/source.
-const FIG_DECLS = ['fact', 'group', 'filter', 'measure', 'figure', 'reading', 'projection', 'summarise', 'bundle'];
+const FIG_DECLS = ['fact', 'filter', 'figure', 'reading', 'projection', 'summarise', 'bundle'];
 const FIG_SECTIONS = {
   fact: ['name', 'url', 'one', 'many'],
-  figure: ['display', 'unit', 'select', 'from', 'where', 'group by', 'band',
-    'depends', 'combine', 'calculate'],
-  reading: ['display', 'select', 'from', 'where', 'group by', 'requires at least', 'band',
-    'depends', 'calculate'],
-  projection: ['from', 'where', 'order by', 'limit', 'field', 'read', 'value', 'flag', 'omit',
-    'sort'],
+  figure: ['display', 'unit', 'select', 'from', 'where', 'group by', 'band'],
+  reading: ['display', 'select', 'from', 'where', 'group by', 'requires at least', 'band'],
+  projection: ['from', 'where', 'order by', 'limit', 'field', 'read', 'value', 'flag', 'omit'],
   summarise: ['count', 'total', 'value', 'flag'],
 };
 const FIG_UNITS = ['share', 'days', 'effort', 'count', 'duration'];
@@ -2062,9 +1925,9 @@ const FIG_WORDS = new Set([
   ...Object.values(FIG_SECTIONS).flat(),
   'group', 'order', 'requires', 'and', 'or',
   'from', 'where', 'keyed', 'as', 'through', 'by', 'in', 'label', 'is', 'set', 'not',
-  'older', 'younger', 'than', 'against', 'on', 'at', 'least', 'values', 'over',
+  'older', 'younger', 'than', 'on', 'at', 'least', 'values', 'over',
   'when', 'then', 'otherwise', 'now', 'days', 'moment', 'ascending', 'descending',
-  'bucketed', 'carried', 'forward',
+  'carried', 'forward', 'scoped',
   'detail', 'action', 'severity', 'info', 'attention', 'true', 'false',
   'mean', 'median', 'worst', 'sum', 'spread', 'series', 'delta', 'per_bucket',
   'percentile', 'list', 'latest', 'earliest',
@@ -2073,8 +1936,7 @@ const FIG_WORDS = new Set([
   'until', 'excluding', 'gone', 'carrying', 'overdue',
   ...FIG_UNITS, ...FIG_FACT_TYPES, ...FIG_FIELD_TYPES,
   // Every grain, singular and plural, and the selective rule's vocabulary.
-  // The coarse three were missing before spans arrived: `by week` rendered
-  // half-coloured in a language that has had week buckets all along.
+  // 
   'hour', 'hours', 'minute', 'minutes', 'day', 'days', 'week', 'weeks',
   'month', 'months', 'quarter', 'quarters',
   'first', 'second', 'third', 'fourth', 'fifth', 'of',
@@ -2295,7 +2157,7 @@ export function codeSurface({ text, vocab, label, onEdit, onSave, onRun }) {
     const ownLine = decl && decl.at === lineNo;
     const kindOf = decl ? decl.name.split('.')[0] : null;
     const prev = (/([A-Za-z0-9_.]+)\s+$/.exec(head)
-      || /([&|(=])\s*$/.exec(head) || [])[1] || null;
+      || /(=)\s*$/.exec(head) || [])[1] || null;
 
     const queried = decl && !ownLine && ['figure', 'reading', 'projection'].includes(decl.kw);
     const clause = (queried && /^\s+(select|where|group)\b/.exec(head) || [])[1] || null;
@@ -2346,24 +2208,10 @@ export function codeSurface({ text, vocab, label, onEdit, onSave, onRun }) {
         .map((word) => [word, 'kw']);
     } else if (prev === 'in') {
       list = FIG_UNITS.map((word) => [word, 'kw']);
-    } else if (prev === 'from' || prev === 'over') {
-      list = ownLine && (decl.kw === 'group' || decl.kw === 'filter')
-        ? fieldsOf(kindOf)
-        : namesOf('group', 'filter');
-      if (prev === 'over') list.push(...namesOf('figure', 'projection'));
-    } else if (prev === '&' || prev === '|' || prev === '(') {
-      list = namesOf('group', 'filter');
+    } else if (prev === 'over') {
+      list = namesOf('projection');
     } else if (prev === '=') {
-      const section = decl && !ownLine ? sectionAbove(lineNo, decl.at) : null;
-      if (decl && decl.kw === 'measure' && ownLine) {
-        list = [...fieldsOf(kindOf), ['moment', 'kw'], ['now', 'kw']];
-      } else if (section === 'combine') {
-        list = namesOf('figure');
-      } else if (section === 'depends') {
-        list = namesOf('group', 'filter');
-      } else {
-        list = [...(kindOf ? fieldsOf(kindOf) : []), ...namesOf('figure', 'measure')];
-      }
+      list = [...(kindOf ? fieldsOf(kindOf) : []), ...namesOf('figure')];
     } else if (prefix.includes('.')) {
       list = [...[...vocab.names].map(([name, kind]) => [name, kind]),
               ...kindPaths()];

@@ -923,6 +923,7 @@ def _library_out(library: Library) -> LibraryOut:
     call (`declaration_prose`/`declaration_source`), so the HTTP door and the
     library door describe one library identically and cannot drift.
     """
+    from ..lang import written
     from ..lang.ast import ByAge, IndexBy
     from ..lang.check import _index_fields
     from ..lang.source import declaration_prose, declaration_source
@@ -964,7 +965,9 @@ def _library_out(library: Library) -> LibraryOut:
         return DeclarationOut(
             name=name,
             prose=declaration_prose(library, name),
-            source=declaration_source(library, name) or "",
+            # A grouping or a measure nobody declared is written where it is
+            # used, so its text is that clause.
+            source=declaration_source(library, name) or written.clause(name),
             declaration=declaration,
             version=version,
             display=display,

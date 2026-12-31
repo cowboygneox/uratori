@@ -32,28 +32,22 @@ from .world import WORLD, compile_source
 TENANT = "t1"
 
 LIB_SOURCE = """
-group work_issue.assigned_to from assignee_account_id through team_person.accounts.account_id
 filter work_issue.active where active == true
 filter code_change.open where state == "open"
-group code_change.by_source from connection_id
-group code_change.authored_in from (author_account_id through team_person.accounts.account_id, connection_id)
-group code_change.merged_by_day from (author_account_id through team_person.accounts.account_id, merged_at by day)
 
-measure work_issue.estimate = estimate_seconds in effort
-measure code_change.open_seconds = merged_at - created_at
 
 # In progress.
 figure team_person.wip:
     display "{team_person} in progress"
-    depends:
-        mine = work_issue.assigned_to:{team_person} & work_issue.active
-    calculate:
-        count(mine)
+    select count(*)
+    from work_issue
+    where active
+    group by assignee_account_id through team_person.accounts.account_id
 
 # Load band.
 figure team_person.wip_level:
     display "{team_person} load"
-    calculate:
+    select
         when team_person.wip >= 5 then "over"
         when team_person.wip >= 3 then "warn"
         otherwise "ok"
@@ -61,33 +55,32 @@ figure team_person.wip_level:
 # Effort in flight.
 figure team_person.wip_effort:
     display "{team_person} effort"
-    depends:
-        mine = work_issue.assigned_to:{team_person} & work_issue.active
-    calculate:
-        sum(work_issue.estimate over mine)
+    unit effort
+    select sum(estimate_seconds)
+    from work_issue
+    where active
+    group by assignee_account_id through team_person.accounts.account_id
 
 # Merge times, day by day -- the one figure here whose bucketing reads a
 # dial, and so the only one a settings move can still rebuild.
-figure team_person.merge_times bucketed:
+figure team_person.merge_times:
     display "{team_person} merges"
-    depends:
-        merged = code_change.merged_by_day:{team_person}
-    calculate:
-        list(code_change.open_seconds over merged)
+    select list(merged_at - created_at)
+    from code_change
+    group by author_account_id through team_person.accounts.account_id, day(merged_at)
 
 # Open MRs per source.
-figure team_person.open_mrs_by_source across data_connection:
+figure team_person.open_mrs_by_source:
     display "{team_person} open in {data_connection}"
-    depends:
-        mine = code_change.authored_in:{team_person} & code_change.open
-    calculate:
-        count(mine)
+    select count(*)
+    from code_change
+    where open
+    group by author_account_id through team_person.accounts.account_id, connection_id as data_connection
 
 # Open MRs.
 figure team_person.open_mrs:
     display "{team_person} open MRs"
-    calculate:
-        sum(team_person.open_mrs_by_source)
+    select sum(team_person.open_mrs_by_source)
 """
 
 LIB = compile_source(LIB_SOURCE)
@@ -511,7 +504,8 @@ filter code_change.open where state == "open"
 
 # Only the changes still open.
 projection code_change.card:
-    from code_change.open
+    from code_change
+    where open
 
     field:
         key = title as text
@@ -646,7 +640,8 @@ filter code_change.closed where state == "closed"
 
 # The changes that were closed.
 projection code_change.archived:
-    from code_change.closed
+    from code_change
+    where closed
 
     field:
         head = title as text
@@ -823,26 +818,21 @@ async def test_redefining_a_population_index_rebuilds_its_buckets() -> None:
 
 GRAINED = compile_source(
     """
-group code_change.merged_by_day from (author_account_id through team_person.accounts.account_id, merged_at by day)
-group code_change.by_author from author_account_id through team_person.accounts.account_id
 
-measure code_change.open_seconds = merged_at - created_at
 
 # Every merge's duration, day by day.
-figure team_person.merge_spans bucketed:
+figure team_person.merge_spans:
     display "{team_person} spans"
-    depends:
-        merged = code_change.merged_by_day:{team_person}
-    calculate:
-        list(code_change.open_seconds over merged)
+    select list(merged_at - created_at)
+    from code_change
+    group by author_account_id through team_person.accounts.account_id, day(merged_at)
 
 # Every merge span this person owns, kept whole.
 figure team_person.span_list:
     display "{team_person} spans held"
-    depends:
-        mine = code_change.by_author:{team_person}
-    calculate:
-        list(code_change.open_seconds over mine)
+    select list(merged_at - created_at)
+    from code_change
+    group by author_account_id through team_person.accounts.account_id
 """
 )
 
@@ -940,17 +930,17 @@ async def test_a_roster_subjects_empty_list_is_a_measured_value_not_an_absence()
 # end, and a plausibility flag in place of the real one.
 SCOPED = compile_source(
     """
-group code_change.by_repo_month from (repo_id, merged_at by month)
 filter code_change.plausible where plausible == true
 
 # The five longest-open changes, for one repo and one calendar month.
-projection code_change.longest_by_repo_month scoped by code_change.by_repo_month:
-    from code_change.plausible
+projection code_change.longest_by_repo_month scoped by repo_id, month(merged_at):
+    from code_change
+    where plausible
     field:
         key = title as text
         repo = repo_id as text
         duration = duration_seconds as number
-    sort by duration descending
+    order by duration descending
     limit 5
 
 # The control: the same rows, read whole.
@@ -1241,16 +1231,16 @@ async def test_scoping_by_a_different_index_moves_the_projections_version() -> N
     notices the population underneath a page changed."""
     other = compile_source(
         """
-group code_change.by_source_month from (connection_id, merged_at by month)
 filter code_change.plausible where plausible == true
 
 # Scoped by connection instead of by repo -- the control for the version test.
-projection code_change.longest_by_repo_month scoped by code_change.by_source_month:
-    from code_change.plausible
+projection code_change.longest_by_repo_month scoped by connection_id, month(merged_at):
+    from code_change
+    where plausible
     field:
         key = title as text
         conn = connection_id as text
-    sort by conn descending
+    order by conn descending
     limit 5
 """
     )

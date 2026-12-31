@@ -26,97 +26,74 @@ TENANT = "t1"
 
 LIB = compile_source(
     """
-group code_change.merged_by_day from (author_account_id through team_person.accounts.account_id, merged_at by day)
-group work_issue.delivered_by_day from (assignee_account_id through team_person.accounts.account_id, completed_at by day)
-group code_change.authored_in from (author_account_id through team_person.accounts.account_id, connection_id)
 filter code_change.open where state == "open"
 filter code_review.approved keyed as code_change where was_approved == true
 filter work_issue.active where active == true
-group work_issue.assigned from assignee_account_id through team_person.accounts.account_id
 
-measure code_change.open_seconds = merged_at - created_at
-measure work_issue.estimate = estimate_seconds in effort
-measure work_issue.rework = rework_seconds in effort
-measure work_issue.delivered_on = moment completed_at
 
 # Every merge's duration, kept whole for the readings over it.
-figure team_person.time_to_merge bucketed:
+figure team_person.time_to_merge:
     display "{team_person} time to merge"
-    depends:
-        merged = code_change.merged_by_day:{team_person}
-    calculate:
-        list(code_change.open_seconds over merged)
+    select list(merged_at - created_at)
+    from code_change
+    group by author_account_id through team_person.accounts.account_id, day(merged_at)
 
 # How many items this person closed on each day.
-figure team_person.delivered_issues bucketed:
+figure team_person.delivered_issues:
     display "{team_person} delivered"
-    depends:
-        mine = work_issue.delivered_by_day:{team_person}
-    calculate:
-        count(mine)
+    select count(*)
+    from work_issue
+    group by assignee_account_id through team_person.accounts.account_id, day(completed_at)
 
 # Open MRs, split across the connection they came from.
-figure team_person.open_mrs_by_source across data_connection:
+figure team_person.open_mrs_by_source:
     display "{team_person} open in {data_connection}"
-    depends:
-        mine = code_change.authored_in:{team_person} & code_change.open
-    calculate:
-        count(mine)
+    select count(*)
+    from code_change
+    where open
+    group by author_account_id through team_person.accounts.account_id, connection_id as data_connection
 
 # The total across sources, as the sum of its parts.
 figure team_person.open_mrs:
     display "{team_person} open"
-    calculate:
-        sum(team_person.open_mrs_by_source)
+    select sum(team_person.open_mrs_by_source)
 
 # Rework on what this person carries, added up.
 figure team_person.rework_effort:
     display "{team_person} rework"
-    depends:
-        mine = work_issue.assigned:{team_person}
-    calculate:
-        sum(work_issue.rework over mine)
+    unit effort
+    select sum(rework_seconds)
+    from work_issue
+    group by assignee_account_id through team_person.accounts.account_id
 
 # Estimates on what this person carries, added up.
 figure team_person.planned_effort:
     display "{team_person} planned"
-    depends:
-        mine = work_issue.assigned:{team_person}
-    calculate:
-        sum(work_issue.estimate over mine)
+    unit effort
+    select sum(estimate_seconds)
+    from work_issue
+    group by assignee_account_id through team_person.accounts.account_id
 
 # The share of planned effort that was rework.
 figure team_person.rework_share:
     display "{team_person} rework share"
     unit share
-
-    calculate:
-        team_person.rework_effort / team_person.planned_effort
+    select team_person.rework_effort / team_person.planned_effort
 
 # When this person last delivered anything.
 figure team_person.last_delivery:
     display "{team_person} last delivered"
-    depends:
-        mine = work_issue.assigned:{team_person}
-    calculate:
-        latest(work_issue.delivered_on over mine)
+    select latest(completed_at)
+    from work_issue
+    group by assignee_account_id through team_person.accounts.account_id
 
 # Merges of this person's that were approved.
-figure team_person.approved_merges bucketed:
+figure team_person.approved_merges:
     display "{team_person} approved"
-    depends:
-        mine = code_change.merged_by_day:{team_person} & code_review.approved
-    calculate:
-        count(mine)
-
-# How much is active around this person, tenant-wide.
-figure team_person.busy_context bucketed:
-    display "{team_person} context"
-    depends:
-        merged = code_change.merged_by_day:{team_person}
-        busy = work_issue.active
-    calculate:
-        count(busy)
+    select count(*)
+    from code_change
+    where code_review.approved
+    group by author_account_id through team_person.accounts.account_id, day(merged_at)
 """
 )
 
@@ -150,7 +127,7 @@ async def test_each_member_carries_its_record_and_its_own_measurement() -> None:
     the wrong merge requests, and a fixture already in sorted order could
     never catch it."""
     store, facts = MemoryEngineStore(), MemoryFactStore()
-    await store.set_buckets(TENANT, "code_change.merged_by_day", "c1", ["p1@2026-08-20"])
+    await store.set_buckets(TENANT, "code_change.by(author_account_id through team_person.accounts.account_id, day(merged_at))", "c1", ["p1@2026-08-20"])
     await _ready(store, "team_person.time_to_merge")
     version = LIB.figure("team_person.time_to_merge").version  # type: ignore[union-attr]
     await store.save(
@@ -180,7 +157,7 @@ async def test_each_member_carries_its_record_and_its_own_measurement() -> None:
     assert evidence.parts is False
     # The definition the numbers came through, named so the panel can say how
     # the rows lead to the amount rather than leaving the reader to guess.
-    assert evidence.measure == "code_change.open_seconds"
+    assert evidence.measure == "merged_at - created_at"
     # The control for the misalignment note below: a healthy row carries none.
     assert evidence.note is None
 
@@ -192,7 +169,7 @@ async def test_a_member_whose_record_is_gone_is_listed_and_marked_not_dropped() 
     offers, silently guaranteed to fail confusingly. The measurement still
     prints: it is stored evidence, and it is what the reader is chasing."""
     store, facts = MemoryEngineStore(), MemoryFactStore()
-    await store.set_buckets(TENANT, "code_change.merged_by_day", "c1", ["p1@2026-08-20"])
+    await store.set_buckets(TENANT, "code_change.by(author_account_id through team_person.accounts.account_id, day(merged_at))", "c1", ["p1@2026-08-20"])
     await _ready(store, "team_person.time_to_merge")
     await store.save(
         TENANT,
@@ -222,7 +199,7 @@ async def test_a_count_figures_members_have_no_measurement_of_their_own() -> Non
     a "1" beside each record -- would be arithmetic theatre: a number nothing
     computed, on the page whose claim is that every number was."""
     store, facts = MemoryEngineStore(), MemoryFactStore()
-    await store.set_buckets(TENANT, "work_issue.delivered_by_day", "i1", ["p1@2026-08-20"])
+    await store.set_buckets(TENANT, "work_issue.by(assignee_account_id through team_person.accounts.account_id, day(completed_at))", "i1", ["p1@2026-08-20"])
     await _ready(store, "team_person.delivered_issues")
     await store.save(
         TENANT,
@@ -264,7 +241,7 @@ async def test_a_sums_members_each_carry_the_measurement_the_calculation_read() 
     the figure's own unit, and the measure is named so the panel can say which
     definition the numbers came through."""
     store, facts = MemoryEngineStore(), MemoryFactStore()
-    await store.set_buckets(TENANT, "work_issue.assigned", "i1", ["p1"])
+    await store.set_buckets(TENANT, "work_issue.by(assignee_account_id through team_person.accounts.account_id)", "i1", ["p1"])
     await _ready(store, "team_person.rework_effort")
     await store.save(
         TENANT,
@@ -281,7 +258,7 @@ async def test_a_sums_members_each_carry_the_measurement_the_calculation_read() 
     evidence = await _evidence(store, facts, "team_person.rework_effort", "p1")
 
     assert evidence.display == "1.5h"
-    assert evidence.measure == "work_issue.rework"
+    assert evidence.measure == "rework_seconds"
     assert [m.display for m in evidence.members] == ["1.0h", "0.5h"]
     assert all(m.held for m in evidence.members)
 
@@ -292,7 +269,7 @@ async def test_a_member_a_sums_measure_cannot_read_shows_no_number() -> None:
     no number beside it. A gone record shows none either -- there is nothing
     to measure -- and stays listed and marked, not dropped."""
     store, facts = MemoryEngineStore(), MemoryFactStore()
-    await store.set_buckets(TENANT, "work_issue.assigned", "i1", ["p1"])
+    await store.set_buckets(TENANT, "work_issue.by(assignee_account_id through team_person.accounts.account_id)", "i1", ["p1"])
     await _ready(store, "team_person.rework_effort")
     await store.save(
         TENANT,
@@ -323,7 +300,7 @@ async def test_a_sums_measurements_are_live_addresses_not_copies() -> None:
     cannot tell "read live" from "read once at some point": the display must
     move with the record while the stored total stands still."""
     store, facts = MemoryEngineStore(), MemoryFactStore()
-    await store.set_buckets(TENANT, "work_issue.assigned", "i1", ["p1"])
+    await store.set_buckets(TENANT, "work_issue.by(assignee_account_id through team_person.accounts.account_id)", "i1", ["p1"])
     await _ready(store, "team_person.rework_effort")
     await store.save(
         TENANT,
@@ -353,7 +330,7 @@ async def test_a_list_rows_measurements_stay_the_stored_addends() -> None:
     corrected since the pass keeps its stored number here rather than being
     re-read. Re-reading would change the very list the row claims to cite."""
     store, facts = MemoryEngineStore(), MemoryFactStore()
-    await store.set_buckets(TENANT, "code_change.merged_by_day", "c1", ["p1@2026-08-20"])
+    await store.set_buckets(TENANT, "code_change.by(author_account_id through team_person.accounts.account_id, day(merged_at))", "c1", ["p1@2026-08-20"])
     await _ready(store, "team_person.time_to_merge")
     await store.save(
         TENANT,
@@ -388,7 +365,7 @@ async def test_a_null_inside_a_stored_list_is_not_repaired_by_a_live_read() -> N
     and a live number slotted into the hole would be one value on the panel
     that no pass computed, indistinguishable from its stored neighbours."""
     store, facts = MemoryEngineStore(), MemoryFactStore()
-    await store.set_buckets(TENANT, "code_change.merged_by_day", "c1", ["p1@2026-08-20"])
+    await store.set_buckets(TENANT, "code_change.by(author_account_id through team_person.accounts.account_id, day(merged_at))", "c1", ["p1@2026-08-20"])
     await _ready(store, "team_person.time_to_merge")
     await store.save(
         TENANT,
@@ -427,7 +404,7 @@ async def test_an_extremes_members_each_carry_the_instant_that_competed() -> Non
     from uratori.engine.buckets import parse_instant
 
     store, facts = MemoryEngineStore(), MemoryFactStore()
-    await store.set_buckets(TENANT, "work_issue.assigned", "i1", ["p1"])
+    await store.set_buckets(TENANT, "work_issue.by(assignee_account_id through team_person.accounts.account_id)", "i1", ["p1"])
     await _ready(store, "team_person.last_delivery")
     latest = parse_instant("2026-08-20T09:30:00Z")
     assert latest is not None
@@ -453,7 +430,7 @@ async def test_an_extremes_members_each_carry_the_instant_that_competed() -> Non
     evidence = await _evidence(store, facts, "team_person.last_delivery", "p1")
 
     assert evidence.display == "2026-08-20"
-    assert evidence.measure == "work_issue.delivered_on"
+    assert evidence.measure == "completed_at"
     assert [m.display for m in evidence.members] == ["2026-08-01", "2026-08-20", None]
 
 
@@ -463,7 +440,7 @@ async def test_a_rollup_cites_its_parts_not_the_records_underneath_them() -> Non
     sum was meant to delete. A part missing at the source's live version is a
     different claim from a part holding nought, so it is listed and marked."""
     store, facts = MemoryEngineStore(), MemoryFactStore()
-    await store.set_buckets(TENANT, "code_change.authored_in", "c1", ["p1@conn-a"])
+    await store.set_buckets(TENANT, "code_change.by(author_account_id through team_person.accounts.account_id, connection_id)", "c1", ["p1@conn-a"])
     source_version = LIB.figure("team_person.open_mrs_by_source").version  # type: ignore[union-attr]
     await store.save(
         TENANT,
@@ -518,7 +495,7 @@ async def test_a_calculation_over_several_figures_cites_every_operand() -> None:
     listed and marked, because "the cell has gone" is what explains a share
     that looks wrong."""
     store, facts = MemoryEngineStore(), MemoryFactStore()
-    await store.set_buckets(TENANT, "work_issue.assigned", "i1", ["p1"])
+    await store.set_buckets(TENANT, "work_issue.by(assignee_account_id through team_person.accounts.account_id)", "i1", ["p1"])
     rework_version = LIB.figure("team_person.rework_effort").version  # type: ignore[union-attr]
     await store.save(
         TENANT, "team_person.rework_effort", rework_version, "p1", 3600.0, ("i1",), "Aki's rework"
@@ -575,7 +552,7 @@ async def test_a_subject_never_stored_is_an_absence_not_an_empty_list() -> None:
     """`None`, which a route turns into a 404 with the reason. An empty
     evidence payload would claim the value exists and cites nothing."""
     store, facts = MemoryEngineStore(), MemoryFactStore()
-    await store.set_buckets(TENANT, "code_change.merged_by_day", "c1", ["p1@2026-08-20"])
+    await store.set_buckets(TENANT, "code_change.by(author_account_id through team_person.accounts.account_id, day(merged_at))", "c1", ["p1@2026-08-20"])
     await _ready(store, "team_person.time_to_merge")
 
     evidence = await _evidence(store, facts, "team_person.time_to_merge", "p9@2026-08-20")
@@ -595,7 +572,7 @@ async def test_a_row_whose_values_and_members_disagree_serves_no_pairings() -> N
     told from the live path quietly repairing the row -- which is exactly the
     mutation this fixture must catch."""
     store, facts = MemoryEngineStore(), MemoryFactStore()
-    await store.set_buckets(TENANT, "code_change.merged_by_day", "c1", ["p1@2026-08-20"])
+    await store.set_buckets(TENANT, "code_change.by(author_account_id through team_person.accounts.account_id, day(merged_at))", "c1", ["p1@2026-08-20"])
     await _ready(store, "team_person.time_to_merge")
     await store.save(
         TENANT,
@@ -640,40 +617,13 @@ async def test_a_row_whose_values_and_members_disagree_serves_no_pairings() -> N
     assert evidence.measure is None
 
 
-async def test_the_titles_come_from_the_kind_the_calculation_counts() -> None:
-    """`busy_context` is scoped by a code_change index and counts a
-    tenant-wide work_issue set. Reading the kind off the scope index would
-    look every member up in code_change: every row falsely marked missing,
-    and the footer pointing at the wrong table."""
-    store, facts = MemoryEngineStore(), MemoryFactStore()
-    await store.set_buckets(TENANT, "code_change.merged_by_day", "c1", ["p1"])
-    await _ready(store, "team_person.busy_context")
-    await store.save(
-        TENANT,
-        "team_person.busy_context",
-        LIB.figure("team_person.busy_context").version,  # type: ignore[union-attr]
-        "p1",
-        1,
-        ("i1",),
-        "Aki",
-    )
-    facts.put(TENANT, "work_issue", "i1", {"title": "Live incident"})
-
-    evidence = await _evidence(store, facts, "team_person.busy_context", "p1")
-
-    assert evidence.kind == "work_issue"
-    (member,) = evidence.members
-    assert member.title == "Live incident"
-    assert member.held is True
-
-
 async def test_a_keyed_as_index_looks_titles_up_in_the_id_space() -> None:
     """`code_review.approved` buckets review records under code_change ids.
     The member keys are code_change keys, so the id space -- not the index's
     own kind -- is where the titles live; the other choice lists every
     approved merge as missing."""
     store, facts = MemoryEngineStore(), MemoryFactStore()
-    await store.set_buckets(TENANT, "code_change.merged_by_day", "c1", ["p1@2026-08-20"])
+    await store.set_buckets(TENANT, "code_change.by(author_account_id through team_person.accounts.account_id, day(merged_at))", "c1", ["p1@2026-08-20"])
     await _ready(store, "team_person.approved_merges")
     await store.save(
         TENANT,
@@ -703,7 +653,7 @@ async def test_a_kind_with_no_declared_url_field_serves_no_links() -> None:
     from dataclasses import replace
 
     store, facts = MemoryEngineStore(), MemoryFactStore()
-    await store.set_buckets(TENANT, "work_issue.delivered_by_day", "i1", ["p1@2026-08-20"])
+    await store.set_buckets(TENANT, "work_issue.by(assignee_account_id through team_person.accounts.account_id, day(completed_at))", "i1", ["p1@2026-08-20"])
     await _ready(store, "team_person.delivered_issues")
     plan = LIB.figure("team_person.delivered_issues")
     assert plan is not None
@@ -736,36 +686,29 @@ async def test_the_facades_refusals_each_say_where_the_evidence_lives() -> None:
 
     lib = compile_source(
         """
-group code_change.merged_by_day from (author_account_id through team_person.accounts.account_id, merged_at by day)
-group code_review_request.asked_of from reviewer_account_id through team_person.accounts.account_id
 filter code_review_request.pending where pending == true
 
-measure code_change.open_seconds = merged_at - created_at
-measure code_review_request.waiting_seconds = now - requested_at
 
 # Every merge's duration.
-figure team_person.time_to_merge bucketed:
+figure team_person.time_to_merge:
     display "{team_person} time to merge"
-    depends:
-        merged = code_change.merged_by_day:{team_person}
-    calculate:
-        list(code_change.open_seconds over merged)
+    select list(merged_at - created_at)
+    from code_change
+    group by author_account_id through team_person.accounts.account_id, day(merged_at)
 
 # The typical merge, over a window.
 reading team_person.lead_time(range):
     display "{value}"
-    depends:
-        m = team_person.time_to_merge in range
-    calculate:
-        mean(m)
+    select mean
+    from team_person.time_to_merge
 
 # What is waiting right now.
 reading team_person.queue():
     display "{value}"
-    depends:
-        w = code_review_request.waiting_seconds over (code_review_request.asked_of:{team_person} & code_review_request.pending)
-    calculate:
-        count(w)
+    select count(*), worst(now - requested_at)
+    from code_review_request
+    where pending
+    group by reviewer_account_id through team_person.accounts.account_id
 
 # One row per issue.
 projection work_issue.card:
@@ -825,59 +768,6 @@ async def test_evidence_behind_a_deploy_says_so_rather_than_vanishing() -> None:
     assert evidence.display is None
 
 
-async def test_members_spanning_two_fact_kinds_are_served_bare_and_claim_nothing() -> None:
-    """Arithmetic over sets of two kinds has no one table to look titles up
-    in. The keys are served with nothing claimed about them -- and `held`
-    stays True, because "not held" is a claim only a lookup can earn. The
-    load-bearing half: a record that WOULD resolve in one of the kinds still
-    gets no title, proving no lookup was attempted rather than one that
-    happened to miss."""
-    mixed = compile_source(
-        """
-group code_change.merged_by_day from (author_account_id through team_person.accounts.account_id, merged_at by day)
-filter work_issue.active where active == true
-
-# How much busier the board is than this person.
-figure team_person.context_gap bucketed:
-    display "{team_person} gap"
-    unit count
-
-    depends:
-        merged = code_change.merged_by_day:{team_person}
-        busy = work_issue.active
-    calculate:
-        count(busy) - count(merged)
-"""
-    )
-    plan = mixed.figure("team_person.context_gap")
-    assert plan is not None
-    store, facts = MemoryEngineStore(), MemoryFactStore()
-    await store.set_buckets(TENANT, "code_change.merged_by_day", "c1", ["p1"])
-    await store.set_pointer(
-        TENANT,
-        plan.name,
-        Pointer(
-            version=plan.version,
-            settings_fingerprint="",
-        ),
-    )
-    await store.save(TENANT, plan.name, plan.version, "p1", 1, ("c1", "i1"), "Aki")
-    facts.put(TENANT, "work_issue", "i1", {"title": "Live incident"})
-    facts.put(TENANT, "code_change", "c1", {"title": "Fix the parser"})
-
-    evidence = await serve_evidence(store, facts, mixed, WORLD, TENANT, plan, "p1")
-
-    assert evidence is not None
-    assert evidence.kind is None
-    assert evidence.parts is False
-    assert [m.key for m in evidence.members] == ["c1", "i1"]
-    assert all(m.title is None and m.url is None for m in evidence.members), (
-        "a title looked up despite the mixed kinds would be a guess about "
-        "which table the key belongs to"
-    )
-    assert all(m.held for m in evidence.members)
-
-
 async def test_a_kind_with_no_name_field_serves_bare_keys_still_held() -> None:
     """`held` and `title` are separate claims: the record IS here, the schema
     just declares no field to name it by. Conflating them would mark every
@@ -885,7 +775,7 @@ async def test_a_kind_with_no_name_field_serves_bare_keys_still_held() -> None:
     from dataclasses import replace
 
     store, facts = MemoryEngineStore(), MemoryFactStore()
-    await store.set_buckets(TENANT, "work_issue.delivered_by_day", "i1", ["p1@2026-08-20"])
+    await store.set_buckets(TENANT, "work_issue.by(assignee_account_id through team_person.accounts.account_id, day(completed_at))", "i1", ["p1@2026-08-20"])
     await _ready(store, "team_person.delivered_issues")
     plan = LIB.figure("team_person.delivered_issues")
     assert plan is not None
@@ -909,23 +799,21 @@ async def test_a_part_whose_source_left_the_library_is_listed_and_marked() -> No
     crash that takes the whole citation down."""
     smaller = compile_source(
         """
-group work_issue.assigned from assignee_account_id through team_person.accounts.account_id
 
-measure work_issue.rework = rework_seconds in effort
 
 # Rework on what this person carries, added up.
 figure team_person.rework_effort:
     display "{team_person} rework"
-    depends:
-        mine = work_issue.assigned:{team_person}
-    calculate:
-        sum(work_issue.rework over mine)
+    unit effort
+    select sum(rework_seconds)
+    from work_issue
+    group by assignee_account_id through team_person.accounts.account_id
 """
     )
     plan = LIB.figure("team_person.rework_share")
     assert plan is not None
     store, facts = MemoryEngineStore(), MemoryFactStore()
-    await store.set_buckets(TENANT, "work_issue.assigned", "i1", ["p1"])
+    await store.set_buckets(TENANT, "work_issue.by(assignee_account_id through team_person.accounts.account_id)", "i1", ["p1"])
     rework = smaller.figure("team_person.rework_effort")
     assert rework is not None
     await store.save(TENANT, rework.name, rework.version, "p1", 3600.0, ("i1",), "Aki")

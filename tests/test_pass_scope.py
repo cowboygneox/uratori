@@ -30,27 +30,27 @@ TENANT = "t1"
 
 LIB = """
 filter code_change.open where state == "open"
-group work_issue.assigned_to from assignee_account_id through team_person.accounts.account_id
 filter work_issue.active where active == true
 
 # In progress.
 figure team_person.wip:
     display "{value}"
-    depends:
-        mine = work_issue.assigned_to:{team_person} & work_issue.active
-    calculate:
-        count(mine)
+    select count(*)
+    from work_issue
+    where active
+    group by assignee_account_id through team_person.accounts.account_id
 
 # Load band.
 figure team_person.wip_level:
     display "{value}"
-    calculate:
+    select
         when team_person.wip >= 5 then "over"
         otherwise "ok"
 
 # Open changes.
 projection code_change.card:
-    from code_change.open
+    from code_change
+    where open
 
     field:
         key = title as text
@@ -63,10 +63,11 @@ projection work_issue.list:
 # Banded load.
 figure team_person.banded:
     display "{value}"
-    depends:
-        mine = work_issue.assigned_to:{team_person} & work_issue.active
-    calculate:
-        count(mine)
+    select count(*)
+    from work_issue
+    where active
+    group by assignee_account_id through team_person.accounts.account_id
+
     band:
         when value >= 5 then "over"
         otherwise "ok"
@@ -217,8 +218,8 @@ async def test_a_projections_own_edit_reaches_it() -> None:
     await _facade(LIB, store, facts).run(TENANT, full=True)
 
     edited = LIB.replace(
-        "projection code_change.card:\n    from code_change.open\n\n    field:\n        key = title as text",
-        "projection code_change.card:\n    from code_change.open\n\n    field:\n        key = title as text\n        state = state as text",
+        "projection code_change.card:\n    from code_change\n    where open\n\n    field:\n        key = title as text",
+        "projection code_change.card:\n    from code_change\n    where open\n\n    field:\n        key = title as text\n        state = state as text",
     )
     assert edited != LIB
     grown = _facade(edited, store, facts)

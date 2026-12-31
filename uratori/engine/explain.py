@@ -50,12 +50,11 @@ from ..lang.ast import (
     SetExpr,
     SetIndex,
     SetOp,
-    SetRef,
     Spread,
     SubjectField,
     Sum,
 )
-from ..lang.plan import CompiledIndex, CompiledMeasure, FigurePlan, Library, Value
+from ..lang.plan import CompiledMeasure, FigurePlan, Library, Value
 from ..results import Ok
 from ..schema import Schema
 from ..store import EngineStore, FactSource
@@ -132,7 +131,6 @@ class Explained:
     """Whether `left_out` is the records a group files under nobody, rather
     than ones this step turned away."""
 
-    set: str | None = None
     record_kind: str | None = None
     before: int | None = None
     after: int | None = None
@@ -312,19 +310,18 @@ class _Explainer:
     # --------------------------------------------------------------- sets --
 
     async def members_of(self, plan: FigurePlan, expr: SetExpr, subject: str) -> frozenset[str]:
-        return await resolve_set(self.store, self.library, self.tenant, expr, subject, {}, {})
+        return await resolve_set(self.store, self.library, self.tenant, expr, subject, {})
 
     async def _sets(
         self, plan: FigurePlan, subject: str, used: set[str], shown: set[str]
     ) -> list[Explained]:
         """The steps to these sets, skipping any already laid out above."""
         out: list[Explained] = []
-        defined: dict[str, frozenset[str]] = {}
         cache: dict[tuple[str, str | None], frozenset[str]] = {}
 
         async def members(expr: SetExpr) -> frozenset[str]:
             return await resolve_set(
-                self.store, self.library, self.tenant, expr, subject, defined, cache
+                self.store, self.library, self.tenant, expr, subject, cache
             )
 
         async def lay_out(name: str, expr: SetExpr) -> None:
@@ -337,8 +334,7 @@ class _Explainer:
                 if isinstance(op.right, SetOp):
                     # A bracketed part is a set of its own, so it is worked
                     # out first and then named by what is in the brackets.
-                    said = written.condition if written.is_query(plan) else _set_code
-                    await lay_out(f"({said(op.right)})", op.right)
+                    await lay_out(f"({written.condition(op.right)})", op.right)
             held = await members(node)
             out.append(await self._first(plan, name, node, subject, held))
             for op in reversed(spine):
@@ -346,12 +342,10 @@ class _Explainer:
                 out.append(await self._narrow(plan, name, op, subject, held, after))
                 held = after
 
-        needed = _needed(plan, used)
         for name, expr in plan.sets.items():
-            if name in needed - shown:
+            if name in used - shown:
                 shown.add(name)
                 await lay_out(name, expr)
-            defined[name] = await members(expr)
         return out
 
     async def _first(
@@ -362,14 +356,6 @@ class _Explainer:
         subject: str,
         held: frozenset[str],
     ) -> Explained:
-        if isinstance(node, SetRef):
-            return Explained(
-                kind="choose",
-                code=node.name,
-                line=node.line or None,
-                set=None if written.is_query(plan) else name,
-                after=len(held),
-            )
         assert isinstance(node, SetIndex)
         index = self.library.indexes[node.index]
         everything = await self.records(index.kind)
@@ -391,11 +377,10 @@ class _Explainer:
             left_out = await self._listing(index.kind, frozenset(everything) - held, columns)
         return Explained(
             kind="choose",
-            code=written.first(node, name) if written.is_query(plan) else _index_code(node, index),
+            code=written.first(node, name),
             rule=await self._rule(index.spec, bucket, plan),
             unfiled=index.bucketed,
             line=node.line or None,
-            set=None if written.is_query(plan) else name,
             record_kind=index.kind,
             before=len(everything),
             after=len(held),
@@ -423,7 +408,6 @@ class _Explainer:
             index = self.library.indexes[operand.index]
             bucket = subject if isinstance(operand.bucket, BucketScope) else None
             rule = await self._rule(index.spec, bucket, plan)
-            code = _index_code(operand, index)
             if index.kind == kind:
                 columns = self._tested(index.spec)
             if (
@@ -439,19 +423,12 @@ class _Explainer:
                         f"{_records(kind, len(unset))} with no {index.spec.field} kept: "
                         "!= matches a missing value"
                     )
-        else:
-            code = _set_code(operand)
-            if isinstance(operand, SetOp):
-                code = f"({code})"
-        before_it = {"intersect": "&", "union": "|", "difference": "-"}[op.op]
-        if written.is_query(plan):
-            before_it = written.joining(op)
-            code = written.condition(operand)
-            if isinstance(operand, SetOp):
-                code = f"({code})"
-            elif isinstance(operand, SetIndex) and ".where(" in operand.index:
+            if ".where(" in operand.index:
                 # Said in full already: the code is the rule.
                 rule = None
+        before_it, code = written.joining(op), written.condition(operand)
+        if isinstance(operand, SetOp):
+            code = f"({code})"
         line = operand.line or op.line or None
         gone = before - after
         added = after - before
@@ -461,8 +438,7 @@ class _Explainer:
                 code=f"{before_it} {code}",
                 rule=rule,
                 line=line,
-                set=None if written.is_query(plan) else name,
-                record_kind=kind,
+                    record_kind=kind,
                 before=len(before),
                 after=len(after),
                 columns=columns,
@@ -473,7 +449,6 @@ class _Explainer:
             rule=rule,
             code=f"{before_it} {code}",
             line=line,
-            set=None if written.is_query(plan) else name,
             record_kind=kind,
             before=len(before),
             after=len(after),
@@ -546,7 +521,7 @@ class _Explainer:
         cache: dict[tuple[str, str | None], frozenset[str]] = {}
         for name, expr in plan.sets.items():
             resolved[name] = await resolve_set(
-                self.store, self.library, self.tenant, expr, subject, resolved, cache
+                self.store, self.library, self.tenant, expr, subject, cache
             )
         members = sorted(resolved.get(e.set, frozenset()))
         kind = _member_kind(plan.sets[e.set], plan, self.library)
@@ -624,7 +599,6 @@ class _Explainer:
             kind="read",
             code=_code(e, plan),
             line=e.line or None,
-            set=None if written.is_query(plan) else e.set,
             record_kind=kind,
             after=len(members),
             columns=columns,
@@ -938,33 +912,9 @@ def _cell(record: Mapping[str, Any] | None, path: str) -> str | None:
     return ", ".join(found) if found else None
 
 
-def _index_code(node: SetIndex, index: CompiledIndex) -> str:
-    if isinstance(node.bucket, BucketScope):
-        return f"{index.name}:{{{node.bucket.variable}}}"
-    return index.name
-
-
-def _set_code(expr: SetExpr) -> str:
-    """A set as written, brackets included: `a - (b - c)` without them is a
-    different set."""
-    if isinstance(expr, SetRef):
-        return expr.name
-    if isinstance(expr, SetIndex):
-        if isinstance(expr.bucket, BucketScope):
-            return f"{expr.index}:{{{expr.bucket.variable}}}"
-        return expr.index
-    right = _set_code(expr.right)
-    if isinstance(expr.right, SetOp):
-        right = f"({right})"
-    symbol = {"intersect": "&", "union": "|", "difference": "-"}[expr.op]
-    return f"{_set_code(expr.left)} {symbol} {right}"
-
-
 def _member_kind(expr: SetExpr, plan: FigurePlan, library: Library) -> str:
     if isinstance(expr, SetIndex):
         return library.indexes[expr.index].kind
-    if isinstance(expr, SetRef):
-        return _member_kind(plan.sets[expr.name], plan, library)
     return _member_kind(expr.left, plan, library)
 
 
@@ -974,56 +924,20 @@ def _sets_read(e: Any) -> set[str]:
     return {named} if isinstance(named, str) else set()
 
 
-def _needed(plan: FigurePlan, used: set[str]) -> set[str]:
-    """The sets the calculation reads, and the sets those are written from."""
-    out: set[str] = set()
-
-    def refs(expr: SetExpr) -> set[str]:
-        if isinstance(expr, SetRef):
-            return {expr.name}
-        if isinstance(expr, SetOp):
-            return refs(expr.left) | refs(expr.right)
-        return set()
-
-    todo = [name for name in used if name in plan.sets]
-    while todo:
-        name = todo.pop()
-        if name not in out:
-            out.add(name)
-            todo += [r for r in refs(plan.sets[name]) if r in plan.sets]
-    return out
-
-
 _BINDS = {"+": 1, "-": 1, "*": 2, "/": 2}
 
 
 def _code(e: Any, plan: FigurePlan) -> str:
     """The expression as somebody would write it, brackets included."""
-    said = written.aggregate(e, plan)
+    said = written.aggregate(e)
     if said is not None:
         return said
     if isinstance(e, Arith):
         return _joined(e, _code(e.left, plan), _code(e.right, plan))
     if isinstance(e, Pick):
         return f"{e.which}({_code(e.left, plan)}, {_code(e.right, plan)})"
-    if isinstance(e, Count):
-        return f"count({e.set})"
     if isinstance(e, Sum):
-        return f"sum({e.measure} over {e.set})" if e.measure else f"sum({plan.combines[e.set][0]})"
-    if isinstance(e, ListOf):
-        return f"list({e.measure} over {e.set})"
-    if isinstance(e, Extreme):
-        return f"{e.which}({e.measure} over {e.set})"
-    if isinstance(e, BucketStat):
-        return f"{e.fn}({e.measure} over {e.set})"
-    if isinstance(e, FieldTotal):
-        return f"sum({e.kind}.{e.field} over {e.set})"
-    if isinstance(e, FieldPick):
-        return f"{e.which}({e.kind}.{e.field} over {e.set})"
-    if isinstance(e, FigureTotal):
-        return f"sum({e.figure} over {e.set})"
-    if isinstance(e, Spread):
-        return f"spread({e.figure} over {e.set})"
+        return f"sum({plan.combines[e.set][0]})"
     if isinstance(e, (Part, Coord)):
         return plan.combines.get(e.name, (e.name, None))[0]
     if isinstance(e, SubjectField):

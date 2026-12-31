@@ -17,6 +17,7 @@ import time
 from collections.abc import Mapping, Sequence
 from typing import Any, assert_never
 
+from ..lang import written
 from ..lang.ast import (
     Arith,
     ByComposite,
@@ -28,7 +29,6 @@ from ..lang.ast import (
     SetExpr,
     SetIndex,
     SetOp,
-    SetRef,
     SubjectField,
 )
 from ..lang.ast import Sum as LangSum
@@ -635,7 +635,7 @@ async def serve_evidence(
             note=note,
             members=members,
             kind=kind,
-            measure=read_through,
+            measure=written.measure(read_through) if read_through is not None else None,
         )
 
     # The members span more than one fact kind (a ladder over sets of two
@@ -672,10 +672,8 @@ def _citing_spaces(plan: FigurePlan, library: Library) -> set[str]:
     """Every fact kind this figure's stored members may be keys of.
 
     Reads the set the calculation names (every record-set shape carries one)
-    and resolves it to the id spaces of the indexes underneath, following
-    references. The ladder and arithmetic shapes name no set, so their
-    members are the union of everything in `depends` -- which may span two
-    id spaces, and a record of EITHER kind can then appear in the citation.
+    and resolves it to the id spaces of the indexes underneath. The ladder and arithmetic shapes name no set, so their
+    members are the records of the figure's one set.
     A rollup has no sets at all and answers empty: its members are stored
     cells, not records."""
     calc = plan.calculate
@@ -687,9 +685,8 @@ def _citing_spaces(plan: FigurePlan, library: Library) -> set[str]:
         names = list(plan.sets)
 
     spaces: set[str] = set()
-    seen: set[str] = set()
     for name in names:
-        _spaces_of(plan.sets.get(name), plan.sets, library, spaces, seen)
+        _spaces_of(plan.sets.get(name), library, spaces)
     return spaces
 
 
@@ -723,10 +720,8 @@ def _cited_kind(plan: FigurePlan, library: Library) -> str | None:
 
 def _spaces_of(
     expr: SetExpr | None,
-    sets: Mapping[str, SetExpr],
     library: Library,
     out: set[str],
-    seen: set[str],
 ) -> None:
     if expr is None:
         return
@@ -734,14 +729,9 @@ def _spaces_of(
         index = library.indexes.get(expr.index)
         if index is not None:
             out.add(index.id_space)
-    elif isinstance(expr, SetRef):
-        if expr.name in seen:
-            return
-        seen.add(expr.name)
-        _spaces_of(sets.get(expr.name), sets, library, out, seen)
     elif isinstance(expr, SetOp):
-        _spaces_of(expr.left, sets, library, out, seen)
-        _spaces_of(expr.right, sets, library, out, seen)
+        _spaces_of(expr.left, library, out)
+        _spaces_of(expr.right, library, out)
 
 
 # ------------------------------------------------------------ readings --
@@ -1835,7 +1825,7 @@ async def _population(store: EngineStore, tenant: str, plan: ProjectPlan) -> fro
         parts=unreachable,
         settings=unreachable,
     )
-    return _resolve(plan.frm, "", {}, readers)
+    return _resolve(plan.frm, "", readers)
 
 
 def _set_index_names(expr: SetExpr) -> frozenset[str]:
@@ -1846,8 +1836,6 @@ def _set_index_names(expr: SetExpr) -> frozenset[str]:
     `from` never touches)."""
     if isinstance(expr, SetIndex):
         return frozenset({expr.index})
-    if isinstance(expr, SetRef):
-        return frozenset()
     if isinstance(expr, SetOp):
         return _set_index_names(expr.left) | _set_index_names(expr.right)
     assert_never(expr)

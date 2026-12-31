@@ -42,7 +42,7 @@ from fastapi import APIRouter, HTTPException, Query, Request
 from fastapi.responses import FileResponse, RedirectResponse
 from pydantic import BaseModel, ConfigDict
 
-from ..engine.buckets import SEPARATOR, measure_of, subject_of, tail_of
+from ..engine.buckets import SEPARATOR, measure_of, subject_of
 from ..engine.explain import measure_unit
 from ..engine.project import format_value
 from ..engine.serve import _citing_spaces, _label_of, serve_figure
@@ -100,14 +100,12 @@ whatever lands beside these; known names cannot."""
 
 
 DeclarationKind = Literal[
-    "fact", "group", "filter", "measure", "figure", "reading", "projection", "summary", "bundle"
+    "fact", "filter", "figure", "reading", "projection", "summary", "bundle"
 ]
 
 DependencyType = Literal[
     "fact",
-    "group",
     "filter",
-    "measure",
     "figure",
     "reading",
     "projection",
@@ -405,32 +403,9 @@ class ActivityOut(BaseModel):
     fact, so "showing the newest 50 of 200" is a door and not a wall."""
 
 
-class MembershipBucket(BaseModel):
-    bucket: str
-    members: int
-
-    subject: str
-    """The key's first part -- an id even where the id is all there is."""
-
-    coordinate: str | None
-    """The key's remainder past the separator, where the grouping is
-    composite (a subject crossed with a day, say). None for a plain group."""
-
-    subject_kind: str | None
-    """Whose record `subject` is an id of, when the grouping's spec or a
-    figure scoped over it says -- see `_bucket_subject_kind`. None leaves
-    `subject` an unexplained id, exactly as honest as the grouping is."""
-
-    label: str | None
-    """`subject`'s name, resolved the way a figure names its own subject --
-    the schema's name field for `subject_kind`, read off the live record.
-    None when the kind is unknown, the record has departed, or the kind has
-    no name field: a raw id beats a fabricated name."""
-
-
 class MembershipOut(BaseModel):
-    """Where a group or filter actually filed this tenant's records -- the
-    stored membership the engine computed with, not a re-evaluation.
+    """Which of this tenant's records a filter kept -- the stored membership
+    the engine computed with, not a re-evaluation.
 
     `state` carries the same honesty as a figure's: a tenant never bucketed
     answers never-computed rather than a fabricated zero, and definitions that
@@ -440,9 +415,8 @@ class MembershipOut(BaseModel):
     """
 
     name: str
-    kind: Literal["group", "filter"]
     fact_kind: str
-    """Whose records the spec reads."""
+    """Whose records the condition reads."""
 
     id_space: str
     """Whose ids the members are -- differs from `fact_kind` under `keyed as`,
@@ -450,31 +424,15 @@ class MembershipOut(BaseModel):
 
     state: Availability
     members: int
-    """Distinct members across every bucket; a record can be in several."""
-
     population: int
     """Stored records of `id_space` -- the M in "N of M match", without which
     a filter matching everything and one matching a single record read the
     same."""
 
-    buckets: list[MembershipBucket]
-    buckets_total: int
-    """How many buckets exist, beside a limit-capped list."""
-
-    buckets_more: bool = False
-    """Whether buckets follow the last one listed -- the pager's fact."""
-
     note: str | None = None
-    """A server-rendered caveat the counts cannot carry themselves.
-
-    A bucket table can describe a world that has already moved, in two ways
-    this page cannot see. An age filter is decided against the clock, so its
-    filing ages between passes. A threshold read off an owner's record moves
-    when that record does, and nothing about the filed records changed -- the
-    grouping's spec is unmoved, so `state` reads Ok quite correctly.
-
-    Both settle at the next pass. Saying which one applies is the difference
-    between a reader trusting a stale count and knowing why it is stale."""
+    """What the counts cannot say themselves: an age is decided against the
+    clock, and a threshold read off an owner's record moves when that record
+    does. Either way the filing is the last pass's."""
 
 
 class MemberRecordOut(BaseModel):
@@ -487,59 +445,31 @@ class MemberRecordOut(BaseModel):
 
 class MemberPageOut(BaseModel):
     name: str
-    bucket: str
     records: list[MemberRecordOut]
-    more: bool
-    total: int
-
-    subject: str
-    coordinate: str | None
-    subject_kind: str | None
-    label: str | None
-    """Same four fields as `MembershipBucket`, for the one bucket this page
-    lists -- served here too because the members page is reachable for a
-    bucket that has fallen off the ledger's current page, where the ledger
-    row that would otherwise carry the name is not on screen."""
-
-
-class MeasuredRecordOut(BaseModel):
-    key: str
-    name: str | None
-    display: str | None
-    """This record's measurement, rendered by the server. None means the
-    measure has nothing for this record (an unmerged change has no
-    open-duration) -- an absence, never a rendered nought."""
-
-
-class MeasuredPageOut(BaseModel):
-    name: str
-    fact_kind: str
-    unit: str
-    records: list[MeasuredRecordOut]
     more: bool
     total: int
 
 
 class FiledOut(BaseModel):
-    """One grouping's verdict on one record: where it filed it, or that it
-    did not take it -- "not a member" is a finding a verification surface
-    states rather than leaves to inference."""
+    """One filter's verdict on one record: whether it took it -- "not a
+    member" is a finding a verification surface states rather than leaves to
+    inference."""
 
-    index: str
-    kind: Literal["group", "filter"]
+    filter: str
     member: bool
-    buckets: list[str]
 
 
 class RecordMeasureOut(BaseModel):
     measure: str
+    """What is read off the record, as a definition writes it."""
+
     display: str | None
 
 
 class RecordOut(BaseModel):
     """The leaf of every trace: one record, everything stored about it, and
-    what the library makes of it -- its classification under every grouping
-    keyed by its kind's ids, and its value under every measure of its kind."""
+    what the library makes of it -- which filters over its kind's ids took it,
+    and every value a definition works out from it."""
 
     kind: str
     key: str
@@ -1137,30 +1067,22 @@ def router(frame_ancestors: str, *, edit: bool = False) -> APIRouter:
                 detail="no definitions are loaded, so there is no classification to report",
             )
         else:
-            # Only groupings whose members are ids of THIS kind: `keyed as`
+            # Only filters whose members are ids of THIS kind: `keyed as`
             # files one kind's records under another kind's ids, and asking
             # "which bucket holds this commit" of a person-keyed index would
             # always answer "none" -- a stated absence the index never claimed.
             over = sorted(
                 name
                 for name, index in library.indexes.items()
-                if index.id_space == kind
+                if index.id_space == kind and written.declared(name) is not None
             )
-            # The verdict table quotes every grouping in `over`, so its
-            # honesty rests on all of them -- one stale grouping and the
+            # The verdict table quotes every filter in `over`, so its
+            # honesty rests on all of them -- one stale filter and the
             # whole table would mix eras.
             filed_state = await _membership_state(s.pool, library, tenant, over)
             if isinstance(filed_state, Ok) and over:
                 held = await db.memberships_of(s.pool, tenant, key, over)
-                filed = [
-                    FiledOut(
-                        index=name,
-                        kind=_grouping_kind(library.indexes[name]),
-                        member=name in held,
-                        buckets=held.get(name, []),
-                    )
-                    for name in over
-                ]
+                filed = [FiledOut(filter=name, member=name in held) for name in over]
             at_ms = time.time() * 1000.0
             try:
                 for name in sorted(library.measures):
@@ -1169,13 +1091,12 @@ def router(frame_ancestors: str, *, edit: bool = False) -> APIRouter:
                         continue
                     measured.append(
                         RecordMeasureOut(
-                            measure=name,
+                            measure=written.measure(name),
                             display=_measured_display(measure, value, at_ms),
                         )
                     )
             except KeyError as gap:
-                # Same fixable configuration as the measured route (an effort
-                # measure with no hoursPerDay dial): the sentence, not a 500.
+                # A fixable configuration, so the raiser's own sentence, never a 500.
                 raise HTTPException(
                     status_code=409, detail=gap.args[0] if gap.args else str(gap)
                 ) from gap
@@ -1608,32 +1529,23 @@ def router(frame_ancestors: str, *, edit: bool = False) -> APIRouter:
         tenant: str,
         name: str,
         request: Request,
-        buckets_after: str | None = None,
-        buckets_limit: Annotated[int, Query(ge=1, le=1000)] = 50,
     ) -> MembershipOut:
         s = _state(request)
-        world, library = ready(s)
-        index = library.indexes.get(name)
-        if index is None:
-            raise HTTPException(status_code=404, detail=_not_a_grouping(library, name))
+        _world, library = ready(s)
+        index = _filter_named(library, name)
         state = await _membership_state(s.pool, library, tenant, [name])
         if not isinstance(state, Ok):
             # Every count empty under a not-Ok state: a number beside the
             # sentence would be read instead of it.
             return MembershipOut(
                 name=name,
-                kind=_grouping_kind(index),
                 fact_kind=index.kind,
                 id_space=index.id_space,
                 state=state,
                 members=0,
                 population=0,
-                buckets=[],
-                buckets_total=0,
             )
-        buckets, more, members, buckets_total = await db.bucket_counts(
-            s.pool, tenant, name, after=buckets_after, limit=buckets_limit
-        )
+        members = await db.count_members(s.pool, tenant, name)
         population = await db.count_kind(s.pool, tenant, index.id_space)
         if population == 0 and members == 0:
             # **The third absence, stated rather than inferred.** The page was
@@ -1643,7 +1555,6 @@ def router(frame_ancestors: str, *, edit: bool = False) -> APIRouter:
             # already states, and it belongs on the same side of the wire.
             return MembershipOut(
                 name=name,
-                kind=_grouping_kind(index),
                 fact_kind=index.kind,
                 id_space=index.id_space,
                 state=Unavailable(
@@ -1655,53 +1566,25 @@ def router(frame_ancestors: str, *, edit: bool = False) -> APIRouter:
                 ),
                 members=0,
                 population=0,
-                buckets=[],
-                buckets_total=0,
             )
         # An age filter is decided against the clock, so its filing is as old
         # as the last pass whether or not it reads a dial -- and where its
         # threshold comes off the record's owner, moving that owner moves the
         # line for every record under it.
         aged = isinstance(index.spec, ByAge)
-        # A clipped span carries the same caveat for the same reason: its
-        # buckets are the ones a stretch still has left, which is a question
-        # about the calendar rather than about the record, so the filing shown
-        # is the one the last pass drew.
-        clipped = _spec_clipped(index.spec)
         owner = (
             index.spec.through.kind
             if isinstance(index.spec, ByAge) and index.spec.through is not None
             else None
         )
-        named = await _bucket_names(
-            tenant,
-            library,
-            index,
-            taught_schema(world),
-            PostgresFactStore(s.pool),
-            [b["bucket"] for b in buckets],
-        )
         return MembershipOut(
             name=name,
-            kind=_grouping_kind(index),
             fact_kind=index.kind,
             id_space=index.id_space,
             state=state,
             members=members,
             population=population,
-            buckets=[
-                MembershipBucket(
-                    **b,
-                    subject=named[b["bucket"]][0],
-                    coordinate=named[b["bucket"]][1],
-                    subject_kind=named[b["bucket"]][2],
-                    label=named[b["bucket"]][3],
-                )
-                for b in buckets
-            ],
-            buckets_total=buckets_total,
-            buckets_more=more,
-            note=_membership_note(aged=aged, clipped=clipped, owner=owner),
+            note=_membership_note(aged=aged, owner=owner),
         )
 
     @ui.get(
@@ -1713,15 +1596,12 @@ def router(frame_ancestors: str, *, edit: bool = False) -> APIRouter:
         tenant: str,
         name: str,
         request: Request,
-        bucket: str = "",
         after: str | None = None,
         limit: Annotated[int, Query(ge=1, le=200)] = 50,
     ) -> MemberPageOut:
         s = _state(request)
         world, library = ready(s)
-        index = library.indexes.get(name)
-        if index is None:
-            raise HTTPException(status_code=404, detail=_not_a_grouping(library, name))
+        index = _filter_named(library, name)
         state = await _membership_state(s.pool, library, tenant, [name])
         if not isinstance(state, Ok):
             # 409 like `ready`'s: a fixable state (run a pass), and the page
@@ -1729,16 +1609,11 @@ def router(frame_ancestors: str, *, edit: bool = False) -> APIRouter:
             detail = state.detail or state.because
             raise HTTPException(status_code=409, detail=detail)
         rows, more, total = await db.page_members(
-            s.pool, tenant, name, bucket, index.id_space, after=after, limit=limit
+            s.pool, tenant, name, index.id_space, after=after, limit=limit
         )
         name_field = taught_schema(world).name_fields.get(index.id_space)
-        named = await _bucket_names(
-            tenant, library, index, taught_schema(world), PostgresFactStore(s.pool), [bucket]
-        )
-        subject, coordinate, subject_kind, label = named[bucket]
         return MemberPageOut(
             name=name,
-            bucket=bucket,
             records=[
                 MemberRecordOut(
                     key=row["member"],
@@ -1747,68 +1622,6 @@ def router(frame_ancestors: str, *, edit: bool = False) -> APIRouter:
                 )
                 for row in rows
             ],
-            more=more,
-            total=total,
-            subject=subject,
-            coordinate=coordinate,
-            subject_kind=subject_kind,
-            label=label,
-        )
-
-    # ------------------------------------------------------------ measured --
-
-    @ui.get(
-        "/ui/api/tenants/{tenant}/measured/{name}",
-        response_model=MeasuredPageOut,
-        include_in_schema=False,
-    )
-    async def measured(
-        tenant: str,
-        name: str,
-        request: Request,
-        after: str | None = None,
-        q: str | None = None,
-        limit: Annotated[int, Query(ge=1, le=200)] = 50,
-    ) -> MeasuredPageOut:
-        """What a measure reads off each stored record of its kind, rendered.
-
-        Evaluated on request rather than stored -- a measure has no version and
-        stores nothing, so this is the same arithmetic a figure would run,
-        shown record by record. One instant serves every clock measurement in
-        the page, or the oldest wait would disagree with itself."""
-        s = _state(request)
-        world, library = ready(s)
-        measure = library.measures.get(name)
-        if measure is None:
-            raise HTTPException(status_code=404, detail=_not_a_measure(library, name))
-        records, more, total = await db.page_facts(
-            s.pool, tenant, measure.kind, after=after, q=q, limit=limit
-        )
-        held_schema = taught_schema(world)
-        at_ms = time.time() * 1000.0
-        name_field = held_schema.name_fields.get(measure.kind)
-        try:
-            measured_rows = [
-                MeasuredRecordOut(
-                    key=row["key"],
-                    name=_field_at(row["value"], name_field),
-                    display=_measured_display(measure, row["value"], at_ms),
-                )
-                for row in records
-            ]
-        except KeyError as gap:
-            # An effort measure in a world that provides no hoursPerDay dial
-            # compiles fine and only fails at render time. That is a fixable
-            # configuration, so it must be the raiser's own sentence naming
-            # the dial -- never a 500 the operator has to go digging for.
-            raise HTTPException(
-                status_code=409, detail=gap.args[0] if gap.args else str(gap)
-            ) from gap
-        return MeasuredPageOut(
-            name=name,
-            fact_kind=measure.kind,
-            unit=measure_unit(measure),
-            records=measured_rows,
             more=more,
             total=total,
         )
@@ -1992,62 +1805,30 @@ async def _membership_state(
     return Unavailable(
         because="behind-deploy",
         detail=(
-            "this grouping arrived since the tenant's last pass; it has no "
-            "buckets until one runs"
+            "this filter arrived since the tenant's last pass; it keeps "
+            "nothing until one runs"
             if arrived
-            else "this grouping moved since the tenant's last pass; its stored "
+            else "this filter moved since the tenant's last pass; its stored "
             "membership would describe the old text and is withheld until a pass runs"
         ),
     )
 
 
-def _kind_of_name(library: Library, name: str) -> str | None:
-    if name in library.indexes:
-        return _grouping_kind(library.indexes[name])
-    if name in library.measures:
-        return "measure"
-    if library.figure(name) is not None:
-        return "figure"
-    if library.reading(name) is not None:
-        return "reading"
-    if library.projection(name) is not None:
-        return "projection"
-    if library.summary(name) is not None:
-        return "summary"
-    if library.bundle(name) is not None:
-        return "bundle"
-    return None
-
-
-def _not_a_grouping(library: Library, name: str) -> str:
-    """404 detail with a forwarding address: "no" alone dead-ends the exact
-    reader the drill-down exists for."""
-    held = _kind_of_name(library, name)
-    if held is None:
-        return f"No group or filter called {name}"
-    if held == "measure":
-        return (
-            f"{name} is a measure, not a grouping -- the measured route lists "
-            "what it reads off each record"
-        )
-    return (
-        f"{name} is a {held}, not a grouping -- its data lives on the results "
-        "route, and a figure's citations on the evidence route"
-    )
-
-
-def _not_a_measure(library: Library, name: str) -> str:
-    held = _kind_of_name(library, name)
-    if held is None:
-        return f"No measure called {name}"
-    if held in ("group", "filter"):
-        return (
-            f"{name} is a {held}, not a measure -- the membership route lists "
-            "the records it filed"
-        )
-    return (
-        f"{name} is a {held}, not a measure -- its data lives on the results "
-        "route, and a figure's citations on the evidence route"
+def _filter_named(library: Library, name: str) -> CompiledIndex:
+    """The filter, or a 404 with a forwarding address: "no" alone dead-ends
+    the exact reader the drill-down exists for."""
+    index = library.indexes.get(name)
+    if index is not None and written.declared(name) is not None:
+        return index
+    held = _named(library).get(name)
+    raise HTTPException(
+        status_code=404,
+        detail=(
+            f"No filter called {name}"
+            if held is None
+            else f"{name} is a {held[0]}, not a filter -- its data lives on the results "
+            "route, and a figure's citations on the evidence route"
+        ),
     )
 
 
@@ -2198,7 +1979,7 @@ def _member_scope(library: Library, member_kind: str, name: str) -> str:
 def _declarations(library: Library, schema: Schema) -> list[DeclarationOut]:
     """Every declaration, each with the edges to walk it back to the facts.
 
-    Emitted in kind order (indexes, measures, figures, readings, projections,
+    Emitted in kind order (facts, filters, figures, readings, projections,
     summaries, bundles) and library order within a kind, which is source
     order -- the
     page groups them itself, but a stable order keeps the payload diffable.
@@ -2228,37 +2009,18 @@ def _declarations(library: Library, schema: Schema) -> list[DeclarationOut]:
         edges = [Dependency(type="fact", name=index.kind)]
         if index.id_space != index.kind:
             # `keyed as`: the members are another kind's ids, so that kind is
-            # part of what this group rests on.
+            # part of what this filter rests on.
             edges.append(Dependency(type="fact", name=index.id_space))
         edges += _spec_edges(index.spec)
         out.append(
             DeclarationOut(
                 name=name,
-                kind=_grouping_kind(index),
+                kind="filter",
                 version=None,
                 doc=declaration_prose(library, name),
                 source=declaration_source(library, name),
                 fact_kind=index.kind,
-                grain=_spec_grain(index.spec),
-                rests_on=_dedup(_as_written(library, edges)),
-            )
-        )
-
-    for name, measure in library.measures.items():
-        if written.declared(name) is None:
-            continue
-        out.append(
-            DeclarationOut(
-                name=name,
-                kind="measure",
-                version=None,
-                doc=declaration_prose(library, name),
-                source=declaration_source(library, name),
-                unit=measure.unit,
-                fact_kind=measure.kind,
-                rests_on=[
-                    Dependency(type="fact", name=measure.kind),
-                ],
+                rests_on=_dedup(edges),
             )
         )
 
@@ -2269,8 +2031,8 @@ def _declarations(library: Library, schema: Schema) -> list[DeclarationOut]:
         edges = [Dependency(type="fact", name=figure.scope)]
         if figure.across is not None:
             edges.append(Dependency(type="fact", name=figure.across))
-        edges += [_grouping_edge(library, n) for n in figure.indexes]
-        edges += [Dependency(type="measure", name=n) for n in figure.measures]
+        for n in figure.indexes:
+            edges += _index_edges(library, n)
         # A band's thresholds are figures, so they are figure edges like any
         # other source -- which is the point of the change: the dependency
         # graph now contains the thing that decides the word beside the
@@ -2290,7 +2052,7 @@ def _declarations(library: Library, schema: Schema) -> list[DeclarationOut]:
                 source=declaration_source(library, figure.name),
                 unit=figure.unit,
                 grain=figure.grain,
-                rests_on=_dedup(_as_written(library, edges)),
+                rests_on=_dedup(edges),
             )
         )
 
@@ -2298,9 +2060,8 @@ def _declarations(library: Library, schema: Schema) -> list[DeclarationOut]:
         edges = [Dependency(type="fact", name=reading.scope)]
         if reading.source is not None:
             edges.append(Dependency(type="figure", name=reading.source))
-        if reading.live_measure is not None:
-            edges.append(Dependency(type="measure", name=reading.live_measure))
-        edges += [_grouping_edge(library, n) for n in reading.indexes]
+        for n in reading.indexes:
+            edges += _index_edges(library, n)
         # The goals its band judges against, as figure edges -- the same
         # reasoning as a figure's: what decides the word belongs in the graph.
         edges += [Dependency(type="figure", name=n) for n in reading.band_reads]
@@ -2321,7 +2082,7 @@ def _declarations(library: Library, schema: Schema) -> list[DeclarationOut]:
                     if (source_figure := _find_figure(library, reading.source)) is not None
                     else None
                 ),
-                rests_on=_dedup(_as_written(library, edges)),
+                rests_on=_dedup(edges),
             )
         )
 
@@ -2329,7 +2090,8 @@ def _declarations(library: Library, schema: Schema) -> list[DeclarationOut]:
         figures = set(projection.figures) | {name for _, name, _, _ in projection.reads}
         edges = [Dependency(type="fact", name=projection.kind)]
         edges += [Dependency(type="figure", name=n) for n in sorted(figures)]
-        edges += [_grouping_edge(library, n) for n in projection.indexes]
+        for n in projection.indexes:
+            edges += _index_edges(library, n)
         edges += [Dependency(type="fact", name=j.kind) for j in projection.joins]
         out.append(
             DeclarationOut(
@@ -2339,7 +2101,7 @@ def _declarations(library: Library, schema: Schema) -> list[DeclarationOut]:
                 doc=projection.doc,
                 source=declaration_source(library, projection.name),
                 fact_kind=projection.kind,
-                rests_on=_dedup(_as_written(library, edges)),
+                rests_on=_dedup(edges),
             )
         )
 
@@ -2352,7 +2114,7 @@ def _declarations(library: Library, schema: Schema) -> list[DeclarationOut]:
                 version=summary.version,
                 doc=summary.doc,
                 source=declaration_source(library, summary.name),
-                rests_on=_dedup(_as_written(library, edges)),
+                rests_on=_dedup(edges),
             )
         )
 
@@ -2477,19 +2239,16 @@ def _kind_fields(world: World) -> dict[str, list[str]]:
 
 
 def _named(library: Library | None) -> dict[str, tuple[DeclarationKind, str | None]]:
-    """Every declared name with its kind and version (None for the unversioned
-    three, whose text hashes into their readers instead)."""
+    """Every declared name with its kind and version (None for a filter,
+    whose text hashes into its readers instead)."""
     if library is None:
         return {}
     held: dict[str, tuple[DeclarationKind, str | None]] = {}
     for name, fact in library.facts.items():
         held[name] = ("fact", fact.version)
-    for name, index in library.indexes.items():
+    for name in library.indexes:
         if written.declared(name) is not None:
-            held[name] = (_grouping_kind(index), None)
-    for name in library.measures:
-        if written.declared(name) is not None:
-            held[name] = ("measure", None)
+            held[name] = ("filter", None)
     for figure in library.figures:
         held[figure.name] = ("figure", figure.version)
     for reading in library.readings:
@@ -2579,110 +2338,20 @@ def _calc_tokens(text: str | None) -> object:
         return text
 
 
-def _grouping_kind(index: CompiledIndex) -> Literal["group", "filter"]:
-    """The declaration keyword, recovered from the compiled shape: a group
-    fans records out (bucketed), a filter is a single narrowing bucket."""
-    return "group" if index.bucketed else "filter"
+def _index_edges(library: Library, name: str) -> list[Dependency]:
+    """A filter somebody wrote is a page to open. A `where` or a `group by` is
+    not, so what it reads stands in its place, or the trace would stop at a
+    name the author never wrote."""
+    if written.declared(name) is not None:
+        return [Dependency(type="filter", name=name)]
+    index = library.indexes[name]
+    return [Dependency(type="fact", name=index.kind), *_spec_edges(index.spec)]
 
 
-def _bucket_subject_kind(library: Library, index: CompiledIndex) -> str | None:
-    """Whose id a bucket key's subject part names, or nothing.
-
-    A `through` on the grouping's first part says so directly -- the target
-    kind the hop resolves to. A bare field names no kind by itself (`from
-    courier_id` could be anybody's id), so the only other source is a figure
-    that scopes itself over this grouping: `scope shop_courier over
-    courier_id.bucket` states, in the one place it is written, whose ids that
-    index fans out over. Neither exists for the average grouping, and that is
-    the honest answer rather than a guessed one.
-    """
-    from ..lang.check import _index_fields
-
-    parts = _index_fields(index.spec)
-    if parts and parts[0].through is not None:
-        return parts[0].through.kind
-    # Every scope that reads this grouping, not the first: nothing refuses two
-    # figures of different scopes over one bare field, and the first one in
-    # declaration order is a coin toss dressed as a fact. Two answers is no
-    # answer, and the page prints the key.
-    scopes = {plan.scope for plan in library.figures if plan.scope_index == index.name}
-    return scopes.pop() if len(scopes) == 1 else None
-
-
-async def _bucket_names(
-    tenant: str,
-    library: Library,
-    index: CompiledIndex,
-    schema: Schema,
-    facts: PostgresFactStore,
-    keys: Sequence[str],
-) -> dict[str, tuple[str, str | None, str | None, str | None]]:
-    """`(subject, coordinate, subject_kind, label)` for each of `keys`.
-
-    One `facts.some` for every distinct subject on the page, not one per
-    bucket: a composite grouping can print the same subject dozens of times
-    across its coordinates, and the ledger's page size is exactly how many
-    subjects a page can distinctly hold.
-    """
-    # A filter has one bucket and it is nobody's: its key is the empty string,
-    # and looking that up would be a query for a record that cannot exist.
-    subject_kind = _bucket_subject_kind(library, index) if index.bucketed else None
-    name_field = schema.name_fields.get(subject_kind) if subject_kind else None
-    parsed = {key: (subject_of(key), tail_of(key)) for key in keys}
-    names: dict[str, str | None] = {}
-    if name_field is not None and subject_kind is not None:
-        subjects = sorted({subject for subject, _ in parsed.values()})
-        rows = await facts.some(tenant, subject_kind, subjects)
-        by_subject = {row.key: row.value for row in rows}
-        for subject in subjects:
-            value = by_subject.get(subject)
-            names[subject] = _field_at(value, name_field) if value is not None else None
-    return {
-        key: (subject, coordinate, subject_kind, names.get(subject))
-        for key, (subject, coordinate) in parsed.items()
-    }
-
-
-def _as_written(library: Library, edges: list[Dependency]) -> list[Dependency]:
-    """A `where` or `group by` is filed as a group nobody declared, so it has no
-    page to open. What it reads stands in its place, or the trace would stop at
-    a name the author never wrote."""
-    out: list[Dependency] = []
-    for edge in edges:
-        if edge.type not in ("group", "filter", "measure") or written.declared(edge.name):
-            out.append(edge)
-        elif (index := library.indexes.get(edge.name)) is not None:
-            out += [Dependency(type="fact", name=index.kind), *_spec_edges(index.spec)]
-        elif (measure := library.measures.get(edge.name)) is not None:
-            out.append(Dependency(type="fact", name=measure.kind))
-    return out
-
-
-def _grouping_edge(library: Library, name: str) -> Dependency:
-    held = library.indexes.get(name)
-    return Dependency(
-        type=_grouping_kind(held) if held is not None else "group", name=name
-    )
-
-
-def _spec_clipped(spec: IndexBy) -> bool:
-    """Whether this grouping drops the buckets that have gone.
-
-    Read off the spec rather than declared, the same way the engine decides
-    whether to refresh it -- one source for "does this move with the clock",
-    so the page cannot say one thing while the pass does another.
-    """
-    if isinstance(spec, ByField):
-        return spec.part.ahead_only
-    if isinstance(spec, ByComposite):
-        return any(part.ahead_only for part in spec.parts)
-    return False
-
-
-def _membership_note(*, aged: bool, clipped: bool = False, owner: str | None) -> str | None:
+def _membership_note(*, aged: bool, owner: str | None) -> str | None:
     """The caveat a filing carries, or None where there is none.
 
-    A bucket table can describe a world that has moved -- an age filter is
+    A filing can describe a world that has moved -- an age filter is
     decided against the clock, and a threshold read off an owner moves when
     that owner does. Both resolve at the next pass, and a reader looking at
     stale filing deserves to be told which it is rather than left to wonder.
@@ -2690,8 +2359,6 @@ def _membership_note(*, aged: bool, clipped: bool = False, owner: str | None) ->
     reasons: list[str] = []
     if aged:
         reasons.append("is decided against the clock")
-    if clipped:
-        reasons.append("drops the buckets that have already gone")
     if owner is not None:
         reasons.append(f"takes its threshold from each record's {owner}")
     if not reasons:
@@ -2720,24 +2387,6 @@ def _spec_edges(spec: IndexBy) -> list[Dependency]:
             edges += _part_edges(part)
         return edges
     return []
-
-
-def _spec_grain(spec: IndexBy) -> str | None:
-    """The bucket rule an index declares, or None when it files by something
-    other than time. A composite's rule is its *last* part's, which is the
-    part the checker requires be the time bucket -- the leading parts name
-    the subject, and a rule on one of those is refused before this runs."""
-    parts: tuple[IndexField, ...]
-    if isinstance(spec, ByField):
-        parts = (spec.part,)
-    elif isinstance(spec, ByComposite):
-        parts = tuple(spec.parts)
-    else:
-        return None
-    for part in reversed(parts):
-        if part.truncate is not None or part.select is not None:
-            return part.truncate or part.select
-    return None
 
 
 def _find_figure(library: Library, name: str | None) -> FigurePlan | None:
