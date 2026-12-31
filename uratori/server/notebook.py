@@ -47,6 +47,7 @@ from pydantic import BaseModel, ConfigDict
 
 from ..engine.explain import Explanation, _Explainer, explain, with_lines
 from ..engine.explain_served import explain_served
+from ..engine.moves import moves
 from ..engine.serve import now_ms
 from ..engine.tabulate import (
     Answered,
@@ -324,6 +325,45 @@ class DraftRefusal(BaseModel):
     when the fault is not on one of the draft's own lines."""
 
 
+class FieldReadOut(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    kind: str
+    field: str
+    does: str
+
+
+class SourceOut(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    name: str
+    kind: Kind
+    fields: list[FieldReadOut]
+    arrivals: list[str]
+    clock: str | None
+
+
+class FeedOut(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    name: str
+    kind: Kind | Literal["bundle"]
+    """A bundle is never run as itself, but it is something a number feeds."""
+
+    through: str
+
+
+class MovesOut(BaseModel):
+    """What recalculates a definition, and what it recalculates in turn, over
+    the whole library with this draft in it."""
+
+    model_config = ConfigDict(from_attributes=True)
+
+    sources: list[SourceOut]
+    feeds: list[FeedOut]
+    everything: list[str]
+
+
 class TargetOut(BaseModel):
     """One thing this run can be asked for."""
 
@@ -335,6 +375,7 @@ class TargetOut(BaseModel):
     reader's to choose, and for everything that takes none."""
 
     windowed: bool
+    moves: MovesOut
 
 
 class RunOut(BaseModel):
@@ -875,7 +916,7 @@ def router(*, edit: bool) -> APIRouter:
         granted()
         sized(body.draft)
         s = state_of(request)
-        world, _library = ready(s)
+        world, board = ready(s)
         taught = world.source or ""
         assembled: Assembled | None = None
         try:
@@ -948,6 +989,7 @@ def router(*, edit: bool) -> APIRouter:
                 TargetOut(
                     id=t.id, kind=t.kind, name=t.name, windows=list(t.windows),
                     windowed=t.kind == "reading" or _scoped(run.library, t),
+                    moves=MovesOut.model_validate(moves(library, t.name, board)),
                 )
                 for t in run.targets
             ],

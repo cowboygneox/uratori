@@ -158,6 +158,12 @@ every answer was reached. It runs everything the language declares except a
   the ones they left out and the field that decided it. A calculation is open already: its records with a
   running total, its arithmetic with the numbers written in, its band with the
   rung that answered. The step's number, or its answer, folds it away.
+- **It says what recalculates the definition**, under the editor: each field
+  that can move it, what that field decides and in which figure, whether time
+  passing moves it, and everything that is recalculated in turn when it does. A
+  kind whose every change recalculates everything, because other records are
+  filed by it, is called out. This is read off the plan the engine recalculates
+  by, over the whole library with the draft in it.
 - **A run plays its steps back.** They arrive in order, counts falling and
   totals adding up, with the line each came from marked in the draft. It is
   the finished work shown again rather than live progress, takes a few seconds

@@ -55,6 +55,7 @@ export async function notebookView(params) {
     kinds: source.body.kinds,
     names: new Map(source.body.declarations.map((d) => [d.name, d.kind])),
   };
+  const taught = new Set(source.body.declarations.map((d) => d.name));
   const named = (kind) => source.body.declarations.filter((d) => d.kind === kind).map((d) => d.name);
   // Another tenant's answers must never sit under this one's name.
   const elsewhere = held.run !== null && held.tenant !== tenant();
@@ -74,6 +75,7 @@ export async function notebookView(params) {
       names.map((name) => el('option', { value: name }, name)))));
   const fault = el('div', { 'aria-live': 'polite' });
   const uses = el('div', { class: 'nb-uses' });
+  const movesBox = el('section', { class: 'nb-moves' });
   const reviewButton = el('button', { onclick: () => review() }, 'Review and save…');
   const stale = el('p', { class: 'nb-stale', hidden: '' });
   const results = el('div', { class: 'nb-results' });
@@ -106,6 +108,7 @@ export async function notebookView(params) {
     stale.hidden = !old;
     stale.textContent = 'The definition has changed since this run. Run it again to update the answers.';
     results.classList.toggle('old', old);
+    movesBox.classList.toggle('old', old);
   }
 
   // ---- choosing what to work on -------------------------------------------
@@ -162,6 +165,51 @@ export async function notebookView(params) {
         }, 'Edit here'),
         el('code', { title: u.source }, u.source.split('\n').filter((l) => !l.startsWith('#'))[0])))),
     ] : []));
+  }
+
+  // ---- what recalculates it ------------------------------------------------
+  function drawMoves() {
+    const at = held.run === null ? null : target();
+    movesBox.hidden = !at;
+    if (!at) return;
+    const { sources, feeds, everything } = at.moves;
+    const name = (called, said = called) => (taught.has(called)
+      ? el('a', { class: 'mono', title: called, href: `#/definitions/${encodeURIComponent(called)}` }, said)
+      : el('code', { title: called }, said));
+    // The kind in front is left off where it is this definition's own.
+    const own = `${at.name.split('.')[0]}.`;
+    const short = (called) => name(called, called.startsWith(own) ? called.slice(own.length) : called);
+    // One row a field, however many of the figures underneath read it.
+    const fields = new Map();
+    for (const source of sources) {
+      for (const f of source.fields) {
+        const key = `${f.kind}.${f.field}`;
+        if (!fields.has(key)) fields.set(key, { does: new Set(), by: [] });
+        fields.get(key).does.add(f.does);
+        fields.get(key).by.push(source.name);
+      }
+    }
+    const kinds = [...new Set(sources.flatMap((s) => [...s.fields.map((f) => f.kind), ...s.arrivals]))];
+    const clocks = [...new Set(sources.map((s) => s.clock).filter(Boolean))];
+    const listed = (names) => names.flatMap((text, n) => [
+      n === 0 ? '' : n === names.length - 1 ? ' or ' : ', ', el('code', {}, text)]);
+    const below = sources.length > 1;
+    const row = ([key, { does, by }]) => el('tr', {},
+      el('td', {}, el('code', {}, key)), el('td', {}, [...does].join(', ')),
+      below ? el('td', {}, by.flatMap((called, n) => [n ? ', ' : '', short(called)])) : null);
+    movesBox.replaceChildren(
+      el('h2', {}, 'What recalculates this'),
+      el('table', {},
+        below ? el('thead', {}, el('tr', {}, el('th', {}, 'Field'), el('th', {}, 'Decides'), el('th', {}, 'In'))) : null,
+        el('tbody', {}, [...fields].map(row))),
+      kinds.length ? el('p', {}, 'So does adding or removing a ', listed(kinds), '.') : '',
+      el('p', {}, clocks.length ? clocks.join(' ') : 'Nothing else does, and time passing never does.'),
+      ...(everything.length ? [el('p', { class: 'nb-dear' },
+        'Any change to a ', listed(everything),
+        ' recalculates every figure here, because other records are filed by it.')] : []),
+      el('h2', {}, feeds.length ? `It recalculates ${few(feeds.length, 'more', 'more')}` : 'Nothing reads it'),
+      feeds.length ? el('ul', {}, feeds.map((feed) => el('li', {}, name(feed.name),
+        feed.through === at.name ? null : el('span', { class: 'dim' }, ' through ', el('code', {}, feed.through))))) : '');
   }
 
   // ---- running -------------------------------------------------------------
@@ -222,6 +270,7 @@ export async function notebookView(params) {
 
   // ---- the answers ---------------------------------------------------------
   async function drawResults() {
+    drawMoves();
     if (held.run === null) {
       results.replaceChildren(el('div', { class: 'nb-empty' },
         el('h2', { class: 'subject' }, 'Nothing has been run yet'),
@@ -683,7 +732,7 @@ export async function notebookView(params) {
         el('span', { class: 'spacer' }),
         el('span', { class: 'faint nb-key' }, navigator.platform.startsWith('Mac') ? '⌘ Enter' : 'Ctrl Enter'),
         runButton),
-      surface.shell, fault, uses,
+      surface.shell, fault, movesBox, uses,
       el('div', { class: 'nb-bar' }, reviewButton,
         el('span', { class: 'faint' }, 'Nothing is saved until you save it in the Editor.'))),
     el('div', { class: 'nb-read' }, stale, results))];

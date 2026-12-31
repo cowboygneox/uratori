@@ -38,6 +38,7 @@ from typing import Any
 
 from .engine.change import Outcome
 from .engine.engine import Engine, zone_ref
+from .engine.moves import refiling_kinds
 from .engine.serve import (
     answer_bundle,
     answer_projection,
@@ -194,37 +195,11 @@ class Uratori:
         )
 
     def _through_kinds(self) -> frozenset[str]:
-        """Every kind a grouping resolves *through* rather than buckets.
-
-        A record of one of these moving changes where other records land,
+        """Every kind a write to which changes where other records are filed,
         which the incremental path cannot see -- so it escalates to a full
-        pass. An age filter reading its threshold off an owner is the same
-        case one construct along: move a repository's staleness rule and
-        every change in that repository crosses the line or stops crossing
-        it, with nothing about the changes themselves having moved.
-        """
-        from .lang.ast import ByAge
-        from .lang.check import _index_fields
-
-        specs = [index.spec for index in self._library.indexes.values()]
-        parts = [part for spec in specs for part in _index_fields(spec)]
-        return frozenset(
-            [part.through.kind for part in parts if part.through is not None]
-            # A calendar is a field on the subject's record, so moving it
-            # refiles every one of that subject's buckets while the records
-            # themselves sit still -- the same blindness the identity hop has,
-            # and it needs the same escalation.
-            + [
-                part.zone.kind
-                for part in parts
-                if part.zone is not None and part.zone.kind is not None
-            ]
-            + [
-                spec.through.kind
-                for spec in specs
-                if isinstance(spec, ByAge) and spec.through is not None
-            ]
-        )
+        pass. Shared with what the notebook says recalculates a figure, so the
+        two cannot disagree about it."""
+        return refiling_kinds(self._library)
 
     async def run(
         self,

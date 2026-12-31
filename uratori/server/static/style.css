@@ -907,6 +907,18 @@ th.banded-stat { text-decoration: underline dotted; text-underline-offset: 3px; 
 .nb-uses li button { flex: none; font-size: 0.78rem; padding: 0.1rem 0.5rem; }
 .nb-uses code { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--ink-dim); }
 
+.nb-moves { margin: 0.9rem 0; font-size: 0.86rem; }
+.nb-moves h2 { text-transform: none; letter-spacing: normal; font-size: 0.92rem; font-weight: 600; color: var(--ink); margin: 0.9rem 0 0.3rem; }
+.nb-moves h2::after { display: none; }
+.nb-moves table { width: auto; margin: 0; font-size: 0.82rem; }
+.nb-moves td { padding: 0.1rem 1.2rem 0.1rem 0; border-bottom: 0; color: var(--ink-dim); vertical-align: baseline; }
+.nb-moves td:first-child { color: var(--ink); }
+.nb-moves td:nth-child(-n + 2) { white-space: nowrap; }
+.nb-moves th { padding: 0 1.2rem 0.1rem 0; font-size: 0.76rem; color: var(--ink-faint); }
+.nb-moves p { margin: 0.35rem 0; color: var(--ink-dim); }
+.nb-moves .nb-dear { color: #ecc98f; }
+.nb-moves ul { list-style: none; margin: 0; padding: 0; display: grid; gap: 0.12rem; font-size: 0.82rem; }
+.nb-moves.old { opacity: 0.55; }
 .nb-stale {
   position: sticky; top: 3.4rem; z-index: 3; margin: 0 0 1rem; padding: 0.55rem 0.9rem;
   background: #2b2415; color: #ecc98f; border-radius: 4px;
@@ -1026,6 +1038,7 @@ button.nb-out:hover strong, button.nb-n:hover { text-decoration: underline; text
 }
 @media (max-width: 40rem) {
   .nb-key { display: none; }
+  .nb-moves td:nth-child(-n + 2) { white-space: normal; overflow-wrap: anywhere; }
   .nb-steps { grid-template-columns: 1.4rem minmax(0, 1fr) auto; column-gap: 0.6rem; }
   .nb-out { grid-column: 3; }
   .nb-vals { grid-column: 2 / -1; grid-row: 2; }

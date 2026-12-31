@@ -182,6 +182,25 @@ async def test_a_taught_figure_run_unchanged_gives_the_boards_own_answers(pg_dsn
         assert page["differing"] == 0
 
 
+async def test_a_draft_says_what_recalculates_it_and_what_it_recalculates(pg_dsn: str) -> None:
+    """Over the library with the draft in it: a taught figure that reads this
+    one is on the list, and so is a field only the draft reads."""
+    async with serve(pg_dsn) as http:
+        await _taught(http)
+        text = extract(TAUGHT, ["shop_courier.carrying"]).replace(
+            "where open", "where open and seconds > 100"
+        )
+        [target] = (await _run(http, text))["targets"]
+        [own] = target["moves"]["sources"]
+        assert {(f["field"], f["does"]) for f in own["fields"]} == {
+            ("courier_id", "whose it is"),
+            ("status", "whether it counts"),
+            ("seconds", "whether it counts"),
+        }
+        assert own["arrivals"] == ["shop_courier"] and own["clock"] is None
+        assert [f["name"] for f in target["moves"]["feeds"]] == ["shop_courier.room"]
+
+
 async def test_a_run_saves_nothing(pg_dsn: str) -> None:
     async with serve(pg_dsn) as http:
         await _taught(http)
