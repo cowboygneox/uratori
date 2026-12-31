@@ -282,7 +282,7 @@ function libraryPlate() {
       el('div', { class: 'tb-doc' },
         el('p', { class: 'prose' },
           'Every declaration this deployment computes from, including the ',
-          'groups, filters and measures that have no version of their own. ',
+          'filters that have no version of their own. ',
           'Pick one to read it as written, see what can move it, and drill ',
           'through the records it filed down to the facts themselves.'))),
     world.refusal

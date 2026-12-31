@@ -296,12 +296,14 @@ class Served:
             return _band_operand(e, value, goals)
 
         def say(e: Any) -> str:
+            if isinstance(e, Number) and e.said is not None:
+                return e.said
             held = value_of(e)
             return held if isinstance(held, str) else _fmt(held, unit) or "nothing"
 
         def write(e: Any) -> str:
             if isinstance(e, Number):
-                return _fmt(e.value, unit) or ""
+                return e.said or _fmt(e.value, unit) or ""
             if isinstance(e, (Part, FigureRef, Coord)):
                 return e.name
             if isinstance(e, SubjectField):

@@ -882,8 +882,8 @@ class _Parser:
         if word == "is" and after == "not":
             then = self._tokens[self._at + 2].value.lower()
         if word == "is" and (after.lower() == "null" or then == "null"):
-            said = f"`{field} is {'not ' if after.lower() == 'null' else ''}set`"
-            raise self._error(f"There is no `null`. A field that has no value: write {said}.")
+            said = f"{field} is {'not ' if after.lower() == 'null' else ''}set"
+            raise self._error(f"There is no `null`. Write `{said}`.")
         if word == "is" and after in ("true", "false"):
             raise self._error(f"Write `{field} = {after}`.")
         if word == "not":

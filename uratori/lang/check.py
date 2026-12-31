@@ -3992,11 +3992,11 @@ def _seconds(
         if isinstance(e, Number):
             if e.scale is None:
                 return e, None
-            return replace(e, value=e.value * SECONDS_PER[e.scale], scale=None), "time"
+            return e.seconds, "time"
         if isinstance(e, SubjectField):
             if e.scale is None:
                 return e, None
-            each = Number(value=SECONDS_PER[e.scale], line=e.line)
+            each = Number(1, e.line, e.scale).seconds
             return Arith("*", replace(e, scale=None), each, line=e.line), "time"
         if isinstance(e, (Arith, Pick)):
             left, lq = walk(e.left)
@@ -4123,9 +4123,7 @@ def _scaled(e: CalcExpr, unit: FigureUnit | None, owner: str) -> CalcExpr:
                     node.line,
                 )
             if node.scale is not None:
-                return replace(
-                    node, value=node.value * SECONDS_PER[node.scale], scale=None
-                )
+                return node.seconds
             return node
         if isinstance(node, Ladder):
             return replace(

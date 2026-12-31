@@ -765,6 +765,17 @@ class Number:
     nobody reads it as one.
     """
 
+    said: str | None = field(default=None, compare=False)
+    """`6.5 days`, once `value` holds the seconds: what an explanation shows."""
+
+    @property
+    def seconds(self) -> Number:
+        assert self.scale is not None
+        return Number(
+            self.value * SECONDS_PER[self.scale], self.line,
+            said=f"{self.value:.10g} {self.scale}",
+        )
+
 
 @dataclass(frozen=True)
 class Text:

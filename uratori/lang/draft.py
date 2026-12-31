@@ -74,7 +74,7 @@ class Assembled:
     origins: tuple[Origin | None, ...]
     asked: tuple[str, ...]
     """What the draft is asking for, in the order written: everything in it
-    that answers by name, or its groups, filters and measures when that is all
+    that answers by name, or its filters when that is all
     it holds."""
 
     drafted: frozenset[str] = field(default_factory=frozenset)

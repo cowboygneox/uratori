@@ -415,7 +415,7 @@ def _calc_label(e: CalcExpr, ctx: _Ctx) -> str:
     if isinstance(e, (Part, Coord)):
         return ctx.plan.combines.get(e.name, (e.name, None))[0]
     if isinstance(e, Number):
-        return format_value(e.value, "count")
+        return e.said or format_value(e.value, "count")
     if isinstance(e, Text):
         return f'"{e.value}"'
     if isinstance(e, FigureRef):

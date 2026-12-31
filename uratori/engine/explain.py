@@ -716,7 +716,7 @@ class _Explainer:
                     (
                         self._shown(plan, side, c)
                         if kind == "work"
-                        else _fmt(side.value, plan.unit)
+                        else side.said or _fmt(side.value, plan.unit)
                         if isinstance(side, Number)
                         else c.display
                     )
@@ -942,6 +942,8 @@ def _code(e: Any, plan: FigurePlan) -> str:
         return plan.combines.get(e.name, (e.name, None))[0]
     if isinstance(e, SubjectField):
         return f"{e.kind}.{e.field}"
+    if isinstance(e, Number) and e.said is not None:
+        return e.said
     value = getattr(e, "value", None)
     if isinstance(value, float | int):
         return format_value(value, "count")

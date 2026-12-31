@@ -687,6 +687,24 @@ async def test_a_time_in_a_select_is_the_time_it_says(body: str, value: Any) -> 
     assert await _answer(body, {"o1": {**NINE_DAYS, "weight": 5}}, limit=2) == value
 
 
+async def test_the_working_shows_a_time_as_it_was_written() -> None:
+    body = 'select\n    when courier.typical > 30 days then "slow"\n    otherwise "ok"'
+    library = compile_source(FACTS + READ + _block("courier.n", body), WORLD)
+    facts, store = MemoryFactStore(), MemoryEngineStore()
+    facts.put("t", "courier", "c1", {"name": "Aki"})
+    facts.put("t", "order", "o1", {"ref": "A", "courier": "c1", **NINE_DAYS})
+    engine = Uratori(schema=WORLD, library=library, store=store, facts=facts)
+    await engine.execute("t", full=True, at_ms=NOW)
+    plan = library.figure("courier.n")
+    assert plan is not None
+    said = await explain(store, facts, library, WORLD, "t", plan, "c1@2026-08")
+    assert said is not None
+    [rung, _] = said.sections[-1].steps[-1].checks
+    assert (rung.text, rung.worked) == (
+        'when courier.typical > 30 days then "slow"', "9.0d > 30 days",
+    )
+
+
 @pytest.mark.parametrize(
     ("body", "said"),
     [
