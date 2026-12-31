@@ -372,6 +372,13 @@ class ByCompare:
 
 
 @dataclass(frozen=True)
+class ByEverything:
+    """Every record of the kind, for a projection whose `where` starts with
+    `not`. Only the translation makes one, and only for a projection: a figure
+    has its `group by` to take things away from."""
+
+
+@dataclass(frozen=True)
 class ByAge:
     """`where updated_at older than 3 days`, or `older than stale_days from
     repo_id through code_repo.id` -- membership decided by how long ago a
@@ -450,7 +457,9 @@ class ByComposite:
     parts: tuple[IndexField, ...]
 
 
-IndexBy: TypeAlias = ByField | ByPredicate | ByPresence | ByCompare | ByAge | ByComposite
+IndexBy: TypeAlias = (
+    ByField | ByPredicate | ByPresence | ByCompare | ByEverything | ByAge | ByComposite
+)
 
 
 @dataclass(frozen=True)
@@ -1651,6 +1660,30 @@ class ReadingSet:
 
 
 @dataclass(frozen=True)
+class Stat:
+    """One thing a reading's `select` asks for, as written: `mean`,
+    `percentile 90`, `worst(now - asked_at)`, `count(*)`."""
+
+    fn: StatisticFn
+    rank: int | None = None
+    of: tuple[str, str] | None = None
+    """The two ends of the gap measured, or None where nothing is."""
+    counted: bool = False
+    line: int = 0
+
+
+@dataclass(frozen=True)
+class ReadingQuery:
+    source: str | None = None
+    """The figure whose stored values are summarised, or the kind of record."""
+    select: tuple[Stat, ...] = ()
+    where: Cond | None = None
+    group: tuple[IndexField, ...] = ()
+    least: int | None = None
+    line: int = 0
+
+
+@dataclass(frozen=True)
 class ReadingDecl:
     """A figure is stored; a reading is evaluated.
 
@@ -1683,6 +1716,7 @@ class ReadingDecl:
     requires: tuple[Requirement, ...] = ()
     band: ReadingBand | None = None
     line: int = 0
+    query: ReadingQuery | None = None
 
 
 # ----------------------------------------------------------- projection --
@@ -1895,6 +1929,10 @@ class ProjectDecl:
     the rule is one-directional."""
 
     line: int = 0
+    source: str | None = None
+    where: Cond | None = None
+    scope: tuple[IndexField, ...] = ()
+    """As written, until `lower` has put them in `frm` and `scoped_by`."""
 
 
 # ------------------------------------------------------------ summarise --

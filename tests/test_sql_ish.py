@@ -15,6 +15,7 @@ import pytest
 
 from uratori import CheckError, MemoryEngineStore, MemoryFactStore, Schema, Uratori, compile_source
 from uratori.engine.explain import explain
+from uratori.engine.serve import project_rows
 from uratori.lang.lex import DefinitionError
 
 WORLD = Schema(kinds=frozenset())
@@ -405,3 +406,130 @@ async def test_a_condition_keeps_exactly_the_records_it_says(seed: int) -> None:
             for c in ("c0", "c1"):
                 mine = [o for o in held.values() if o["courier"] == c]
                 assert got[f"courier.f{n}", c] == sum(bool(test(o)) for o in mine), said
+
+
+READINGS = [
+    (
+        "days(range)",
+        "depends:\n d = courier.daily in range\nrequires:\n at least 2 values in d\n"
+        "calculate:\n sum(d)\n series(d)",
+        "select sum, series\nfrom courier.daily\nrequires at least 2 values",
+    ),
+    (
+        "waiting()",
+        "depends:\n w = order.waits over (order.of:{courier} & order.open - order.rushed)\n"
+        "calculate:\n count(w)\n worst(w)\n percentile 90 of w",
+        "select count(*), worst(now - placed), percentile 90(now - placed)\nfrom order\n"
+        "where open and not rush\ngroup by courier",
+    ),
+]
+
+
+def _reading(header: str, body: str) -> str:
+    return _block(f"courier.{header}", body).replace("figure ", "reading ")
+
+
+def test_a_reading_said_both_ways_reads_the_same() -> None:
+    for header, old, new in READINGS:
+        name = f"courier.{header.split('(')[0]}"
+        heads = FACTS + HEADS + "measure order.waits = now - placed\n"
+        daily = _block("courier.daily", "select count(*)\nfrom order\ngroup by courier, day(placed)")
+        before = compile_source(heads + daily + _reading(header, old), WORLD).reading(name)
+        after = compile_source(FACTS + daily + _reading(header, new), WORLD).reading(name)
+        assert before is not None and after is not None
+        assert [(s.fn, s.rank) for s in before.calculate] == [(s.fn, s.rank) for s in after.calculate]
+        assert [r.count for r in before.requires] == [r.count for r in after.requires]
+        assert (before.mode, before.unit, before.source) == (after.mode, after.unit, after.source)
+        assert (before.live_set is None) == (after.live_set is None)
+
+
+@pytest.mark.parametrize(
+    ("header", "body", "said"),
+    [
+        ("r(range)", "select mean(now - placed)\nfrom courier.daily", "`mean` alone"),
+        ("r(range)", "select sum\nfrom courier.daily\nwhere rush", "already chosen its records"),
+        ("r(range)", "from courier.daily", "no `select`"),
+        ("r(range)", "select sum", "no `from`"),
+        ("r()", "select sum\nfrom courier.daily", "(range)"),
+        ("r()", "select worst\nfrom order\ngroup by courier", "what the worst is of"),
+        ("r()", "select worst(placed)\nfrom order\ngroup by courier", "worst(now - placed)"),
+        ("r()", "select count(*)\nfrom order\ngroup by courier", "write a figure"),
+        ("r()", "select worst(now - placed)\nfrom order", "needs a `group by`"),
+        ("r()", "select best\nfrom order", "not a statistic"),
+        ("r(range)", "select sum\nfrom courier.daily\ncalculate:\n sum(d)", "two ways at once"),
+        ("r(range)", "select sum\nfrom courier.daily\nlimit 3", "no `limit`"),
+    ],
+)
+def test_a_reading_refused_says_what_to_write(header: str, body: str, said: str) -> None:
+    with pytest.raises(DefinitionError, match=re.escape(said)):
+        compile_source(NEW_SOURCE + _reading(header, body), WORLD)
+
+
+PAGE = """
+# Orders.
+projection order.page:
+    {clauses}
+
+    field:
+        ref = ref as text
+        weight = weight as number
+"""
+
+
+@pytest.mark.parametrize(
+    ("clauses", "said"),
+    [
+        ("from depot", "has a row for each order"),
+        ("where open", "no `from`"),
+        ("from order\n    where stale", "clock"),
+        ("from order\n    where placed younger than 3 days", "clock"),
+        ("from order\n    order by weight desc", "`descending`"),
+        ("from order\n    order by weight, ref", "by one value"),
+        ("from order\n    group by courier", "expected"),
+    ],
+)
+def test_a_projection_refused_says_what_to_write(clauses: str, said: str) -> None:
+    with pytest.raises(DefinitionError, match=re.escape(said)):
+        compile_source(FACTS + PAGE.format(clauses=clauses), WORLD)
+
+
+@pytest.mark.parametrize("seed", range(20))
+async def test_a_projection_shows_exactly_the_rows_it_says(seed: int) -> None:
+    r = random.Random(1000 + seed)
+    asked = [_condition(r) for _ in range(8)]
+    asked.append((f"not ({asked[0][0]})", lambda o: not asked[0][1](o)))
+    library = compile_source(
+        FACTS.replace("filter order.rush", "filter order.rushing")
+        + "".join(
+            PAGE.replace("order.page", f"order.p{n}").format(
+                clauses=f"from order\n    where {said}\n    order by ref descending"
+            )
+            for n, (said, _) in enumerate(asked)
+        ),
+        WORLD,
+    )
+    facts, store = MemoryFactStore(), MemoryEngineStore()
+    held: dict[str, dict[str, Any]] = {}
+    engine = Uratori(schema=WORLD, library=library, store=store, facts=facts)
+    await engine.execute("t", full=True, at_ms=NOW)
+    for _ in range(20):
+        key = f"o{r.randrange(7)}"
+        written, gone = {"order": [key]}, {}
+        if r.random() < 0.15:
+            held.pop(key, None)
+            facts.drop("t", "order", key)
+            written, gone = {}, {"order": [key]}
+        else:
+            held[key] = {
+                "ref": key,
+                "status": r.choice(["open", "done", "lost", None]),
+                "rush": r.choice([True, False, None]),
+                "weight": r.choice([None, -2, -0.5, 0, 2, 2.5, 5]),
+            }
+            facts.put("t", "order", key, held[key])
+        await engine.execute("t", written=written, deleted=gone, at_ms=NOW)
+        for n, (said, test) in enumerate(asked):
+            plan = library.projection(f"order.p{n}")
+            assert plan is not None
+            rows, _, _ = await project_rows(store, facts, library, "t", plan, NOW)
+            assert {row.id for row in rows} == {k for k, o in held.items() if test(o)}, said

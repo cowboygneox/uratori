@@ -2048,8 +2048,10 @@ const FIG_SECTIONS = {
   fact: ['name', 'url', 'one', 'many'],
   figure: ['display', 'unit', 'select', 'from', 'where', 'group by', 'band',
     'depends', 'combine', 'calculate'],
-  reading: ['display', 'band', 'depends', 'requires', 'calculate'],
-  projection: ['from', 'field', 'read', 'value', 'flag', 'omit', 'sort', 'limit'],
+  reading: ['display', 'select', 'from', 'where', 'group by', 'requires at least', 'band',
+    'depends', 'calculate'],
+  projection: ['from', 'where', 'order by', 'limit', 'field', 'read', 'value', 'flag', 'omit',
+    'sort'],
   summarise: ['count', 'total', 'value', 'flag'],
 };
 const FIG_UNITS = ['share', 'days', 'effort', 'count', 'duration'];
@@ -2058,7 +2060,7 @@ const FIG_FIELD_TYPES = ['text', 'date', 'number', 'flag'];
 const FIG_WORDS = new Set([
   ...FIG_DECLS.filter((word) => word !== 'fact'),
   ...Object.values(FIG_SECTIONS).flat(),
-  'group', 'and', 'or',
+  'group', 'order', 'requires', 'and', 'or',
   'from', 'where', 'keyed', 'as', 'through', 'by', 'in', 'label', 'is', 'set', 'not',
   'older', 'younger', 'than', 'against', 'on', 'at', 'least', 'values', 'over',
   'when', 'then', 'otherwise', 'now', 'days', 'moment', 'ascending', 'descending',
@@ -2295,7 +2297,8 @@ export function codeSurface({ text, vocab, label, onEdit, onSave, onRun }) {
     const prev = (/([A-Za-z0-9_.]+)\s+$/.exec(head)
       || /([&|(=])\s*$/.exec(head) || [])[1] || null;
 
-    const clause = (/^\s+(select|where|group)\b/.exec(head) || [])[1] || null;
+    const queried = decl && !ownLine && ['figure', 'reading', 'projection'].includes(decl.kw);
+    const clause = (queried && /^\s+(select|where|group)\b/.exec(head) || [])[1] || null;
     let list = null;
     if (head.trim() === '' && !/^\s/.test(head + prefix) ) {
       list = FIG_DECLS.map((word) => [word, 'kw']);
@@ -2304,12 +2307,16 @@ export function codeSurface({ text, vocab, label, onEdit, onSave, onRun }) {
       if (decl.kw === 'fact') list.push(...FIG_FACT_TYPES.map((w) => [w, 'kw']));
     } else if (prev === 'through') {
       list = kindPaths();
-    } else if (decl && decl.kw === 'figure' && prev === 'from') {
+    } else if (queried && prev === 'from') {
       list = Object.keys(vocab.kinds).map((kind) => [kind, 'fact']);
-    } else if (decl && decl.kw === 'figure' && clause) {
+      if (decl.kw === 'reading') list.push(...namesOf('figure'));
+    } else if (clause === 'select' && decl.kw === 'reading') {
+      list = ['count(*)', 'sum', 'mean', 'median', 'worst', 'percentile', 'per_bucket',
+        'series', 'delta'].map((word) => [word, 'kw']);
+    } else if (clause) {
       const from = queriedKind(lineNo, decl.at);
       const inside = /\(\s*$/.test(head);
-      list = from ? [...fieldsOf(from), ...namesOf('figure')] : namesOf('figure');
+      list = [...(from ? fieldsOf(from) : []), ...(clause === 'select' ? namesOf('figure') : [])];
       if (clause === 'where' && from) {
         list.push(...namesOf('filter').filter(([name]) => name.startsWith(`${from}.`))
           .map(([name, kind]) => [name.slice(from.length + 1), kind]),

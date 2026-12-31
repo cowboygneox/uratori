@@ -24,9 +24,14 @@ from .ast import (
 from .lower import ROWS
 from .plan import FigurePlan
 
+POPULATION = "from"
+"""What a projection's rows are called while they are explained."""
+
 
 def is_query(plan: FigurePlan) -> bool:
-    return set(plan.sets) == {ROWS} and ".by(" in (plan.scope_index or "")
+    return set(plan.sets) == {POPULATION} or (
+        set(plan.sets) == {ROWS} and ".by(" in (plan.scope_index or "")
+    )
 
 
 def measure(name: str) -> str:
@@ -73,9 +78,18 @@ def grouping(index: str) -> str:
     return f"from {kind} group by {parts[:-1]}"
 
 
-def first(node: SetIndex) -> str:
+def first(node: SetIndex, name: str = ROWS) -> str:
     """The step a set starts from: whose records, or a bracket's first test."""
-    return grouping(node.index) if _is_group(node) else condition(node)
+    if node.index.endswith(".all()"):
+        return f"every {node.index[:-6]}"
+    if _is_group(node):
+        return grouping(node.index)
+    return f"where {condition(node)}" if name == POPULATION else condition(node)
+
+
+def scope(index: str) -> str:
+    _, _, parts = index.partition(".by(")
+    return parts[:-1] or index
 
 
 def condition(expr: SetExpr) -> str:
@@ -112,7 +126,10 @@ def joining(op: SetOp) -> str:
 
 
 def _is_group(expr: SetExpr) -> bool:
-    return isinstance(expr, SetIndex) and isinstance(expr.bucket, BucketScope)
+    """Where a condition starts from, rather than part of it."""
+    return isinstance(expr, SetIndex) and (
+        isinstance(expr.bucket, BucketScope) or expr.index.endswith(".all()")
+    )
 
 
 def _from_everything(expr: SetOp) -> bool:

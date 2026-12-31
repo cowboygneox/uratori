@@ -78,6 +78,7 @@ from .ast import (
     ReadDecl,
     ReadingBand,
     ReadingDecl,
+    ReadingQuery,
     ReadingSet,
     Requirement,
     Rung,
@@ -88,6 +89,7 @@ from .ast import (
     Setting,
     SortDecl,
     Spread,
+    Stat,
     Statistic,
     StatisticFn,
     Sum,
@@ -1731,11 +1733,15 @@ class _Parser:
         sets: list[ReadingSet] = []
         requires: list[Requirement] = []
         calculate: list[Statistic] = []
+        query: ReadingQuery | None = None
         seen: set[str] = set()
 
         while not self._is("dedent") and not self._is("eof"):
             word = self._peek().value
-            if word == "display":
+            if word in _CLAUSES or (word == "requires" and not self._peek_at(1, "op", ":")):
+                self._once(seen, "group by" if word == "group" else word, name)
+                query = self._reading_clause(word, query or ReadingQuery(line=line))
+            elif word == "display":
                 self._once(seen, "display", name)
                 self._next()
                 display = self._string("the display template")
@@ -1753,17 +1759,24 @@ class _Parser:
                 self._once(seen, "calculate", name)
                 calculate = self._statistics_block()
             else:
+                self._no_sql_here()
                 raise self._error(
-                    'expected "display", "band", "depends", "requires" or "calculate", got '
-                    f"{self._describe()}"
+                    'expected "display", "select", "from", "where", "group by", "requires" '
+                    f'or "band", got {self._describe()}'
                 )
             self._skip_newlines()
 
         self._expect("dedent", "the end of the reading block")
         if not display:
             raise self._error(f"reading {name} has no display template.", line)
-        if not calculate:
-            raise self._error(f"reading {name} calculates nothing.", line)
+        if query is not None and seen & {"depends", "calculate"}:
+            raise self._error(
+                f"reading {name} is written two ways at once. `select` and `from` say all "
+                "that `depends` and `calculate` did.",
+                line,
+            )
+        if not calculate and (query is None or not query.select):
+            raise self._error(f"reading {name} has no `select`, so it says nothing.", line)
 
         return ReadingDecl(
             name=name,
@@ -1775,7 +1788,78 @@ class _Parser:
             requires=tuple(requires),
             band=band,
             line=line,
+            query=query,
         )
+
+    def _reading_clause(self, word: str, q: ReadingQuery) -> ReadingQuery:
+        self._next()
+        if word == "select":
+            select = [self._stat()]
+            while self._at_op(","):
+                self._next()
+                select.append(self._stat())
+            q = replace(q, select=tuple(select))
+        elif word == "from":
+            q = replace(q, source=self._name("a figure, or a kind of record"))
+        elif word == "where":
+            q = replace(q, where=self._or())
+        elif word == "group":
+            self._keyword("by")
+            q = replace(q, group=self._group_by(Query(line=q.line)).group)
+        else:
+            self._keyword("at")
+            self._keyword("least")
+            tok = self._expect("number", "a number of values")
+            if self._at_word("value"):
+                self._next()
+            else:
+                self._keyword("values")
+            q = replace(q, least=int(float(tok.value)))
+        self._end_of_clause()
+        return q
+
+    def _stat(self) -> Stat:
+        line = self._peek().line
+        fn = self._name("a statistic")
+        if fn not in _STATISTICS:
+            raise self._error(
+                f'"{fn}" is not a statistic. Those are: {", ".join(sorted(_STATISTICS))}.', line
+            )
+        rank = self._rank("percentile 90") if fn == "percentile" else None
+        of: tuple[str, str] | None = None
+        counted = False
+        if self._at_op("("):
+            self._next()
+            if self._at_op("*"):
+                self._next()
+                counted = True
+            else:
+                later = self._name("a time, or the word now")
+                if not self._at_op("-"):
+                    raise self._error(
+                        f"a live reading measures how long: `{fn}(now - {later})`. To "
+                        "summarise a figure's stored values, name the figure in the `from` "
+                        f"and write `{fn}` alone."
+                    )
+                self._next()
+                of = (later, self._name("the earlier time"))
+            self._punct(")")
+        return Stat(
+            fn=fn, rank=rank, of=of, counted=counted, line=line  # type: ignore[arg-type]
+        )
+
+    def _rank(self, example: str) -> int:
+        if not self._is("number"):
+            raise self._error(f'a percentile names its rank: "{example}".')
+        tok = self._next()
+        raw = float(tok.value)
+        if not raw.is_integer() or not (1 <= int(raw) <= 99):
+            raise self._error(
+                f'"{tok.value}" is not a percentile rank. A rank is a whole '
+                "number from 1 to 99 -- 100 is what `worst` already names, and 0 "
+                "is the minimum no reading has asked for."
+            )
+        return int(raw)
 
     def _band(self) -> ReadingBand:
         """`band [on <statistic>]:` and an indented ladder.
@@ -1913,15 +1997,7 @@ class _Parser:
                         'a percentile names its rank before "of": "percentile 90 of '
                         '<set>".'
                     )
-                tok = self._next()
-                raw = float(tok.value)
-                if not raw.is_integer() or not (1 <= int(raw) <= 99):
-                    raise self._error(
-                        f'"{tok.value}" is not a percentile rank. A rank is a whole '
-                        "number from 1 to 99 -- 100 is what `worst` already names, and 0 "
-                        "is the minimum no reading has asked for."
-                    )
-                rank = int(raw)
+                rank = self._rank("percentile 90 of <set>")
                 self._keyword("of")
                 target = self._name("a set defined in depends")
                 out.append(Statistic(fn="percentile", set=target, rank=rank, line=line))
@@ -1954,16 +2030,22 @@ class _Parser:
         self._prefix_of(name, "a projection", line)
         scoped_by: str | None = None
         scoped_by_line = 0
+        scope: tuple[IndexField, ...] = ()
         if self._peek().value == "scoped":
             scoped_by_line = self._peek().line
             self._next()
             self._keyword("by")
-            scoped_by = self._name("the index this projection is scoped by")
+            if "." in self._peek().value:
+                scoped_by = self._name("the index this projection is scoped by")
+            else:
+                scope = self._group_by(Query(line=line)).group
         self._punct(":")
         self._end_of_line()
         self._expect("indent", "an indented block after the projection name")
 
         frm: SetExpr | None = None
+        source: str | None = None
+        where: Cond | None = None
         fields: list[FieldDecl] = []
         reads: list[ReadDecl] = []
         values: list[ValueDecl] = []
@@ -1978,8 +2060,20 @@ class _Parser:
             if word == "from":
                 self._once(seen, "from", name)
                 self._next()
-                frm = self._set_expr()
-                self._end_of_line()
+                if self._is("name") and "." not in self._peek().value:
+                    source = self._name("a kind of record")
+                    self._end_of_clause()
+                else:
+                    frm = self._set_expr()
+                    self._end_of_line()
+            elif word == "where":
+                self._once(seen, "where", name)
+                self._next()
+                where = self._or()
+                self._end_of_clause()
+            elif word == "order":
+                self._once(seen, "sort", name)
+                sort = self._order()
             elif word == "field":
                 self._once(seen, "field", name)
                 fields = self._field_block()
@@ -2016,7 +2110,7 @@ class _Parser:
                 self._end_of_line()
             else:
                 raise self._error(
-                    'expected "from", "field", "read", "value", "flag", "omit", "sort" or '
+                    'expected "from", "where", "field", "read", "value", "flag", "omit", "order by" or '
                     f'"limit", got {self._describe()}'
                 )
             self._skip_newlines()
@@ -2043,6 +2137,9 @@ class _Parser:
             sort=sort,
             limit=limit,
             line=line,
+            source=source,
+            where=where,
+            scope=scope,
         )
 
     def _field_block(self) -> list[FieldDecl]:
@@ -2206,6 +2303,25 @@ class _Parser:
             self._next()
             parts.append(self._name("the rest of the flag name"))
         return "-".join(parts)
+
+    def _order(self) -> SortDecl:
+        line = self._next().line
+        self._keyword("by")
+        name = self._name("the value to order by")
+        descending = self._at_word("descending")
+        if descending or self._at_word("ascending"):
+            self._next()
+        elif self._peek().value.lower() in ("desc", "asc"):
+            raise self._error("Write it out: `descending` or `ascending`.")
+        if self._at_op(","):
+            raise self._error(
+                "rows are put in order by one value. To break ties, make a value that "
+                "holds both and order by that."
+            )
+        self._end_of_clause()
+        return SortDecl(
+            name=name, direction="descending" if descending else "ascending", line=line
+        )
 
     def _sort(self) -> SortDecl:
         line = self._peek().line

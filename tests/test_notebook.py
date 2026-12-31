@@ -525,13 +525,13 @@ async def test_a_projections_row_shows_who_is_on_the_page_and_why(pg_dsn: str) -
 
         found = await _steps(http, ran["run"], "shop_order.page", "o1")
         steps = {s["code"]: s for s in found["sections"][0]["steps"]}
-        assert (steps["shop_order.open"]["before"], steps["shop_order.open"]["after"]) == (5, 4)
-        assert not steps["shop_order.open"]["unfiled"], "a filter turned these away; no group missed them"
+        assert (steps["where open"]["before"], steps["where open"]["after"]) == (5, 4)
+        assert not steps["where open"]["unfiled"], "a filter turned these away; no group missed them"
         assert steps["omit when seconds == 10"]["after"] == 3
         assert steps["late = seconds - 60"]["worked"] == "600 - 60"
         assert steps["size"]["checks"][0]["verdict"] == "matched"
         assert steps["flag slow when late > 100"]["rule"] == "A-1 is 540 late."
-        assert steps["sort by late descending, limit 2"]["result"] == "#1 of 3"
+        assert steps["order by late descending, limit 2"]["result"] == "#1 of 3"
 
 
 async def test_a_summary_counts_every_row_and_not_the_page(pg_dsn: str) -> None:

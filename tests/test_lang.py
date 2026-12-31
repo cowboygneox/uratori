@@ -1837,7 +1837,7 @@ def test_a_projection_population_may_only_name_a_filter() -> None:
     looking like a complete one."""
     refuses(
         PROJECTION.replace("    field:", "    from live\n    field:", 1),
-        "not a declared filter",
+        "has a row for each work_issue",
     )
 
 

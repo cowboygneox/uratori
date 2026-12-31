@@ -110,7 +110,7 @@ curl -s 'localhost:8080/tenants/nfl/evidence/nfl_team_season.wins?subject=2007-N
 **The bucketing.** One set of records, four cuts, each a page:
 
 - **Per season** -- `nfl_season.eras`: a season is a subject
-  (`group nfl_game.by_season from season`), so games, points, points per
+  (`group by season`), so games, points, points per
   game (banded: the scoring climate) and league-wide snaps land one row
   per year, 1999 to now.
 - **Per team-season** -- `nfl_team_season.best`: the greatest seasons of
@@ -126,7 +126,7 @@ curl -s 'localhost:8080/tenants/nfl/evidence/nfl_team_season.wins?subject=2007-N
   answers nothing.
 
 **The split and its rollup** (`nfl_team.wins_by_season`, `nfl_team.wins`)
-is `across` at era scale: wins per (franchise, season) as one figure, and
+is `group by team, season` at era scale: wins per (franchise, season) as one figure, and
 the franchise's era wins defined as the sum of those parts -- the split
 and the total cannot disagree, and the total's evidence *is* the seasons.
 
@@ -180,7 +180,7 @@ hours and each series point is one of them. Ask for a window and watch
 the league's afternoon.
 
 **Careers** (`nfl_player.tds_versus`, `nfl_player.tds_by_season`,
-`nfl_player.touchdowns`) are `across` twice and a rollup: the same
+`nfl_player.touchdowns`) are two such splits and a rollup: the same
 touchdowns split by opponent franchise and by season, and a career total
 defined as the sum of the per-opponent parts. Fetch the total's evidence
 and you get the parts, each citing its own figure -- not the records
@@ -189,7 +189,7 @@ touchdown credits the passer and the catcher alike, which is why the
 quarterbacks top the leaders page -- and the explanation served with the
 number says exactly that.
 
-**The franchise hop.** Every group over games reaches its team `through
+**The franchise hop.** Every figure over games reaches its team `through
 nfl_team.abbrs.abbr`: a franchise is one subject however the sheet spells
 it. The 2003 Raiders' games say OAK, the 2026 fixtures say LV, and the era
 standings count both under one row -- the identity join a person with two

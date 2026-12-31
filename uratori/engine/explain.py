@@ -28,6 +28,7 @@ from ..lang.ast import (
     BucketStat,
     ByAge,
     ByCompare,
+    ByEverything,
     ByField,
     ByPredicate,
     ByPresence,
@@ -241,6 +242,8 @@ class _Explainer:
         if isinstance(spec, ByPredicate):
             value = f'"{spec.value}"' if spec.quoted else spec.value
             return f"{spec.field} {spec.op} {value}"
+        if isinstance(spec, ByEverything):
+            return "every record"
         if isinstance(spec, ByCompare):
             return f"{spec.field} {spec.op} {spec.value:.15g}"
         if isinstance(spec, ByPresence):
@@ -273,6 +276,8 @@ class _Explainer:
 
     @staticmethod
     def _tested(spec: IndexBy) -> tuple[str, ...]:
+        if isinstance(spec, ByEverything):
+            return ()
         if isinstance(spec, (ByPredicate, ByPresence, ByCompare)):
             return (spec.field,)
         if isinstance(spec, ByAge):
@@ -386,7 +391,7 @@ class _Explainer:
             left_out = await self._listing(index.kind, frozenset(everything) - held, columns)
         return Explained(
             kind="choose",
-            code=written.first(node) if written.is_query(plan) else _index_code(node, index),
+            code=written.first(node, name) if written.is_query(plan) else _index_code(node, index),
             rule=await self._rule(index.spec, bucket, plan),
             unfiled=index.bucketed,
             line=node.line or None,

@@ -32,6 +32,7 @@ from .ast import (
     ByAge,
     ByCompare,
     ByComposite,
+    ByEverything,
     ByField,
     ByPredicate,
     ByPresence,
@@ -51,6 +52,7 @@ from .ast import (
     IndexField,
     Ladder,
     ListOf,
+    LiveSource,
     MeasureDecl,
     MomentMeasure,
     Named,
@@ -58,13 +60,20 @@ from .ast import (
     Not,
     Or,
     Pick,
+    ProjectDecl,
     Query,
+    ReadingDecl,
+    ReadingQuery,
+    ReadingSet,
+    Requirement,
     SetExpr,
     SetIndex,
     SetOp,
     Setting,
     Spread,
+    Statistic,
     Sum,
+    WindowedSource,
 )
 from .lex import CheckError
 
@@ -93,6 +102,10 @@ class _Lowering:
                 d = self._figure(d, d.query)
                 # Later figures take their `group by` from this one.
                 self._figures[d.name] = d
+            elif isinstance(d, ReadingDecl) and d.query is not None:
+                d = self._reading(d, d.query)
+            elif isinstance(d, ProjectDecl):
+                d = self._projection(d)
             out.append(d)
         return [*self._made.values(), *out]
 
@@ -184,6 +197,124 @@ class _Lowering:
         return replace(
             d, query=None, calculate=calculate, across=across, bucketed=bucketed
         )
+
+    # ------------------------------------------ readings and projections --
+
+    def _reading(self, d: ReadingDecl, q: ReadingQuery) -> ReadingDecl:
+        if q.source is None:
+            raise CheckError(
+                f"reading {d.name} has no `from`. Name the figure whose stored values it "
+                "summarises, or the kind of record it measures as things stand.",
+                d.line,
+            )
+        if "." in q.source:
+            name = q.source
+            if q.where is not None or q.group:
+                raise CheckError(
+                    f"reading {d.name} summarises {name}, which has already chosen its "
+                    "records. Put the `where` and `group by` in that figure, or in another "
+                    "like it.",
+                    d.line,
+                )
+            for s in q.select:
+                if s.of is not None or s.counted:
+                    raise CheckError(
+                        f"reading {d.name} summarises the values of {name}, so write "
+                        f"`{s.fn}` alone.",
+                        s.line,
+                    )
+            source = ReadingSet(
+                name=name, windowed=WindowedSource(figure=name, line=d.line), line=d.line
+            )
+        else:
+            name, source = self._live(d, q, q.source)
+        return replace(
+            d,
+            query=None,
+            sets=(source,),
+            calculate=tuple(
+                Statistic(fn=s.fn, set=name, rank=s.rank, line=s.line) for s in q.select
+            ),
+            requires=(
+                (Requirement(count=q.least, set=name, line=d.line),)
+                if q.least is not None
+                else ()
+            ),
+        )
+
+    def _live(self, d: ReadingDecl, q: ReadingQuery, kind: str) -> tuple[str, ReadingSet]:
+        subject = d.name.split(".", 1)[0]
+        gaps = {s.of for s in q.select if s.of is not None}
+        for s in q.select:
+            if s.of is None and not s.counted:
+                raise CheckError(
+                    f"reading {d.name} does not say what the {s.fn} is of. Over records it "
+                    f"measures how long: `{s.fn}(now - <a time>)`.",
+                    s.line,
+                )
+        if len(gaps) != 1:
+            raise CheckError(
+                f"reading {d.name} measures {len(gaps)} different lengths of time. It is one "
+                "claim about one of them, so it needs exactly one. To count records and "
+                "nothing else, write a figure.",
+                d.line,
+            )
+        if len(q.group) != 1 or q.group[0].truncate or q.group[0].select:
+            raise CheckError(
+                f"reading {d.name} needs a `group by` naming the {subject} and nothing "
+                "more, so that each has an answer of their own.",
+                d.line,
+            )
+        later, earlier = next(iter(gaps))
+        gap = f"{later} - {earlier}"
+        measure = f"{kind}.({gap})"
+        self._made.setdefault(
+            measure,
+            DurationMeasure(measure, kind, later, earlier, clock=later == "now", line=d.line),
+        )
+        group = self._index(
+            f"{kind}.by({_part_text(q.group[0])})", kind, ByField(part=q.group[0]), d.line
+        )
+        mine = SetIndex(index=group, bucket=BucketScope(variable=subject), line=d.line)
+        rows = mine if q.where is None else self._kept(q.where, mine, mine, kind)
+        return gap, ReadingSet(
+            name=gap, live=LiveSource(measure=measure, set=rows, line=d.line), line=d.line
+        )
+
+    def _projection(self, d: ProjectDecl) -> ProjectDecl:
+        kind = d.name.split(".", 1)[0]
+        if d.source is not None and d.source != kind:
+            raise CheckError(
+                f"projection {d.name} has a row for each {kind}, so it reads `from {kind}`. "
+                f"For a row for each {d.source}, name it {d.source}.{d.name.split('.', 1)[1]}.",
+                d.line,
+            )
+        if d.where is not None and d.source is None:
+            raise CheckError(
+                f"projection {d.name} has a `where` and no `from`. Write `from {kind}`.",
+                d.line,
+            )
+        frm, scoped_by = d.frm, d.scoped_by
+        if d.where is not None:
+            everyone = SetIndex(index=f"{kind}.all()", bucket=BucketAll(), line=d.where.line)
+            frm = self._population(d.where, everyone, kind)
+            if _reads(frm, everyone.index):
+                self._index(everyone.index, kind, ByEverything(), d.where.line)
+        if d.scope:
+            spec: IndexBy = (
+                ByField(part=d.scope[0]) if len(d.scope) == 1 else ByComposite(parts=d.scope)
+            )
+            scoped_by = self._index(
+                f"{kind}.by({', '.join(_part_text(p) for p in d.scope)})",
+                kind, spec, d.scoped_by_line,
+            )
+        return replace(d, frm=frm, scoped_by=scoped_by, source=None, where=None, scope=())
+
+    def _population(self, c: Cond, everyone: SetExpr, kind: str) -> SetExpr:
+        """The rows of a projection: `where` with nobody's records to start from."""
+        if isinstance(c, And):
+            return self._kept(c.right, self._population(c.left, everyone, kind), everyone, kind)
+        return self._met(c, everyone, kind)
 
     # ------------------------------------------------------------- where --
 
@@ -354,6 +485,12 @@ class _Lowering:
                 return None
             fields = found.children
         return found
+
+
+def _reads(e: SetExpr, index: str) -> bool:
+    if isinstance(e, SetOp):
+        return _reads(e.left, index) or _reads(e.right, index)
+    return isinstance(e, SetIndex) and e.index == index
 
 
 def _over(e: Agg, measure: str) -> CalcExpr:

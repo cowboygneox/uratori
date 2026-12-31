@@ -17,8 +17,8 @@
 # empty bucket.
 
 # A franchise. One subject however the sheet spells it: the abbrs list is
-# every abbreviation the franchise has answered to, and the groups' through
-# hops resolve any of them here -- the 2003 Raiders and the 2026 Raiders
+# every abbreviation the franchise has answered to, and every `through`
+# hop resolves any of them here -- the 2003 Raiders and the 2026 Raiders
 # are one team that moved house.
 fact nfl_team:
     name name
@@ -194,43 +194,14 @@ fact nfl_play:
 
 # -------------------------------------------------- teams and their games --
 
-# The hop through nfl_team.abbrs.abbr is the identity join: a franchise is
-# one subject however it appears in the record -- the Raiders are the same
-# team whether a game sheet says OAK or LV, exactly as a person is the same
-# person across two logins.
-group nfl_team_game.by_team from team through nfl_team.abbrs.abbr
-
-# The same sides again, cut per (franchise, season): the pair the era
-# split fans out across.
-group nfl_team_game.team_by_season from (team through nfl_team.abbrs.abbr, season)
-
-group nfl_team_game.team_by_day from (team through nfl_team.abbrs.abbr, kickoff by day in nfl_team.timezone)
-
-# Per team-season, by the season's own key -- no hop, because the record
-# names its team-season outright.
-group nfl_team_game.by_team_season from team_season
-
-# Sides filed under which game of the season they were: every franchise's
-# Game 1 in one bucket, every Game 17 in another, across the whole era.
-group nfl_team_game.by_slot from game_number
-
-group nfl_game.by_season from season
-group nfl_game.by_weekday from weekday
-
-filter nfl_team_game.wins where won == true label "won"
-filter nfl_team_game.ties where tied == true label "tied"
-filter nfl_team_game.regular where game_type == "REG" label "regular season"
+filter nfl_team_game.wins where won = true label "won"
+filter nfl_team_game.ties where tied = true label "tied"
+filter nfl_team_game.regular where game_type = "REG" label "regular season"
 
 # An age filter reads the wall clock, in whole days, against a written line.
 # Over finished history it is honestly empty; during a live season it is
 # what "recent form" means.
 filter nfl_team_game.recent where kickoff younger than 45 days label "recently played"
-
-# A duration is the wall-clock gap between two moments on the record: how
-# long since this team last took the field. Thursday games make it short.
-measure nfl_team_game.rest = kickoff - previous_kickoff
-
-measure nfl_team_game.played_on = moment kickoff
 
 # Regular-season wins per (franchise, season): the era split. One value a
 # pair, and the rollup below adds exactly these up -- the split and the
@@ -240,6 +211,8 @@ figure nfl_team.wins_by_season:
     select count(*)
     from nfl_team_game
     where wins and regular
+    # `through` is who a record belongs to: a franchise is one subject however a
+    # game sheet spells it, so the Raiders are one team as OAK and as LV.
     group by team through nfl_team.abbrs.abbr, season as nfl_season
 
 # Regular-season wins across the whole era, rolled up from the per-season
@@ -359,8 +332,6 @@ figure nfl_team.rest_by_day:
 
 # ------------------------------------------------------ seasons as rows --
 
-measure nfl_game.points = total in count
-
 # Finished games in this season, league-wide, postseason included -- the
 # games the loader's accuracy gate admitted, which is fewer than the
 # league played wherever early-era play-by-play could not rebuild a
@@ -459,32 +430,6 @@ figure nfl_team_season.rate:
 
 # ------------------------------------------------------------ the players --
 
-group nfl_stat_line.by_player from player_id
-# A player's day is cut on the league's clock, written here rather than
-# copied onto every player: it is one value for everybody, and a reader can
-# see it without opening a record.
-group nfl_stat_line.player_by_day from (player_id, kickoff by day in "America/New_York")
-
-# The same lines at month and quarter grain: the day/month/quarter trio,
-# each its own declaration bucketing the records directly -- a month bucket
-# holds every stat line of the month, not a rollup of day buckets -- so
-# each grain is citable on its own and a window over any of them is just
-# `over 1-6` counted back through that grain's sequence.
-group nfl_stat_line.player_by_month from (player_id, kickoff by month)
-group nfl_stat_line.player_by_quarter from (player_id, kickoff by quarter)
-
-# A pair group: each stat line filed under (player, opponent franchise) --
-# the second part is a dimension, and the figure over it says so.
-group nfl_stat_line.versus from (player_id, opponent through nfl_team.abbrs.abbr)
-
-# The same lines cut the other way: (player, season) -- a career as a
-# stack of seasons rather than a career against each opponent.
-group nfl_stat_line.by_player_season from (player_id, season)
-
-measure nfl_stat_line.passing = passing_yards in count
-measure nfl_stat_line.scrimmage = scrimmage_yards in count
-measure nfl_stat_line.tds = total_tds in count
-
 # Career passing yards, banded against the star threshold -- at era scale
 # the stars are the 50,000-yard arms, not a good year.
 figure nfl_player.pass_yards:
@@ -548,6 +493,8 @@ figure nfl_player.yards_by_day:
     unit count
     select sum(scrimmage_yards)
     from nfl_stat_line
+    # The league's clock, one value for everybody, so it is written here rather
+    # than copied onto every player.
     group by player_id, day(kickoff) in "America/New_York"
 
 # Scrimmage yards per calendar month: the trio's middle grain, summed from
@@ -573,55 +520,18 @@ figure nfl_player.yards_by_quarter:
 
 # --------------------------------------------------- every single play --
 
-# Every snap is a fact, filed under the offence that ran it. The loader
-# imports a game's plays only when they rebuild its final score, so what
-# these figures count is play-by-play the data itself has vouched for.
-group nfl_play.by_offense from offense through nfl_team.abbrs.abbr
-
-# The same plays per team-season, by the record's own key -- the cut that
-# lets the greatest-seasons page cite actual snaps.
-group nfl_play.by_offense_season from offense_season
-
-# Every play of one season, league-wide: the scale dimension.
-group nfl_play.in_season from season
-
-# Sub-day time buckets: every scoring play with a *verified* wall clock,
-# filed into the quarter-hour it happened in the tenant's own calendar,
-# under whoever the points went to -- pick-sixes and safeties credit the
-# defence. The loader vouches for the clocks per game (they must agree with
-# the scheduled kickoff) and early seasons recorded none, so this covers
-# what genuinely has a clock -- the season totals live on the scoring
-# reading, not here.
-group nfl_play.scoring_slots from (scored_by through nfl_team.abbrs.abbr, clock_time by 15 minutes in nfl_team.timezone)
-
-# The same verified clocks, filed into hours: a coarser view of scoring is
-# its own declaration, with its own name and hash, computed straight from
-# the plays -- never a re-grouping of the quarter-hour buckets on the way
-# out. A reading's window walks whichever of these two sequences its
-# figure declared.
-group nfl_play.scoring_hours from (scored_by through nfl_team.abbrs.abbr, clock_time by hour in nfl_team.timezone)
-
-# Giveaways filed under whoever actually lost the ball -- on a muffed punt
-# that is the returner, not the team whose punt it was.
-group nfl_play.lost_by from lost_by through nfl_team.abbrs.abbr
-
-# Giveaways per team-season: the cut where "30 in a year" means something.
-group nfl_play.giveaways_by_season from lost_by_season
-
 # A snap is a play the offence ran and the books kept: kickoffs carry the
 # *receiving* team as the offence, and a nullified play was wiped -- neither
 # is a snap run.
-filter nfl_play.snaps where snap == true label "a snap that counted"
-filter nfl_play.regular where season_type == "REG" label "regular season"
-filter nfl_play.third_downs where down == 3 label "on third down"
-filter nfl_play.conversions where third_down_converted == true label "converted"
+filter nfl_play.snaps where snap = true label "a snap that counted"
+filter nfl_play.regular where season_type = "REG" label "regular season"
+filter nfl_play.third_downs where down = 3 label "on third down"
+filter nfl_play.conversions where third_down_converted = true label "converted"
 
 # Presence on a judgement: the league answers a third down "converted" or
 # "not converted", and a boolean false is an answer -- `is set` holds for
 # both, and only a blank is no judgement at all.
 filter nfl_play.judged where third_down_converted is set label "judged"
-
-measure nfl_play.yards = yards_gained in count
 
 # Regular-season snaps this franchise's offence has run since 1999 -- the
 # count that shows the scale: every one of these cites a real play, and a
@@ -650,6 +560,7 @@ figure nfl_team.turnovers:
     select count(*)
     from nfl_play
     where regular
+    # Whoever lost the ball: on a muffed punt, the returner.
     group by lost_by through nfl_team.abbrs.abbr
 
 # Regular-season third downs the offence actually snapped and the league
@@ -688,6 +599,9 @@ figure nfl_team.third_down_rate:
 figure nfl_team.scoring_clock:
     display "{nfl_team} points in that quarter-hour"
     unit count
+    # Only plays with a verified wall clock: the loader checks each game's clocks
+    # against the scheduled kickoff, and early seasons recorded none. Pick-sixes
+    # and safeties credit the defence.
     select sum(points)
     from nfl_play
     group by scored_by through nfl_team.abbrs.abbr, 15 minutes(clock_time) in nfl_team.timezone
@@ -817,12 +731,8 @@ figure nfl_weekday.average:
 reading nfl_team.scoring(range):
     display "{nfl_team} points over the window"
 
-    depends:
-        days = nfl_team.points_by_day in range
-
-    calculate:
-        sum(days)
-        series(days)
+    select sum, series
+    from nfl_team.points_by_day
 
 # The gaps between this team's games: the typical week of recovery the
 # schedule allowed, and the longest stretch without football inside a
@@ -835,16 +745,9 @@ reading nfl_team.rest(range):
         when value >= 5.75 days then "short"
         otherwise "quick turnaround"
 
-    depends:
-        spans = nfl_team.rest_by_day in range
-
-    requires:
-        at least 2 values in spans
-
-    calculate:
-        mean(spans)
-        median(spans)
-        worst(spans)
+    select mean, median, worst
+    from nfl_team.rest_by_day
+    requires at least 2 values
 
 # When the scoring happened, on the clock: a timeline at hour grain,
 # covering the plays whose clocks the loader could verify. The points are
@@ -854,12 +757,8 @@ reading nfl_team.rest(range):
 reading nfl_team.scoring_rhythm(range):
     display "{nfl_team} scoring, hour by hour"
 
-    depends:
-        slots = nfl_team.scoring_by_hour in range
-
-    calculate:
-        sum(slots)
-        series(slots)
+    select sum, series
+    from nfl_team.scoring_by_hour
 
 # A player's production over the window, with the series that shows the
 # shape of a career -- the monster week, the bye week and the lost season
@@ -867,12 +766,8 @@ reading nfl_team.scoring_rhythm(range):
 reading nfl_player.production(range):
     display "{nfl_player} scrimmage yards over the window"
 
-    depends:
-        days = nfl_player.yards_by_day in range
-
-    calculate:
-        sum(days)
-        series(days)
+    select sum, series
+    from nfl_player.yards_by_day
 
 # The month-grain half of the production pair: the same yards, one bucket
 # per calendar month, so `over each 1-12` serves a year of month windows --
@@ -880,19 +775,15 @@ reading nfl_player.production(range):
 reading nfl_player.production_by_month(range):
     display "{nfl_player} scrimmage yards, month by month"
 
-    depends:
-        months = nfl_player.yards_by_month in range
-
-    calculate:
-        sum(months)
-        series(months)
+    select sum, series
+    from nfl_player.yards_by_month
 
 # ---------------------------------------------------------- projections --
 
 # An explicit flag rather than `home_score is set`: the language reads a
 # numeric nought as absent by design, and a filter on the score would drop
 # every game the home team lost by shutout from every page at once.
-filter nfl_game.finished where finished == true label "finished"
+filter nfl_game.finished where finished = true label "finished"
 filter nfl_game.playoff where game_type != "REG" label "postseason"
 
 # Presence, on a field that is genuinely sometimes absent: a season opener
@@ -903,8 +794,9 @@ filter nfl_team_game.rested where previous_kickoff is set label "not a season op
 # off the record; the margin, the verdict and the sentences are values
 # computed at the instant the page is asked for.
 projection nfl_game.scoreboard:
-    from nfl_game.finished
-    sort by age_days ascending
+    from nfl_game
+    where finished
+    order by age_days
     limit 40
 
     field:
@@ -945,7 +837,7 @@ projection nfl_game.scoreboard:
 # the row's own values at the instant of asking, so a game drops off this
 # page the moment its score lands -- no reindex, no stale bucket.
 projection nfl_game.upcoming:
-    sort by days_until ascending
+    order by days_until
     limit 25
 
     field:
@@ -974,8 +866,9 @@ projection nfl_game.upcoming:
 # recent first -- a population written as a set expression, so which
 # records get a row is itself part of the definition's version.
 projection nfl_game.postseason:
-    from nfl_game.finished & nfl_game.playoff
-    sort by age_days ascending
+    from nfl_game
+    where finished and playoff
+    order by age_days
 
     field:
         name = name as text
@@ -997,7 +890,7 @@ projection nfl_game.postseason:
 # computed. Losses are derived from the other three columns, so the row
 # cannot contradict itself.
 projection nfl_team.standings:
-    sort by rate descending
+    order by rate descending
 
     field:
         name = name as text
@@ -1027,7 +920,7 @@ projection nfl_team.standings:
 # actual snaps, side by side. The evidence route under any of these
 # numbers lists the plays themselves.
 projection nfl_team.offense:
-    sort by yards descending
+    order by yards descending
 
     field:
         name = name as text
@@ -1051,7 +944,7 @@ projection nfl_team.offense:
 # yet -- next year's teams, with nothing played -- sort past the end and
 # fall off the limit.
 projection nfl_team_season.best:
-    sort by rate descending
+    order by rate descending
     limit 60
 
     field:
@@ -1098,7 +991,7 @@ projection nfl_team_season.best:
 # many snaps -- the eras page, where the scoring climate drifts in plain
 # sight from 1999 to now.
 projection nfl_season.eras:
-    sort by year ascending
+    order by year
 
     field:
         name = name as text
@@ -1119,7 +1012,7 @@ projection nfl_season.eras:
 # The schedule's shape: one row per game number, points per team-game
 # across the whole era -- openers against December football.
 projection nfl_game_slot.pace:
-    sort by order ascending
+    order by order
 
     field:
         name = name as text
@@ -1133,7 +1026,7 @@ projection nfl_game_slot.pace:
 # Football by day of the week: Sunday's thousands of games against
 # Thursday's short weeks, same records, same definitions.
 projection nfl_weekday.slate:
-    sort by games descending
+    order by games descending
 
     field:
         name = name as text
@@ -1149,7 +1042,7 @@ projection nfl_weekday.slate:
 # A thrown touchdown credits the passer and the catcher alike -- that is
 # why the quarterbacks and the running backs share this page.
 projection nfl_player.leaders:
-    sort by tds descending
+    order by tds descending
     limit 25
 
     field:

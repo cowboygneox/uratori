@@ -15,18 +15,13 @@ review, and the engine computes exactly what is written -- nothing else
 computes anything:
 
 ```
-group shop_order.carried_by from courier_id
-filter shop_order.open where status != "delivered"
-
 # How many orders this courier is carrying right now.
 figure shop_courier.carrying:
     display "{value} orders in hand"
-
-    depends:
-        mine = shop_order.carried_by:{shop_courier} & shop_order.open
-
-    calculate:
-        count(mine)
+    select count(*)
+    from shop_order
+    where status != "delivered"
+    group by courier_id
 ```
 
 Those lines are the whole of what the number means: which records count as

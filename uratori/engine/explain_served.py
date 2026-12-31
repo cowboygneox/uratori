@@ -15,6 +15,7 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import replace
 from typing import Any, Literal
 
+from ..lang import written
 from ..lang.ast import (
     Arith,
     BucketAll,
@@ -189,7 +190,10 @@ class Served:
         steps = [
             Explained(
                 kind="figures",
-                code=f"{binding} = {source.name} in range",
+                code=(
+                    f"from {source.name} in range" if binding == source.name
+                    else f"{binding} = {source.name} in range"
+                ),
                 rule=f"{span}, {sample.buckets_covered} of {len(labels)} {grain}s held",
                 line=line,
                 value_column="value",
@@ -345,7 +349,7 @@ class Served:
                 members = members & inside
             steps.append(
                 Explained(
-                    kind="keep", code=f"scoped by {index}",
+                    kind="keep", code=f"scoped by {written.scope(index)}",
                     rule=await x._rule(x.library.indexes[index].spec, bucket, _stand_in("", {})),
                     line=None, record_kind=plan.kind, before=count, after=len(members),
                     kept=await x._listing(plan.kind, members, x._tested(x.library.indexes[index].spec)),
@@ -510,7 +514,7 @@ class Served:
             limit = f", limit {plan.limit}" if plan.limit is not None else ""
             steps.append(
                 Explained(
-                    kind="check", code=f"sort by {plan.sort.name} {plan.sort.direction}{limit}",
+                    kind="check", code=f"order by {plan.sort.name} {plan.sort.direction}{limit}",
                     line=plan.sort.line or None,
                     worked=_fmt(row.sort_key, row.units.get(plan.sort.name, "count")),
                     result=place,

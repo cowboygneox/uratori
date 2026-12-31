@@ -1085,6 +1085,7 @@ async def test_postgres_keeps_up_the_same_way(pg_pool: asyncpg.Pool[Any]) -> Non
 NEVER_STORED = {
     "DaysBetween": "reads the clock, and only a projection may",
     "Setting": "how a name is spelled before the checker says what it names",
+    "ByEverything": "a figure takes away from its `group by`; only a projection starts from all",
     "FigureRef": "a band's threshold, judged when served; the bands above have them",
 }
 """Parts of the language no stored figure can hold, and why."""

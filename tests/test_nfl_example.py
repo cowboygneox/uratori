@@ -988,28 +988,28 @@ def test_the_showcase_keeps_the_constructs_the_readme_promises() -> None:
         "many abbrs:",  # nesting as cardinality: every element
         "one venue:",  # and its other half: exactly one
         "through nfl_team.abbrs.abbr",  # the identity hop
-        "by day in nfl_team.timezone",  # calendar bucketing, off the subject
-        "by 15 minutes in nfl_team.timezone",  # the sub-day grain
+        "day(kickoff) in nfl_team.timezone",  # calendar bucketing, off the subject
+        "15 minutes(clock_time) in nfl_team.timezone",  # the sub-day grain
         "younger than 45 days",  # an age filter, against a written threshold
-        "= kickoff - previous_kickoff",  # a duration measure
-        "= moment kickoff",  # a moment measure
+        "list(kickoff - previous_kickoff)",  # a gap between two moments
+        "latest(kickoff)",  # a moment
         "opponent through nfl_team.abbrs.abbr",  # the second dimension
         "sum(nfl_team.wins_by_season)",  # a rollup: a split figure's parts, added up
         "nfl_team.points_scored - nfl_team.points_allowed",  # a figure named outright
         "band:",  # a figure's thresholds
-        "requires:",  # a reading's floor
-        "by hour in nfl_team.timezone",  # the hour grain, declared where grains live
-        "by month",  # the calendar trio's middle grain
-        "by quarter",  # and its coarse end
+        "requires at least 2 values",  # a reading's floor
+        "hour(clock_time) in nfl_team.timezone",  # the hour grain, declared where grains live
+        "month(kickoff)",  # the calendar trio's middle grain
+        "quarter(kickoff)",  # and its coarse end
         "band on mean:",  # a reading's band, over the statistic it judges
-        "from nfl_game.finished & nfl_game.playoff",  # a set-expression population
+        "where finished and playoff",  # which records become rows
         "omit when",  # the row-level gate
         "days from now to",  # the signed calendar span, forwards
         "days from played_on to now",  # and backwards
         "max(",  # the two-argument extreme
         "read:",  # stored figures bound per row
         "band of",  # the figure's own band word as a row binding
-        "median(",  # the distribution statistics
+        "select mean, median, worst",  # the distribution statistics
         "season as nfl_season",  # the era split a rollup adds up
         "summarise nfl_game.history over nfl_game.scoreboard",  # the one-row summary
     ):

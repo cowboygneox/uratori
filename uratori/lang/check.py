@@ -37,6 +37,7 @@ from .ast import (
     ByAge,
     ByCompare,
     ByComposite,
+    ByEverything,
     ByField,
     ByPredicate,
     ByPresence,
@@ -3873,7 +3874,7 @@ def _decl_word(spec: IndexBy) -> str:
     """
     if isinstance(spec, (ByField, ByComposite)):
         return "group"
-    if isinstance(spec, (ByPredicate, ByPresence, ByCompare, ByAge)):
+    if isinstance(spec, (ByPredicate, ByPresence, ByCompare, ByEverything, ByAge)):
         return "filter"
     assert_never(spec)
 
@@ -3885,6 +3886,8 @@ def _index_fields(spec: IndexBy) -> list[IndexField]:
         return list(spec.parts)
     if isinstance(spec, ByPredicate):
         return [IndexField(field=spec.field)]
+    if isinstance(spec, ByEverything):
+        return []
     if isinstance(spec, (ByPresence, ByCompare)):
         return [IndexField(field=spec.field)]
     if isinstance(spec, ByAge):
@@ -4145,6 +4148,8 @@ def _index_hash(idx: CompiledIndex) -> object:
         body = {"by": "predicate", "field": spec.field, "op": spec.op, "value": spec.value}
     elif isinstance(spec, ByPresence):
         body = {"by": "presence", "field": spec.field, "negated": spec.negated or None}
+    elif isinstance(spec, ByEverything):
+        body = {"by": "everything"}
     elif isinstance(spec, ByCompare):
         body = {"by": "compare", "field": spec.field, "op": spec.op, "value": spec.value}
     elif isinstance(spec, ByAge):

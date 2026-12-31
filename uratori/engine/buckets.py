@@ -14,7 +14,16 @@ from datetime import UTC, date, datetime, timedelta
 from datetime import time as dt_time
 from typing import Any, assert_never
 
-from ..lang.ast import ByAge, ByCompare, ByComposite, ByField, ByPredicate, ByPresence, IndexField
+from ..lang.ast import (
+    ByAge,
+    ByCompare,
+    ByComposite,
+    ByEverything,
+    ByField,
+    ByPredicate,
+    ByPresence,
+    IndexField,
+)
 from ..lang.plan import CompiledIndex, CompiledMeasure
 from ..windows import WindowSpec, _zone
 
@@ -684,6 +693,9 @@ def buckets_of(
     if isinstance(spec, ByPresence):
         present = _is_set(record, spec.field)
         return [""] if present != spec.negated else []
+
+    if isinstance(spec, ByEverything):
+        return [""]
 
     if isinstance(spec, ByCompare):
         number = read_number(record, spec.field)
