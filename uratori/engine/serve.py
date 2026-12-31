@@ -78,6 +78,7 @@ from .buckets import (
 )
 from .carry import CarryReachExceeded
 from .carry import materialise as _fill
+from .change import Moved
 from .engine import (  # the same hashes the pass records, shared deliberately
     _index_version,
     _versions_if_legacy_current,
@@ -835,28 +836,18 @@ async def serve_reading(
     all_labels = covering
 
     subjects: list[Subject] = []
+    added: list[Moved] = []
     if isinstance(state, Ok) and all_labels:
         if source.carried:
-            # **Lazy fill on first read.** A pass extends a carried figure to
-            # the bucket it ran in, so between passes the present bucket has
-            # no row -- and a screen asking for it would be told "never
-            # computed" about a value that has demonstrably been in force for
-            # months. A read that finds an unmaterialised bucket materialises
-            # it, through the same function the pass uses, and then serves it.
-            #
-            # Legal for exactly one reason: a carried row is deterministic and
-            # **time-invariant**. September's answer is the same answer for
-            # ever once September exists, so writing it during a read cannot
-            # make the store disagree with a pass. Nothing clock-*derived*
-            # could be stored from here -- only the question of whether a
-            # bucket exists yet is clock-dependent, and that is what the read
-            # is answering.
-            #
-            # Concurrent first-readers race benignly: both compute identical
-            # rows, and the insert-or-nothing write lets exactly one of them
-            # count as having created each.
+            # A pass extends a carried figure to the bucket it ran in, so
+            # between passes the present bucket has no row -- and a screen
+            # asking for it would be told "never computed" about a value that
+            # has demonstrably been in force for months. The missing buckets
+            # are worked out here by the same function the pass uses, shown,
+            # and **not stored**: a row filed by a read is one the next pass
+            # finds already there, so nothing that reads it is recalculated.
             try:
-                await _fill(
+                added = await _fill(
                     store,
                     source,
                     tenant,
@@ -881,11 +872,14 @@ async def serve_reading(
         )
         by_subject: dict[str, list[tuple[str, Value]]] = {}
         names: dict[str, str] = {}
-        for stored in rows:
-            base = subject_of(stored.subject)
-            label = stored.subject.split(SEPARATOR, 1)[1]
-            by_subject.setdefault(base, []).append((label, stored.value))
-            names.setdefault(base, stored.label)
+        ahead = [r for r in added if min(all_labels) <= (tail_of(r.subject) or "")]
+        shown = [(r.subject, r.value, r.label) for r in rows]
+        shown += [(r.subject, r.after, r.label) for r in ahead]
+        for key, value, name in shown:
+            base = subject_of(key)
+            label = key.split(SEPARATOR, 1)[1]
+            by_subject.setdefault(base, []).append((label, value))
+            names.setdefault(base, name)
 
         # The goals this reading's band compares against, over the identical
         # buckets. Fetched by the same range and reduced by the same statistic

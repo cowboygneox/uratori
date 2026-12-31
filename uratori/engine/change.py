@@ -92,8 +92,8 @@ class Outcome:
     trigger, recorded on the run log.
 
     Named rather than counted so "the pass ran and moved nothing" stays a
-    different finding from "the pass never reached this figure". A lazy fill
-    on a read is the other trigger and never appears here, which is the
+    different finding from "the pass never reached this figure". A read past
+    the last pass stores nothing and never appears here, which is the
     distinction the field exists to keep: ran-versus-never-ran must not be
     something a reader has to infer from whether a bucket happens to hold a
     value.

@@ -338,7 +338,8 @@ def create_app(
         except FactError as refusal:
             raise HTTPException(status_code=422, detail=str(refusal)) from refusal
         async with s.lock_for(tenant):
-            full = body.full or await db.deferred(s.pool, tenant)
+            owed = await db.deferred(s.pool, tenant)
+            full = body.full or owed
             # One transaction for the whole mutation: verification is the
             # first line of defence, but a value it missed (or a database
             # refusal it could not foresee) must fail the batch whole, not
@@ -360,14 +361,15 @@ def create_app(
                     written += len(changed)
                     if changed:
                         moved[kind] = changed
-                if moved or body.deletes:
-                    # Owed from the moment the facts are kept, in the same
-                    # transaction. A pass that dies after this -- the
-                    # database going away, a deploy, a caller hanging up --
-                    # leaves records no figure has heard of, and sending them
-                    # again finds nothing changed. With the debt standing,
-                    # whichever pass comes next recalculates everything.
-                    await db.mark_deferred(connection, tenant)
+                # Owed from the moment the facts are kept, in the same
+                # transaction. A pass that dies after this -- the database
+                # going away, a deploy, a caller hanging up -- leaves records
+                # no figure has heard of, and sending them again finds
+                # nothing changed. With the debt standing, whichever pass
+                # comes next recalculates everything. Owed by a batch that
+                # changed nothing too: its pass may be the day's first, and
+                # refile what has aged.
+                await db.mark_deferred(connection, tenant)
             if body.defer:
                 # The batch is landed and verified; the pass is the caller's
                 # to run. No results are re-served because nothing recomputed
@@ -378,7 +380,6 @@ def create_app(
                 # the import any way other than the documented full run
                 # would otherwise be served stale values as current, for
                 # ever, with nothing to see.
-                await db.mark_deferred(s.pool, tenant)
                 out = RunOut(
                     written=written,
                     deleted=sum(len(v) for v in body.deletes.values()),
@@ -402,6 +403,7 @@ def create_app(
                 deleted={k: list(v) for k, v in body.deletes.items()},
                 full=full,
                 serve=serve,
+                owed=owed,
             )
             # Settled after the pass actually ran: a debt cleared up front
             # would be forgiven, not paid, if the pass died.
@@ -425,10 +427,11 @@ def create_app(
         world, library = ready(s)
         facade = facade_for(s, world, library)
         async with s.lock_for(tenant):
-            full = body.full or await db.deferred(s.pool, tenant)
+            owed = await db.deferred(s.pool, tenant)
+            full = body.full or owed
             serve = body.serve or s.hub.wants_everything(tenant)
             await db.mark_deferred(s.pool, tenant)
-            report = await facade.run(tenant, full=full, serve=serve)
+            report = await facade.run(tenant, full=full, serve=serve, owed=owed)
             await db.clear_deferred(s.pool, tenant)
             out = run_out(
                 report,

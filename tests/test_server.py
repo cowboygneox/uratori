@@ -1944,3 +1944,55 @@ async def test_a_pass_that_dies_is_made_good_by_the_next_one(
     settled = await http.post("/tenants/t1/facts", json=second)
     assert settled.json()["changed"] == 0
     assert settled.json()["rebuilt"] == [], "the debt is paid once"
+
+
+async def test_a_pass_over_nothing_new_is_owed_too_if_it_dies(
+    server: Server, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from uratori.engine.engine import Engine
+
+    http = server.http
+    await _teach(http)
+    batch = {"writes": {"shop_courier": {"c1": {"name": "Aki"}}}}
+    assert (await http.post("/tenants/t1/facts", json=batch)).status_code == 200
+
+    async def dies(*_: object, **__: object) -> None:
+        raise ConnectionError("the database went away")
+
+    owed = "select count(*) from import_debt where tenant_id = 't1'"
+    pool = server.app.state.uratori.pool
+    assert await pool.fetchval(owed) == 0
+    with monkeypatch.context() as broken:
+        broken.setattr(Engine, "_recalculate", dies)
+        with pytest.raises(ConnectionError):
+            await http.post("/tenants/t1/facts", json=batch)
+    assert await pool.fetchval(owed) == 1
+    assert (await http.post("/tenants/t1/facts", json=batch)).status_code == 200
+    assert await pool.fetchval(owed) == 0
+
+
+@pytest.mark.parametrize("door", ["/tenants/t1/runs", "/ui/api/tenants/t1/runs"])
+async def test_a_run_that_dies_is_owed_and_the_next_pass_tells_everybody(
+    server: Server, monkeypatch: pytest.MonkeyPatch, door: str
+) -> None:
+    from uratori.engine.engine import Engine
+
+    http = server.http
+    await _teach(http)
+    batch = {"writes": {"shop_courier": {"c1": {"name": "Aki"}}}}
+    first = await http.post("/tenants/t1/facts", json=batch)
+    assert first.status_code == 200
+    quiet = await http.post("/tenants/t1/facts", json=batch)
+
+    async def dies(*_: object, **__: object) -> None:
+        raise ConnectionError("the database went away")
+
+    with monkeypatch.context() as broken:
+        broken.setattr(Engine, "run", dies)
+        with pytest.raises(ConnectionError):
+            await http.post(door, json={})
+    # It cannot know what the one before it moved, so it names every figure.
+    told = (await http.post("/tenants/t1/facts", json=batch)).json()["moved"]
+    figures = {row["figure"] for row in first.json()["shown"]}
+    assert figures and not figures & set(quiet.json()["moved"])
+    assert figures <= set(told)

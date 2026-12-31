@@ -40,6 +40,10 @@ from .evaluate import Parts, Readers, evaluate, same_value
 
 log = logging.getLogger("uratori.engine")
 
+ENGINE = 1
+"""Raised when a fix here means rows already stored may be wrong. Every figure
+is then recalculated once, by each tenant's next pass."""
+
 
 @dataclass
 class _Walk:
@@ -100,6 +104,16 @@ class Engine:
             return Outcome(changes=(), covered=frozenset(), reindexed=(), rebuilt=())
 
         pending = {plan.name for plan in await self._pending(tenant)}
+        # A definition that has gone takes its pointer with it. Kept, one put
+        # back unchanged would look computed, over facts it never saw.
+        declared = {
+            plan.name
+            for plans in (lib.figures, lib.readings, lib.projections, lib.summaries, lib.bundles)
+            for plan in plans
+        }
+        for name in await self._store.pointers(tenant):
+            if name.removeprefix("serve:") not in declared:
+                await self._store.drop_pointer(tenant, name)
 
         # A figure notices its indexes changed because their specs are hashed
         # into its version and the stale pointer forces a cold pass. An index
@@ -120,7 +134,8 @@ class Engine:
         # removed ones.
         built = await self._store.index_stamps(tenant)
         wanted = {
-            name: _index_stamp(idx, now) for name, idx in lib.indexes.items()
+            name: _index_stamp(idx, now, await self._zones_in(tenant, idx))
+            for name, idx in lib.indexes.items()
         }
         if not built:
             # The one-time upgrade window: no per-index stamps yet, but a
@@ -176,6 +191,7 @@ class Engine:
         # between a record's old buckets and its new ones is what says whose
         # numbers moved, and a rebuild leaves no old half to compare.
         touched: dict[str, set[str]] = {}
+        everybody: set[str] = set()
         kinds = set(written or {}) | set(deleted or {})
         refiled = {
             name for name, idx in lib.indexes.items()
@@ -183,27 +199,22 @@ class Engine:
         }
         held = await self._collected(tenant, refiled)
         if full:
-            await self._reindex(tenant, now_ms=now)
+            await self._reindex(tenant, wanted, now_ms=now)
             stale = set(lib.indexes)
         else:
             if written or deleted:
-                touched = await self._apply(
+                touched, everybody = await self._apply(
                     tenant, written or {}, deleted or {}, now_ms=now
                 )
             if stale:
-                await self._reindex(tenant, only=stale, now_ms=now)
+                await self._reindex(tenant, wanted, only=stale, now_ms=now)
 
         # A rebuilt grouping cannot say whose buckets moved, so everything
         # over it is recomputed outright, and everything over that: figures
         # are in dependency order, so one walk forward closes the set.
-        whole = {plan.name for plan in lib.figures} if full else set(pending)
+        whole = {plan.name for plan in lib.figures} if full else pending | everybody
         for plan in lib.figures:
             if set(plan.indexes) & stale or set(plan.reads) & whole:
-                whole.add(plan.name)
-            elif _shared_kinds(lib, plan) & kinds:
-                # It counts records that are not the subject's own, so one of
-                # them moving moves everybody, and nothing filed under anybody
-                # would say so.
                 whole.add(plan.name)
 
         # A definition put back to what it once was finds its old rows where it
@@ -233,7 +244,7 @@ class Engine:
 
         if pending or full:
             for plan in lib.figures:
-                await self._store.set_pointer(tenant, plan.name, _pointer_for(plan))
+                await self._store.set_pointer(tenant, plan.name, self._pointer_for(plan))
 
         # `covered` is what the host re-dates evidence on, so it must name
         # the kinds this pass *read*, not the kinds the batch happened to
@@ -266,7 +277,7 @@ class Engine:
         out: list[FigurePlan] = []
         for plan in self._library.figures:
             pointer = held.get(plan.name)
-            wanted = _pointer_for(plan)
+            wanted = self._pointer_for(plan)
             if (
                 pointer is None
                 or pointer.version != wanted.version
@@ -274,6 +285,30 @@ class Engine:
             ):
                 out.append(plan)
         return out
+
+    def _pointer_for(self, plan: FigurePlan) -> Any:
+        """What a figure's stored rows were computed under.
+
+        The definition's version, and beside it the two things that shape a
+        row and are not in one: which field its subjects are named by, and
+        `ENGINE`, so that rows an older engine left wrong are worked out again
+        by the first pass of a newer one rather than whenever they next move.
+        """
+        from ..store import Pointer
+
+        named_by = self._schema.name_fields.get(plan.scope) or ""
+        return Pointer(version=plan.version, settings_fingerprint=f"{ENGINE}:{named_by}")
+
+    async def _zones_in(self, tenant: str, index: CompiledIndex) -> set[str]:
+        """The calendars a grouping that moves with the clock is cut in."""
+        if not _clipped(index):
+            return set()
+        zones: set[str] = set()
+        for part in _parts_of(index):
+            if part.zone is not None and part.zone.named is not None:
+                zones.add(part.zone.named)
+            zones |= set((await subject_zones(self._facts, tenant, part.zone)).values())
+        return zones
 
     # ------------------------------------------------------------ indexing --
 
@@ -361,6 +396,7 @@ class Engine:
     async def _reindex(
         self,
         tenant: str,
+        stamps: Mapping[str, Any],
         only: set[str] | None = None,
         *,
         now_ms: float,
@@ -379,9 +415,7 @@ class Engine:
             # Recorded per grouping, after ITS rebuild ran: a pass that dies
             # mid-way leaves exactly the unbuilt ones stale, and the next
             # pass pays exactly the remaining debt.
-            await self._store.set_index_stamp(
-                tenant, index.name, _index_stamp(index, now_ms)
-            )
+            await self._store.set_index_stamp(tenant, index.name, stamps[index.name])
 
     # -------------------------------------------------------- incremental --
 
@@ -392,11 +426,13 @@ class Engine:
         deleted: Mapping[str, Sequence[str]],
         *,
         now_ms: float,
-    ) -> dict[str, set[str]]:
+    ) -> tuple[dict[str, set[str]], set[str]]:
         """File what was written, and say which subjects of which figures it
-        could have moved."""
+        could have moved, and which figures it could have moved for everybody."""
         resolve, owners, calendars = await self._resolver(tenant)
         touched: dict[str, set[str]] = {}
+        everybody: set[str] = set()
+        shared = [plan for plan in self._library.figures if _shared(plan)]
 
         def touch(subject: str, figure: str) -> None:
             touched.setdefault(figure, set()).add(subject)
@@ -407,6 +443,8 @@ class Engine:
         for kind, keys in deleted.items():
             for index in self._indexes_over(kind):
                 for key in keys:
+                    if await self._store.buckets_holding(tenant, index.name, key):
+                        everybody |= {p.name for p in shared if index.name in p.indexes}
                     await self._mark(tenant, touch, index, key, buckets=None)
                     await self._store.remove_member(tenant, index.name, key)
 
@@ -436,6 +474,8 @@ class Engine:
                         set(before[change.member]) | set(change.added) | set(change.removed)
                     )
                     await self._mark(tenant, touch, index, change.member, buckets=moved)
+                    if change.added or change.removed:
+                        everybody |= {p.name for p in shared if index.name in p.indexes}
 
             # **A written record can change a figure's value while moving no
             # bucket**, because a measure -- or a declared-field read --
@@ -478,8 +518,17 @@ class Engine:
                             tenant, plan.scope_index, key
                         ):
                             touch(bucket, plan.name)
+                if kind in members and plan in shared and plan.name not in everybody:
+                    # It reads records that are not the subject's own, so one
+                    # of them moving moves everybody, and nothing filed under
+                    # anybody says so. One in none of its sets moves nobody.
+                    for name in plan.indexes:
+                        for key in keys:
+                            if await self._store.buckets_holding(tenant, name, key):
+                                everybody.add(plan.name)
+                                break
 
-        return touched
+        return touched, everybody
 
     async def _mark(
         self,
@@ -579,6 +628,11 @@ class Engine:
                 for subject in sorted(gone):
                     moves += await self._drop(tenant, plan, subject)
                 todo = want if whole else (touched & want) | (want - have)
+                if _spreads(plan) and not whole:
+                    # Each bucket holds the whole divided by how many there
+                    # are, so one coming or going moves all the others.
+                    bases = {subject_of(s) for s in touched | (want ^ have)}
+                    todo = {s for s in want if subject_of(s) in bases}
                 if todo:
                     # One reader context per figure per pass, not per subject.
                     # Per-subject rebuilding is the quadratic shape that
@@ -710,7 +764,15 @@ class Engine:
         return moved
 
     async def _roster(self, tenant: str, kind: str) -> set[str]:
-        return {row.key for row in await self._facts.of_kind(tenant, kind)}
+        """Everybody of a kind who can be answered for. A key holding the
+        separator is refused at the door (`verify_writes`); one a host let in
+        some other way is nobody here, rather than a second name for whoever
+        its first half spells."""
+        keys = {row.key for row in await self._facts.of_kind(tenant, kind)}
+        refused = {key for key in keys if SEPARATOR in key}
+        if refused:
+            log.warning("%s: no figures for %d keys containing %r", kind, len(refused), SEPARATOR)
+        return keys - refused
 
     async def _reader_keys(
         self,
@@ -775,6 +837,8 @@ class Engine:
         held: dict[str, tuple[dict[str, list[str]], dict[str, list[str]]]],
     ) -> list[str]:
         """The readers of a figure at their own subject, or a part of it."""
+        if reader.across is not None and reader.across == writer.across:
+            return [subject]
         if reader.grain is None:
             return [subject_of(subject)]
         if writer.grain is not None and reader.scope == writer.scope:
@@ -883,8 +947,8 @@ class Engine:
             # that connection has been deleted -- so without the gate a departed
             # source keeps its column on the board until every record that ever
             # named it ages out.
-            alive = {row.key for row in await self._facts.of_kind(tenant, plan.scope)}
-            dimension = {row.key for row in await self._facts.of_kind(tenant, plan.across)}
+            alive = await self._roster(tenant, plan.scope)
+            dimension = await self._roster(tenant, plan.across)
             out: list[str] = []
             pairs = set(await self._store.bucket_keys(tenant, plan.scope_index))
             pairs |= set(await self._store.subjects(tenant, plan.name, plan.version))
@@ -1193,6 +1257,12 @@ def _field_kinds(plan: FigurePlan) -> tuple[set[str], set[str]]:
     )
 
 
+def _spreads(plan: FigurePlan) -> bool:
+    from ..lang.ast import Spread
+
+    return any(isinstance(e, Spread) for e in _leaves(plan))
+
+
 def _totalled(plan: FigurePlan) -> set[str]:
     """The figures it adds up over a set, each read at the set's members."""
     from ..lang.ast import FigureTotal
@@ -1230,18 +1300,6 @@ def _shared(plan: FigurePlan) -> bool:
 
     read = {getattr(e, "set", None) for e in _leaves(plan)}
     return any(not own(expr) for name, expr in plan.sets.items() if name in read)
-
-
-def _shared_kinds(lib: Library, plan: FigurePlan) -> set[str]:
-    """The kinds whose every write moves everybody this figure is about."""
-    if not _shared(plan):
-        return set()
-    _, members = _field_kinds(plan)
-    return (
-        members
-        | {lib.indexes[name].kind for name in plan.indexes}
-        | {lib.measures[name].kind for name in plan.measures}
-    )
 
 
 def _name_of(record: Mapping[str, Any], field: str, key: str) -> str:
@@ -1317,7 +1375,7 @@ def _clipped(index: CompiledIndex) -> bool:
     return False
 
 
-def _index_stamp(index: CompiledIndex, now_ms: float) -> Any:
+def _index_stamp(index: CompiledIndex, now_ms: float, zones: set[str]) -> Any:
     """What a grouping's buckets are built under.
 
     A figure pointer's two-part discipline, applied to membership: the spec
@@ -1341,22 +1399,20 @@ def _index_stamp(index: CompiledIndex, now_ms: float) -> Any:
     instant would rebuild and recompute on every pass for ever. Stamping the
     hour would do it twenty-four times a day to move a bar a week wide.
 
-    **UTC rather than the subject's calendar**, which is the honest compromise
-    here: a span's labels are cut in each subject's own zone, so there is no one
-    calendar whose midnight this could use. The stamp decides only *when* the
-    rebuild happens; the rebuild itself passes its instant down and every
-    subject's clip is computed in their own zone. So a board ahead of UTC keeps
-    a period it has left for up to a day -- bounded, and against a chart whose
-    narrowest column is a day it is the smallest unit that does not pay a
-    recompute for nothing.
+    **The day in every calendar the grouping is cut in**, so a board ahead of
+    UTC turns its week when its own Monday comes. Named one by one rather than
+    as a set of days, which two zones can pass between without it changing.
     """
     from ..store import Pointer
     from .buckets import day_in
 
-    return Pointer(
-        version=_index_version(index),
-        settings_fingerprint=day_in(now_ms, None) if _clipped(index) else "",
-    )
+    if not _clipped(index):
+        days = ""
+    elif not zones:
+        days = day_in(now_ms, None)
+    else:
+        days = ",".join(f"{zone}={day_in(now_ms, zone)}" for zone in sorted(zones))
+    return Pointer(version=_index_version(index), settings_fingerprint=days)
 
 
 def _versions_if_legacy_current(legacy: str | None, library: Library) -> dict[str, str] | None:
@@ -1383,18 +1439,6 @@ def _index_set_version(library: Library) -> str:
     from ..lang.hash import version_of
 
     return version_of([[name, _index_hash(idx)] for name, idx in sorted(library.indexes.items())])
-
-
-def _pointer_for(plan: FigurePlan) -> Any:
-    """What a figure's stored values were computed under.
-
-    The version alone. The fingerprint beside it covered the dials the
-    calculation named, and a definition names none: what a stored value now
-    depends on is facts, and a fact moving is a change the stream carries.
-    """
-    from ..store import Pointer
-
-    return Pointer(version=plan.version, settings_fingerprint="")
 
 
 def _now_ms() -> float:

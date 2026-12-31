@@ -311,10 +311,11 @@ async def materialise(
     what changed and nothing else. A pass in which nothing moved writes
     nothing and says nothing.
 
-    **A read only ever adds the buckets time has added.** It holds no lock
-    and tells nobody what it did, so a row it corrected or retired while a
-    pass was running would be a movement the pass then finds already made and
-    never reports. Those are a pass's to make.
+    **A read writes nothing.** It is handed the buckets time has added since
+    the last pass, to show beside the stored ones, and they are not stored
+    until a pass does it. A row a read had filed would be a movement the pass
+    then finds already made: it would report nothing, and recalculate nothing
+    that reads it.
     """
     from .buckets import SEPARATOR, compose
 
@@ -376,9 +377,6 @@ async def materialise(
                 continue
             anchors.append(Anchor(label=label, value=row.value, members=row.members))
             anchor_rows[label] = row
-        if not anchors:
-            continue
-
         # This subject's own calendar. A carried sequence is a run of
         # consecutive buckets, and which buckets are consecutive is a question
         # only a calendar answers -- so the one that cut the anchors has to be
@@ -395,8 +393,10 @@ async def materialise(
 
             return resolve_span(_at, _zone, WindowSpec(first=1, last=n), rule)
 
+        sequence: list[str] = []
         try:
-            sequence = sequence_to_present(anchors[0].label, labels_back, cap=cap)
+            if anchors:
+                sequence = sequence_to_present(anchors[0].label, labels_back, cap=cap)
         except CarryReachExceeded as refused:
             # **Contained to the subject that caused it.** The ceiling is a
             # fact about one subject's data -- one site whose first change is
@@ -405,8 +405,10 @@ async def materialise(
             # away: they stayed on the board, reported in no change stream,
             # and the next pass found them equal and said nothing either, so
             # they were never announced at all.
+            #
+            # Carrying nothing, rather than leaving whatever is here: those
+            # rows were carried from where the change used to be.
             log.warning("%s, subject %s: %s", plan.name, base, refused)
-            continue
 
         wanted = carried_rows(anchors, sequence)
 
@@ -418,9 +420,6 @@ async def materialise(
         # carried row to write over the top. Both are indistinguishable from
         # real rows, because they *were* real until somebody corrected the
         # date.
-        #
-        # A pass's to do and never a read's, so two readers on two clocks
-        # cannot spend for ever undoing each other.
         keep = {row.label for row in wanted} | set(anchor_labels)
         for subject in () if reading else rows_by_base.get(base, ()):
             _, sep, label = subject.partition(SEPARATOR)
@@ -437,25 +436,12 @@ async def materialise(
             before = held.get(subject)
             label = anchor_rows[row.anchor].label
             if before is None:
-                # **Insert-or-nothing.** Two readers racing on the same
-                # unmaterialised bucket both compute it, benignly -- the rows
-                # are identical because this function is the only thing that
-                # makes them -- but only the one that actually inserted may
-                # report a movement.
-                inserted = await store.save_if_absent(
-                    tenant, plan.name, plan.version, subject, row.value, row.members, label
-                )
-                if inserted:
-                    moved.append(Moved(subject, None, row.value, label, stands=True))
-                    continue
-                if reading:
-                    continue
-                # Somebody read the figure between this pass looking and
-                # writing, and filled the bucket from what was stored then.
-                # The pass knows better.
-                before = await store.value(tenant, plan.name, plan.version, subject)
-                if before is None:
-                    continue
+                moved.append(Moved(subject, None, row.value, label, stands=True))
+                if not reading:
+                    await store.save(
+                        tenant, plan.name, plan.version, subject, row.value, row.members, label
+                    )
+                continue
             if reading or (
                 before.value == row.value
                 and before.members == row.members

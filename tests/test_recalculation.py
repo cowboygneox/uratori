@@ -15,8 +15,9 @@ from __future__ import annotations
 
 import os
 import random
+import re
 import uuid
-from collections.abc import Callable, Mapping
+from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import fields, is_dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Any, get_args
@@ -70,6 +71,7 @@ fact touch:
     name ref
     ref as text
     order as text
+    value as number
     at as moment
 
 # The inspection of an order, under the order's own key.
@@ -104,6 +106,9 @@ group order.under from parent
 group order.own_weeks from (ref, placed until due by week)
 group touch.by_week from (order, at by week)
 group touch.by_order from order
+group touch.by_month from (order, at by month)
+group order.months from (courier, placed until due by month)
+group order.days_left from (courier, placed until due by day excluding days gone in "Asia/Tokyo")
 filter order.recent where placed younger than 30 days
 filter order.lapsed where placed older than score
 measure order.taken = due - placed
@@ -205,6 +210,66 @@ figure courier.everyones_handled:
         either = order.by_courier:{courier} | order.scored
     calculate:
         sum(order.handled over either)
+
+# What the orders weigh, shared across every week there are orders in: one
+# order lasting longer thins every week's share.
+figure courier.weekly_budget bucketed:
+    display "x"
+    depends:
+        mine = order.weeks:{courier}
+    calculate:
+        spread(courier.weight over mine)
+
+# A pair that reads the courier's own record, and a pair that reads that one.
+figure courier.room_there across depot:
+    display "x"
+    unit count
+    depends:
+        mine = order.by_depot:{courier}
+    calculate:
+        courier.limit - count(mine)
+
+# See above.
+figure courier.room_there_twice across depot:
+    display "x"
+    unit count
+    depends:
+        mine = order.by_depot:{courier}
+    calculate:
+        courier.room_there + count(mine)
+
+# A list carried forward, whose months can be emptied without leaving.
+figure courier.times bucketed:
+    display "x"
+    depends:
+        mine = order.by_month:{courier}
+    calculate:
+        list(order.taken over mine) carried forward
+
+# A carried value, added up by somebody else: a month beginning moves both.
+figure order.goal bucketed:
+    display "x"
+    unit count
+    depends:
+        mine = touch.by_month:{order}
+    calculate:
+        latest(touch.value over mine) carried forward
+
+# See above.
+figure courier.goals bucketed:
+    display "x"
+    depends:
+        mine = order.months:{courier}
+    calculate:
+        sum(order.goal over mine)
+
+# Days still to come, by a calendar that is not UTC.
+figure courier.days_left bucketed:
+    display "x"
+    depends:
+        mine = order.days_left:{courier}
+    calculate:
+        count(mine)
 
 # Every way one number can be held against another.
 figure courier.against_limit:
@@ -548,6 +613,14 @@ reading courier.history(range):
     calculate:
         series(t)
 
+# The goal, month by month.
+reading order.goal_trend(range):
+    display "x"
+    depends:
+        t = order.goal in range
+    calculate:
+        series(t)
+
 # One row per order.
 projection order.item:
     from order.open - order.scored
@@ -604,7 +677,7 @@ def source(*, through: bool) -> str:
 
 
 KEYS = {
-    "courier": ["c0", "c1", "c2", "c3"],
+    "courier": ["c0", "c1", "c2", "c3", "c1@x"],
     "order": [f"o{n}" for n in range(14)],
     "inspection": [f"o{n}" for n in range(14)],
     "touch": [f"t{n}" for n in range(24)],
@@ -633,6 +706,7 @@ def record(kind: str, key: str, r: random.Random) -> dict[str, Any]:
         return {
             "ref": key,
             "order": r.choice(KEYS["order"]),
+            "value": r.choice([None, 0, 1, 7]),
             "at": r.choice([instant(r).isoformat(), instant(r).isoformat(), None]),
         }
     if kind == "inspection":
@@ -641,7 +715,7 @@ def record(kind: str, key: str, r: random.Random) -> dict[str, Any]:
     placed, due = start.isoformat(), (start + timedelta(days=r.choice([0, 3, 12, 40]))).isoformat()
     return {
         "ref": key,
-        "courier": r.choice(["c0", "c1", "c2", None]),
+        "courier": r.choice(["c0", "c1", "c2", "c0", "c1", "c2", "c1@x", None]),
         "depot": r.choice(["d0", "d1", None]),
         "parent": r.choice(["o0", "o1", "o2", None]),
         "status": r.choice(["done", "open", "", None]),
@@ -757,7 +831,7 @@ async def check(
     steps: int,
     *,
     screens: bool,
-    meanwhile: Callable[[World], None] = lambda world: None,
+    meanwhile: Callable[[World], Awaitable[None]] | None = None,
 ) -> None:
     """Edit, update only what was written, and hold the result to four things.
 
@@ -766,7 +840,8 @@ async def check(
     await world.engine.execute(world.tenant, full=True, at_ms=world.now)
     shown = await world.screens() if screens else {}
     for _ in range(steps):
-        meanwhile(world)
+        if meanwhile is not None:
+            await meanwhile(world)
         before = await world.stored()
         written, gone, edits = world.edit()
         report = await world.engine.run(
@@ -775,17 +850,20 @@ async def check(
         after = await world.stored()
 
         # One: from nothing, the same answers and the same filing. A pair
-        # keeps its nought once it has ever appeared, which a new store
-        # cannot know, so an empty pair is the one thing left out.
+        # keeps its row once it has ever appeared, which a new store cannot
+        # know, so a pair no record is filed under any more is the one thing
+        # left out. (Its value is still held to the fourth thing below.)
         new = MemoryEngineStore()
         await world.over(new).execute(world.tenant, full=True, at_ms=world.now)
-
+        fresh = await world.stored(new)
+        filed = {
+            (plan.name, key)
+            for plan in world.library.figures
+            if plan.across is not None and plan.scope_index is not None
+            for key in await new.bucket_keys(world.tenant, plan.scope_index)
+        }
         pairs = {plan.name for plan in world.library.figures if plan.across is not None}
-
-        updated, fresh = (
-            {k: v for k, v in rows.items() if not (k[0] in pairs and v[:2] == (0.0, ()))}
-            for rows in (after, await world.stored(new))
-        )
+        updated = {k: v for k, v in after.items() if k[0] not in pairs or k in filed}
         wrong = differing(updated, fresh)
         wrong = {k: v for k, v in wrong.items() if not _only_empty_parts(world.library, k, v)}
         assert not wrong, f"{edits}: (updated, from nothing) {wrong}"
@@ -813,7 +891,7 @@ async def check(
         # Three: every screen whose answer changed is told to ask again.
         if screens:
             now = await world.screens()
-            untold = differing(shown, now).keys() - report.moved
+            untold = (differing(shown, now).keys() & now.keys()) - report.moved
             assert not untold, f"{edits}: changed without being sent {untold}"
             shown = now
 
@@ -889,6 +967,11 @@ REWORDINGS = [
 
 def reworded(r: random.Random, *, through: bool) -> Library:
     text = source(through=through)
+    for name in ("courier.against_limit", "courier.others", "courier.typical"):
+        if r.random() < 0.3:
+            # Taken out, and by a later deploy put back as it was.
+            text, found = re.subn(rf"(# .*\n)+figure {name}\b[^#]*", "", text)
+            assert found == 1, name
     for was, now in REWORDINGS:
         assert was in text, was
         if r.random() < 0.3:
@@ -903,7 +986,7 @@ async def test_facts_that_arrive_with_new_definitions_reach_the_old_ones_too(
     """The first facts after a deploy used to reach the figures the deploy
     changed and none of the others."""
 
-    def deploy(world: World) -> None:
+    async def deploy(world: World) -> None:
         if world.r.random() < 0.5:
             world.learn(reworded(world.r, through=through))
 
@@ -913,16 +996,65 @@ async def test_facts_that_arrive_with_new_definitions_reach_the_old_ones_too(
 
 
 @pytest.mark.parametrize("through", [True, False], ids=["joined", "plain"])
-async def test_an_edit_is_right_whenever_the_pass_runs(through: bool) -> None:
+async def test_an_edit_is_right_whenever_the_pass_runs(
+    through: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """Hours, days or a month after the one before: carried buckets to add,
-    weeks that have left, orders that have aged."""
+    weeks that have left, orders that have aged. Somebody reads the board
+    first, now and then, which must make no difference."""
 
-    def wait(world: World) -> None:
+    async def wait(world: World) -> None:
         world.now += world.r.choice([0, 1 / 24, 1, 8, 31]) * 86_400_000
+        monkeypatch.setattr(serve, "now_ms", lambda: world.now)
+        if world.r.random() < 0.5:
+            for reading in world.library.readings:
+                await world.engine.answer(world.tenant, reading.name)
 
     library = compile_source(source(through=through), WORLD)
     for seed in range(ROUNDS):
         await check(World(library, 6000 + seed), STEPS, screens=False, meanwhile=wait)
+
+
+@pytest.mark.parametrize("through", [True, False], ids=["joined", "plain"])
+async def test_a_pass_that_dies_anywhere_is_made_good_and_told(through: bool) -> None:
+    """The next pass finds some rows already right, and screens that never
+    heard about them."""
+    library = compile_source(source(through=through), WORLD)
+    died = 0
+    for seed in range(ROUNDS):
+        world = World(library, 8000 + seed)
+        await world.engine.run(world.tenant, full=True, at_ms=NOW, serve=False)
+        for _ in range(STEPS // 2):
+            shown = await world.screens()
+            written, gone, edits = world.edit()
+            save, left = world.store.save, world.r.randrange(12)
+
+            async def dies(*args: Any, save: Any = save) -> None:
+                nonlocal left
+                left -= 1
+                if left < 0:
+                    raise ConnectionError("the database went away")
+                await save(*args)
+
+            world.store.save = dies  # type: ignore[method-assign]
+            try:
+                await world.engine.run(
+                    world.tenant, written=written, deleted=gone, at_ms=NOW, serve=False
+                )
+            except ConnectionError:
+                died += 1
+            else:
+                world.store.save = save  # type: ignore[method-assign]
+                continue
+            world.store.save = save  # type: ignore[method-assign]
+            report = await world.engine.run(
+                world.tenant, written={}, at_ms=NOW, serve=False, owed=True
+            )
+            untold = differing(shown, await world.screens()).keys() - report.moved
+            assert not untold, f"{edits}: changed without being sent {untold}"
+            again = await world.engine.execute(world.tenant, full=True, at_ms=NOW)
+            assert not again.changes, edits
+    assert died > ROUNDS
 
 
 async def test_postgres_keeps_up_the_same_way(pg_pool: asyncpg.Pool[Any]) -> None:
@@ -1020,6 +1152,68 @@ async def test_every_pass_in_a_day_draws_an_age_filters_line_in_one_place() -> N
         )
         old.append(await board.store.members("t", "order.old", ""))
     assert old == [frozenset(), frozenset(), frozenset({"o1"})]
+
+
+async def test_a_change_dated_out_of_reach_leaves_nothing_carried_behind() -> None:
+    board = Board()
+    await board.write("courier", "c1", name="Aki")
+    august = "2026-08-05T09:00:00+00:00"
+    await board.write("order", "o1", ref="A", courier="c1", weight=2, placed=august)
+    assert "c1@2026-09" in board.value("courier.monthly")
+    await board.write("order", "o1", ref="A", courier="c1", weight=2, placed="1601-08-05T09:00:00Z")
+    assert "c1@2026-09" not in board.value("courier.monthly")
+
+
+async def test_rows_an_older_engine_left_wrong_are_put_right_by_the_next_pass() -> None:
+    from uratori.store import Pointer
+
+    board = Board()
+    await board.write("courier", "c1", name="Aki", limit=3)
+    plan = board.library.figure("courier.room")
+    assert plan is not None
+    await board.store.save("t", plan.name, plan.version, "c1", 99.0, (), "Aki")
+    await board.store.set_pointer("t", plan.name, Pointer(plan.version, ""))
+    await board.write("depot", "d1", name="North")
+    assert board.value("courier.room") == {"c1": 3.0}
+
+
+async def test_an_edit_nothing_counts_does_not_recalculate_everybody() -> None:
+    """A share of everybody's orders moves for everybody when one opens. It
+    has nothing to do with an order's reference."""
+    board = Board()
+    for n in range(3):
+        await board.write("courier", f"c{n}", name="Aki")
+    body = {"courier": "c1", "status": "open", "weight": 2}
+    await board.write("order", "o1", ref="A", **body)
+    board.facts.put("t", "order", "o1", {"ref": "B", **body})
+    quiet = await board.engine.execute("t", written={"order": ["o1"]}, at_ms=NOW)
+    assert "courier.share" not in quiet.rebuilt
+    board.facts.put("t", "order", "o1", {"ref": "B", **body, "status": "done"})
+    loud = await board.engine.execute("t", written={"order": ["o1"]}, at_ms=NOW)
+    assert "courier.share" in loud.rebuilt
+    # Finished and nobody's: `others` weighs open orders, and this is in no
+    # set of its, whatever it weighs.
+    board.facts.put("t", "order", "o2", {"ref": "C", "status": "done", "weight": 1})
+    await board.engine.execute("t", written={"order": ["o2"]}, at_ms=NOW)
+    board.facts.put("t", "order", "o2", {"ref": "C", "status": "done", "weight": 9})
+    unheld = await board.engine.execute("t", written={"order": ["o2"]}, at_ms=NOW)
+    assert "courier.others" not in unheld.rebuilt
+
+
+async def test_a_day_is_over_when_it_is_over_where_the_orders_are() -> None:
+    """Midnight in Tokyo is mid-afternoon in UTC. Two alike orders, and only
+    one of them written after it."""
+    board = Board()
+    ten = datetime(2026, 8, 20, 10, tzinfo=UTC).timestamp() * 1000
+    span = {"courier": "c1", "placed": "2026-08-19T00:00:00Z", "due": "2026-08-21T23:00:00Z"}
+    board.facts.put("t", "courier", "c1", {"name": "Aki"})
+    for key in ("o1", "o2"):
+        board.facts.put("t", "order", key, {"ref": key, **span})
+    await board.engine.execute("t", full=True, at_ms=ten)
+    assert "c1@2026-08-20" in board.value("courier.days_left")
+    board.facts.put("t", "order", "o2", {"ref": "again", **span})
+    await board.engine.execute("t", written={"order": ["o2"]}, at_ms=ten + 6 * 3_600_000)
+    assert board.value("courier.days_left") == {"c1@2026-08-21": 2.0, "c1@2026-08-22": 2.0}
 
 
 async def test_nobody_is_answered_for_before_their_record_arrives() -> None:

@@ -730,7 +730,11 @@ def buckets_of(
                 # a pair key with a hole in it is not a pair.
                 return []
             combos = grown
-        return [compose(c) for c in combos]
+        # Nobody can be called something with the separator in it, so a record
+        # naming somebody who is belongs to nobody, like any other name that
+        # matches no record. Raising here stopped the whole pass, and every
+        # pass after it, over one value in one field.
+        return [compose(c) for c in combos if not any(SEPARATOR in part for part in c)]
 
     assert_never(spec)
 

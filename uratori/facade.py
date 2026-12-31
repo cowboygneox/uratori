@@ -169,10 +169,6 @@ class Uratori:
         depend on the caller remembering:
 
         **A pass that observed a deletion runs full, whatever shape it had.**
-        The warm path honours `deleted`, but the cold branch -- the ordinary
-        state between a deploy or a settings save and the next sync -- never
-        reads it, so a stale pointer would drop the list on the floor and the
-        deleted record keeps its index memberships until the next full pass.
         Full is correct in every branch by construction, and a full recompute
         is a fair price on the rare pass that reports something gone.
 
@@ -241,6 +237,7 @@ class Uratori:
         at_ms: float | None = None,
         trailing: Sequence[int | str | WindowSpec] = DEFAULT_TRAILING,
         serve: bool = True,
+        owed: bool = False,
     ) -> RunReport:
         """A pass, its re-served answers, and delivery, in that order.
 
@@ -255,11 +252,18 @@ class Uratori:
         evaluate exactly that, by name, at each watcher's own arguments. The
         stamps still settle, because the movement *was* reported; leaving them
         would re-report the same dial move on every pass for ever.
+
+        `owed` says an earlier pass may not have finished. It may have moved
+        rows and died before telling anybody, and this one finds them already
+        right, so what it moved itself is not the whole of what is new to a
+        screen: it runs full, and names everything.
         """
         outcome = await self.execute(
-            tenant, written=written, deleted=deleted, full=full, at_ms=at_ms
+            tenant, written=written, deleted=deleted, full=full or owed, at_ms=at_ms
         )
-        touched = set(outcome.touched)
+        lib = self._library
+        full = full or owed
+        touched = {plan.name for plan in lib.figures} if owed else set(outcome.touched)
         # A pass through the facts door (or `full`, or deleting) is the
         # host's sync moment: every projection re-serves on it, clock
         # refresh included -- and `is not None`, not truthiness, because a
@@ -275,6 +279,8 @@ class Uratori:
         refreshed = self._refreshed(stamps, held) | self._reworded(
             frozenset(written or ()) | frozenset(deleted or ())
         )
+        if owed:
+            refreshed |= {r.name for r in lib.readings} | {b.name for b in lib.bundles}
         projections = (
             None if sync else self._reached(outcome.reindexed, touched, stamps, held)
         )
