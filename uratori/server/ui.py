@@ -48,6 +48,7 @@ from ..engine.project import format_value
 from ..engine.serve import _citing_spaces, _label_of, serve_figure
 from ..engine.serve import availability as figure_availability
 from ..facade import DEFAULT_TRAILING
+from ..lang import written
 from ..lang.ast import ByAge, ByComposite, ByField, IndexBy, IndexField
 from ..lang.lex import DefinitionError, lex
 from ..lang.plan import (
@@ -2222,6 +2223,8 @@ def _declarations(library: Library, schema: Schema) -> list[DeclarationOut]:
         )
 
     for name, index in library.indexes.items():
+        if written.declared(name) is None:
+            continue
         edges = [Dependency(type="fact", name=index.kind)]
         if index.id_space != index.kind:
             # `keyed as`: the members are another kind's ids, so that kind is
@@ -2237,11 +2240,13 @@ def _declarations(library: Library, schema: Schema) -> list[DeclarationOut]:
                 source=declaration_source(library, name),
                 fact_kind=index.kind,
                 grain=_spec_grain(index.spec),
-                rests_on=_dedup(edges),
+                rests_on=_dedup(_as_written(library, edges)),
             )
         )
 
     for name, measure in library.measures.items():
+        if written.declared(name) is None:
+            continue
         out.append(
             DeclarationOut(
                 name=name,
@@ -2285,7 +2290,7 @@ def _declarations(library: Library, schema: Schema) -> list[DeclarationOut]:
                 source=declaration_source(library, figure.name),
                 unit=figure.unit,
                 grain=figure.grain,
-                rests_on=_dedup(edges),
+                rests_on=_dedup(_as_written(library, edges)),
             )
         )
 
@@ -2316,7 +2321,7 @@ def _declarations(library: Library, schema: Schema) -> list[DeclarationOut]:
                     if (source_figure := _find_figure(library, reading.source)) is not None
                     else None
                 ),
-                rests_on=_dedup(edges),
+                rests_on=_dedup(_as_written(library, edges)),
             )
         )
 
@@ -2334,7 +2339,7 @@ def _declarations(library: Library, schema: Schema) -> list[DeclarationOut]:
                 doc=projection.doc,
                 source=declaration_source(library, projection.name),
                 fact_kind=projection.kind,
-                rests_on=_dedup(edges),
+                rests_on=_dedup(_as_written(library, edges)),
             )
         )
 
@@ -2347,7 +2352,7 @@ def _declarations(library: Library, schema: Schema) -> list[DeclarationOut]:
                 version=summary.version,
                 doc=summary.doc,
                 source=declaration_source(library, summary.name),
-                rests_on=_dedup(edges),
+                rests_on=_dedup(_as_written(library, edges)),
             )
         )
 
@@ -2480,9 +2485,11 @@ def _named(library: Library | None) -> dict[str, tuple[DeclarationKind, str | No
     for name, fact in library.facts.items():
         held[name] = ("fact", fact.version)
     for name, index in library.indexes.items():
-        held[name] = (_grouping_kind(index), None)
+        if written.declared(name) is not None:
+            held[name] = (_grouping_kind(index), None)
     for name in library.measures:
-        held[name] = ("measure", None)
+        if written.declared(name) is not None:
+            held[name] = ("measure", None)
     for figure in library.figures:
         held[figure.name] = ("figure", figure.version)
     for reading in library.readings:
@@ -2634,6 +2641,21 @@ async def _bucket_names(
         key: (subject, coordinate, subject_kind, names.get(subject))
         for key, (subject, coordinate) in parsed.items()
     }
+
+
+def _as_written(library: Library, edges: list[Dependency]) -> list[Dependency]:
+    """A `where` or `group by` is filed as a group nobody declared, so it has no
+    page to open. What it reads stands in its place, or the trace would stop at
+    a name the author never wrote."""
+    out: list[Dependency] = []
+    for edge in edges:
+        if edge.type not in ("group", "filter", "measure") or written.declared(edge.name):
+            out.append(edge)
+        elif (index := library.indexes.get(edge.name)) is not None:
+            out += [Dependency(type="fact", name=index.kind), *_spec_edges(index.spec)]
+        elif (measure := library.measures.get(edge.name)) is not None:
+            out.append(Dependency(type="fact", name=measure.kind))
+    return out
 
 
 def _grouping_edge(library: Library, name: str) -> Dependency:

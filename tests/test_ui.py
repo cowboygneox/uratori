@@ -4523,3 +4523,45 @@ async def test_a_spread_divisor_is_counted_by_the_bucket_keys_subject_not_member
             "whether the account is a member of any bucket (it never is: "
             "only campaigns are)"
         )
+
+
+def test_the_catalogue_lists_what_somebody_wrote() -> None:
+    """A `where` and a `group by` are filed as groups, and no reader wrote
+    those: what they read is traced to, and they are not listed."""
+    from uratori import Schema, compile_source
+    from uratori.server.ui import _declarations, _named
+
+    world = Schema(kinds=frozenset())
+    library = compile_source(
+        """
+# Somebody who carries.
+fact courier:
+    name name
+    name as text
+    handle as text
+
+# One order.
+fact order:
+    name ref
+    ref as text
+    handle as text
+    placed as moment
+    due as moment
+    open as flag
+
+# How long each open order was given.
+figure courier.given:
+    display "x"
+    select list(due - placed)
+    from order
+    where open
+    group by handle through courier.handle
+""",
+        world,
+    )
+    assert any("(" in name for name in library.indexes), "nothing was made, so nothing is shown"
+    listed = {d.name: d for d in _declarations(library, world)}
+    assert set(listed) == set(_named(library)) == {"courier", "order", "courier.given"}
+    assert {(e.type, e.name) for e in listed["courier.given"].rests_on} == {
+        ("fact", "courier"), ("fact", "order"),
+    }
