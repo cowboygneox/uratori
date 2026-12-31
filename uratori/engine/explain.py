@@ -27,6 +27,7 @@ from ..lang.ast import (
     BucketScope,
     BucketStat,
     ByAge,
+    ByCompare,
     ByField,
     ByPredicate,
     ByPresence,
@@ -240,6 +241,8 @@ class _Explainer:
         if isinstance(spec, ByPredicate):
             value = f'"{spec.value}"' if spec.quoted else spec.value
             return f"{spec.field} {spec.op} {value}"
+        if isinstance(spec, ByCompare):
+            return f"{spec.field} {spec.op} {spec.value:.15g}"
         if isinstance(spec, ByPresence):
             return f"{spec.field} is {'not set' if spec.negated else 'set'}"
         if isinstance(spec, ByAge):
@@ -270,7 +273,7 @@ class _Explainer:
 
     @staticmethod
     def _tested(spec: IndexBy) -> tuple[str, ...]:
-        if isinstance(spec, (ByPredicate, ByPresence)):
+        if isinstance(spec, (ByPredicate, ByPresence, ByCompare)):
             return (spec.field,)
         if isinstance(spec, ByAge):
             own = [spec.field]

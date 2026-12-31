@@ -31,6 +31,7 @@ from .ast import (
     BundleDecl,
     BundleMember,
     ByAge,
+    ByCompare,
     ByComposite,
     ByField,
     ByPredicate,
@@ -883,6 +884,19 @@ class _Parser:
                 local=local,
             )
 
+        for op in (">=", "<=", ">", "<"):
+            if self._at_op(op):
+                self._next()
+                number = self._written_number()
+                if number is None:
+                    raise self._error(
+                        f"`{op}` compares with a written number, got {self._describe()}. "
+                        "For a time, say how old: `placed older than 20 days`. To compare "
+                        "two fields or two totals, make each a figure and compare those "
+                        "in a `when`."
+                    )
+                return ByCompare(field=field, op=op, value=number)
+
         if self._at_op("=") or self._at_op("==") or self._at_op("!="):
             symbol = self._next().value
             value, quoted = self._predicate_value()
@@ -891,9 +905,19 @@ class _Parser:
             )
 
         raise self._error(
-            f'expected "==", "!=", "is set", "older than" or "younger than", got '
+            'expected a comparison ("=", "!=", ">", ">=", "<", "<="), "in", "is set", '
+            '"older than" or "younger than", got '
             f"{self._describe()}"
         )
+
+    def _written_number(self) -> float | None:
+        """The number that comes next, its minus sign included, if one does."""
+        if self._is("number"):
+            return float(self._next().value)
+        if self._at_op("-") and self._tokens[self._at + 1].kind == "number":
+            self._next()
+            return -float(self._next().value)
+        return None
 
     def _predicate_value(self) -> tuple[str, bool]:
         tok = self._peek()
@@ -901,12 +925,12 @@ class _Parser:
             return self._next().value, True
         if tok.kind == "name" and tok.value in ("true", "false"):
             return self._next().value, False
-        if tok.kind == "number":
+        raw = self._written_number()
+        if raw is not None:
             # Normalised to the exact string a bucket key uses (`3.0` -> `3`),
             # because the comparison at evaluation is between strings: written
             # raw, a trailing `.0` produced a predicate that matched nothing,
             # for ever, with nothing thrown.
-            raw = float(self._next().value)
             return (str(int(raw)) if raw.is_integer() else str(raw)), False
         raise self._error(
             f"expected a quoted value, a number, true or false, got {self._describe()}"

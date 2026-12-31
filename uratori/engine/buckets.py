@@ -6,6 +6,7 @@ works in ids, which is what makes a figure's declared dependencies true.
 
 from __future__ import annotations
 
+import operator
 import re
 from calendar import monthrange
 from collections.abc import Callable, Mapping, Sequence
@@ -13,7 +14,7 @@ from datetime import UTC, date, datetime, timedelta
 from datetime import time as dt_time
 from typing import Any, assert_never
 
-from ..lang.ast import ByAge, ByComposite, ByField, ByPredicate, ByPresence, IndexField
+from ..lang.ast import ByAge, ByCompare, ByComposite, ByField, ByPredicate, ByPresence, IndexField
 from ..lang.plan import CompiledIndex, CompiledMeasure
 from ..windows import WindowSpec, _zone
 
@@ -29,6 +30,8 @@ A value containing the separator is refused rather than escaped, because an
 escape scheme is a second thing to keep in step and no provider id has ever
 contained one.
 """
+
+_COMPARE = {">": operator.gt, ">=": operator.ge, "<": operator.lt, "<=": operator.le}
 
 OwnerReader = Callable[[str, str, str], list[Mapping[str, Any]]]
 """(fact kind, path, value) -> the *records* that own this value.
@@ -681,6 +684,10 @@ def buckets_of(
     if isinstance(spec, ByPresence):
         present = _is_set(record, spec.field)
         return [""] if present != spec.negated else []
+
+    if isinstance(spec, ByCompare):
+        number = read_number(record, spec.field)
+        return [""] if number is not None and _COMPARE[spec.op](number, spec.value) else []
 
     if isinstance(spec, ByAge):
         moment = read_instant(record, spec.field)

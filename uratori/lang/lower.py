@@ -30,6 +30,7 @@ from .ast import (
     BucketScope,
     BucketStat,
     ByAge,
+    ByCompare,
     ByComposite,
     ByField,
     ByPredicate,
@@ -402,6 +403,8 @@ def _test_text(spec: IndexBy) -> str:
     if isinstance(spec, ByPredicate):
         value = f'"{spec.value}"' if spec.quoted else spec.value
         return f"{spec.field} {'=' if spec.op == '==' else spec.op} {value}"
+    if isinstance(spec, ByCompare):
+        return f"{spec.field} {spec.op} {spec.value:.15g}"
     if isinstance(spec, ByPresence):
         return f"{spec.field} is {'not ' if spec.negated else ''}set"
     assert isinstance(spec, ByAge)

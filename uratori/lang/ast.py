@@ -358,6 +358,20 @@ class ByPresence:
 
 
 @dataclass(frozen=True)
+class ByCompare:
+    """`where points_for > 30` -- the record's own number against a written one.
+
+    Never against another field or another record's: the answer has to be
+    settled by this record alone, so that a change to it is the only thing that
+    can move it. A record with no number there does not match.
+    """
+
+    field: str
+    op: Literal[">", ">=", "<", "<="]
+    value: float
+
+
+@dataclass(frozen=True)
 class ByAge:
     """`where updated_at older than 3 days`, or `older than stale_days from
     repo_id through code_repo.id` -- membership decided by how long ago a
@@ -436,7 +450,7 @@ class ByComposite:
     parts: tuple[IndexField, ...]
 
 
-IndexBy: TypeAlias = ByField | ByPredicate | ByPresence | ByAge | ByComposite
+IndexBy: TypeAlias = ByField | ByPredicate | ByPresence | ByCompare | ByAge | ByComposite
 
 
 @dataclass(frozen=True)

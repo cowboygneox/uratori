@@ -119,6 +119,10 @@ filter order.open where status != "done"
 filter order.scored where score is set
 filter order.unscored where score is not set
 filter order.old where placed older than 20 days
+filter order.heavy where weight > 2
+filter order.not_light where weight >= 2
+filter order.light where weight < 2
+filter order.not_heavy where weight <= 2
 filter order.stale where placed older than {stale}
 filter inspection.passed keyed as order where passed == true
 measure order.kilos = weight in count
@@ -140,6 +144,18 @@ figure courier.mixed:
         good = mine & inspection.passed
     calculate:
         count(mine) - count(good)
+
+# Every way of comparing a record's number with a written one.
+figure courier.compared:
+    display "x"
+    unit count
+    depends:
+        heavy = order.by_courier:{courier} & order.heavy
+        not_light = order.by_courier:{courier} & order.not_light
+        light = order.by_courier:{courier} & order.light
+        not_heavy = order.by_courier:{courier} - order.not_heavy
+    calculate:
+        count(heavy) + count(not_light) * 100 + count(light) * 10000 + count(not_heavy) * 1000000
 
 # A measure, summed.
 figure courier.load:
@@ -1079,6 +1095,7 @@ def test_the_world_above_uses_everything_a_figure_can_be_written_with() -> None:
     a part nobody has shown is recalculated. This fails until it is."""
     parts: set[str] = set()
     words: set[str] = set()
+    compared: set[str] = set()
 
     def walk(node: object) -> None:
         if isinstance(node, str):
@@ -1088,6 +1105,8 @@ def test_the_world_above_uses_everything_a_figure_can_be_written_with() -> None:
                 walk(part)
         elif is_dataclass(node):
             parts.add(type(node).__name__)
+            if isinstance(node, ast.ByCompare):
+                compared.add(node.op)
             for part in fields(node):
                 walk(getattr(node, part.name))
 
@@ -1105,6 +1124,7 @@ def test_the_world_above_uses_everything_a_figure_can_be_written_with() -> None:
     assert wanted - parts == set(NEVER_STORED), "add it to a figure above, or say why not"
     for vocabulary in (ast.Truncation, ast.ArithOperator, ast.Comparison, ast.AbsenceTest):
         assert not set(get_args(vocabulary)) - words
+    assert compared == {">", ">=", "<", "<="}
 
 
 # ------------------------------------------------- each route, on its own --

@@ -35,6 +35,7 @@ from .ast import (
     BundleDecl,
     BundleMember,
     ByAge,
+    ByCompare,
     ByComposite,
     ByField,
     ByPredicate,
@@ -627,6 +628,25 @@ class _Checker:
                 raise CheckError(
                     f"{what} narrows by the age of {spec.field}, which crosses a list -- "
                     "several instants per record, and an age reads one.",
+                    d.line,
+                )
+        if isinstance(spec, ByCompare):
+            found = self._record_field(d.kind, spec.field, what, d.line)
+            assert found is not None
+            node, crossed = found
+            if node.type != "number":
+                raise CheckError(
+                    f"{what} compares {spec.field}, a {node.type}, with a number."
+                    + (
+                        f" For a time, say how old: `{spec.field} older than 20 days`."
+                        if node.type == "moment" else ""
+                    ),
+                    d.line,
+                )
+            if crossed:
+                raise CheckError(
+                    f"{what} compares {spec.field}, which crosses a list -- several "
+                    "numbers per record, and a comparison reads one.",
                     d.line,
                 )
         if isinstance(spec, ByPredicate):
@@ -3853,7 +3873,7 @@ def _decl_word(spec: IndexBy) -> str:
     """
     if isinstance(spec, (ByField, ByComposite)):
         return "group"
-    if isinstance(spec, (ByPredicate, ByPresence, ByAge)):
+    if isinstance(spec, (ByPredicate, ByPresence, ByCompare, ByAge)):
         return "filter"
     assert_never(spec)
 
@@ -3865,7 +3885,7 @@ def _index_fields(spec: IndexBy) -> list[IndexField]:
         return list(spec.parts)
     if isinstance(spec, ByPredicate):
         return [IndexField(field=spec.field)]
-    if isinstance(spec, ByPresence):
+    if isinstance(spec, (ByPresence, ByCompare)):
         return [IndexField(field=spec.field)]
     if isinstance(spec, ByAge):
         return [IndexField(field=spec.field)]
@@ -4125,6 +4145,8 @@ def _index_hash(idx: CompiledIndex) -> object:
         body = {"by": "predicate", "field": spec.field, "op": spec.op, "value": spec.value}
     elif isinstance(spec, ByPresence):
         body = {"by": "presence", "field": spec.field, "negated": spec.negated or None}
+    elif isinstance(spec, ByCompare):
+        body = {"by": "compare", "field": spec.field, "op": spec.op, "value": spec.value}
     elif isinstance(spec, ByAge):
         body = {
             "by": "age",

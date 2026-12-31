@@ -252,6 +252,10 @@ def test_figures_grouped_alike_share_a_group_and_spacing_changes_nothing() -> No
         ("unit count\nselect courier.monthly - courier.count", "not grouped alike"),
         ("from order\ngroup by courier", "no `select`"),
         ("select count(*)\nfrom order\ngroup by courier\ncalculate:\n 1", "two ways at once"),
+        ("select count(*)\nfrom order\nwhere weight > limit\ngroup by courier", "a written number"),
+        ('select count(*)\nfrom order\nwhere weight > "3"\ngroup by courier', "a written number"),
+        ("select count(*)\nfrom order\nwhere status > 3\ngroup by courier", "a text, with a number"),
+        ("select count(*)\nfrom order\nwhere placed > 3\ngroup by courier", "older than 20 days"),
         ("select max(count(*), count(*) )\nfrom depot\ngroup by nothing", "nothing"),
     ],
 )
@@ -327,3 +331,77 @@ async def test_an_answer_is_explained_in_the_authors_words() -> None:
             )
         told.add(name)
     assert told == {f"courier.{h.split()[0]}" for h, _, _ in PAIRS}
+
+
+def _condition(r: random.Random, deep: int = 0) -> tuple[str, Any]:
+    """A condition as written, and the same one as plain Python."""
+    pick = r.random()
+    if deep < 3 and pick < 0.5:
+        a, left = _condition(r, deep + 1)
+        if pick < 0.12:
+            return f"not ({a})", lambda o: not left(o)
+        b, right = _condition(r, deep + 1)
+        if pick < 0.31:
+            return f"({a} and {b})", lambda o: left(o) and right(o)
+        return f"({a} or {b})", lambda o: left(o) or right(o)
+    kind = r.randrange(5)
+    if kind == 0:
+        op, n = r.choice([">", ">=", "<", "<="]), r.choice([-2, 0, 2, 2.5, 5])
+        test = {">": lambda w: w > n, ">=": lambda w: w >= n, "<": lambda w: w < n, "<=": lambda w: w <= n}[op]
+        return f"weight {op} {n}", lambda o: o.get("weight") is not None and test(o["weight"])
+    if kind == 1:
+        n = r.choice([-2, 0, 2, 5])
+        return (
+            (f"weight = {n}", lambda o: o.get("weight") == n)
+            if r.random() < 0.5
+            else (f"weight != {n}", lambda o: o.get("weight") != n)
+        )
+    if kind == 2:
+        words = r.sample(["open", "done", "lost"], 2)
+        return f'status in ("{words[0]}", "{words[1]}")', lambda o: o.get("status") in words
+    if kind == 3:
+        return "status is set", lambda o: o.get("status") is not None
+    return "rush", lambda o: o.get("rush") is True
+
+
+@pytest.mark.parametrize("seed", range(20))
+async def test_a_condition_keeps_exactly_the_records_it_says(seed: int) -> None:
+    """Held to plain Python, through edits, and every number said to have moved."""
+    r = random.Random(seed)
+    asked = [_condition(r) for _ in range(8)]
+    library = compile_source(
+        FACTS.replace("filter order.rush", "filter order.rushing")
+        + "".join(
+            _block(f"courier.f{n}", f"select count(*)\nfrom order\nwhere {said}\ngroup by courier")
+            for n, (said, _) in enumerate(asked)
+        ),
+        WORLD,
+    )
+    facts, store = MemoryFactStore(), MemoryEngineStore()
+    held: dict[str, dict[str, Any]] = {}
+    for c in ("c0", "c1"):
+        facts.put("t", "courier", c, {"name": c})
+    engine = Uratori(schema=WORLD, library=library, store=store, facts=facts)
+    await engine.execute("t", full=True, at_ms=NOW)
+    for _ in range(25):
+        key = f"o{r.randrange(6)}"
+        written, gone = {"order": [key]}, {}
+        if r.random() < 0.15:
+            held.pop(key, None)
+            facts.drop("t", "order", key)
+            written, gone = {}, {"order": [key]}
+        else:
+            held[key] = {
+                "ref": key,
+                "courier": r.choice(["c0", "c1"]),
+                "status": r.choice(["open", "done", "lost", None]),
+                "rush": r.choice([True, False, None]),
+                "weight": r.choice([None, -2, -0.5, 0, 2, 2.5, 5]),
+            }
+            facts.put("t", "order", key, held[key])
+        await engine.execute("t", written=written, deleted=gone, at_ms=NOW)
+        got = {(k[1], k[3]): v.value for k, v in store._values.items()}
+        for n, (said, test) in enumerate(asked):
+            for c in ("c0", "c1"):
+                mine = [o for o in held.values() if o["courier"] == c]
+                assert got[f"courier.f{n}", c] == sum(bool(test(o)) for o in mine), said
