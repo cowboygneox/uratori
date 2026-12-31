@@ -618,6 +618,13 @@ def test_figures_grouped_unalike_are_never_put_in_one_sum(one: str, other: str) 
         assert re.search(r"kept by|not grouped alike|split by", str(refused.value)), refused.value
 
 
+@pytest.mark.parametrize("by", ["courier", "courier, day(placed)", "courier, depot as depot"])
+def test_a_figure_over_records_reads_only_figures_grouped_its_own_way(by: str) -> None:
+    body = f"unit count\nselect count(*) - courier.monthly\nfrom order\ngroup by {by}"
+    with pytest.raises(DefinitionError, match=r"Group both the same way|No day is also a month"):
+        compile_source(NEW_SOURCE + _block("courier.n", body), WORLD)
+
+
 def test_a_set_that_could_hold_somebody_elses_records_is_not_a_figures() -> None:
     """Nothing written today can make one. What an edit costs, and whether it
     reaches everybody it should, both rest on that staying so."""

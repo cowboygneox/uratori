@@ -21,7 +21,7 @@ from uratori.lang.plan import Library
 
 from .test_recalculation import KEYS, NOW, WORLD, World, differing, record, source
 
-WORLDS = 8
+WORLDS = 3
 
 
 def bare(answer: Any) -> Any:
@@ -34,6 +34,19 @@ def bare(answer: Any) -> Any:
             out["subjects"] = sorted(out["subjects"], key=lambda s: str(s["id"]))
         return out
     return [bare(v) for v in answer] if isinstance(answer, list) else answer
+
+
+async def answers(world: World) -> dict[str, Any]:
+    """What every name says: its screen, and for a figure each number it
+    stores. A figure kept by the day or the depot has numbers no screen of
+    its own lists one by one."""
+    out = {name: bare(answer) for name, answer in (await world.screens()).items()}
+    kept: dict[str, dict[str, Any]] = {}
+    for (name, subject), (value, _members, _label) in (await world.stored()).items():
+        kept.setdefault(name, {})[subject] = value
+    for plan in world.library.figures:
+        out[plan.name] = (out[plan.name], kept.get(plan.name, {}))
+    return out
 
 
 def everything(library: Library) -> dict[str, Moves]:
@@ -85,21 +98,21 @@ async def test_the_fields_it_names_are_the_ones_that_move_it(through: bool) -> N
             break
         world = World(library, 20_000 + seed)
         await world.engine.execute(world.tenant, full=True, at_ms=NOW)
-        shown = await world.screens()
+        shown = await answers(world)
         r = random.Random(seed)
-        for kind, field in asked:
-            key = r.choice(KEYS[kind])
+        # Every record of the kind: a calendar moving takes an order to another
+        # day only when that order was placed near midnight.
+        for kind, field, key in [(k, f, key) for k, f in asked for key in KEYS[k]]:
             if (kind, key) not in world.held:
                 continue
             world.put(kind, key, {**world.held[kind, key], field: changed(kind, field, r)})
             await world.engine.execute(world.tenant, written={kind: [key]}, at_ms=NOW)
-            now = await world.screens()
+            now = await answers(world)
             for name in differing(shown, now):
-                if bare(shown[name]) != bare(now[name]):
-                    assert (kind, field) in fields_of(said[name]), (
-                        f"{kind}.{field} moved {name}, which does not say it would"
-                    )
-                    unseen[name].discard((kind, field))
+                assert (kind, field) in fields_of(said[name]), (
+                    f"{kind}.{field} moved {name}, which does not say it would"
+                )
+                unseen[name].discard((kind, field))
             shown = now
     never = sorted(f"{k}.{f} under {name}" for name, left in unseen.items() for k, f in left)
     assert not never, f"named, and never seen to move it: {never}"
@@ -108,20 +121,21 @@ async def test_the_fields_it_names_are_the_ones_that_move_it(through: bool) -> N
 async def test_records_coming_and_going_move_only_what_reads_their_kind() -> None:
     library = compile_source(source(through=False), WORLD)
     said = everything(library)
-    for seed in range(WORLDS):
+    for seed in range(3 * len(KEYS)):
         world = World(library, 30_000 + seed)
         await world.engine.execute(world.tenant, full=True, at_ms=NOW)
-        shown = await world.screens()
-        kind, key = world.r.choice(sorted(world.held))
+        shown = await answers(world)
+        # Each kind in turn: a depot going matters only to what is split by one.
+        kind = sorted(KEYS)[seed % len(KEYS)]
+        key = world.r.choice(sorted(k for held, k in world.held if held == kind))
         world.facts.drop(world.tenant, kind, key)
         await world.engine.execute(world.tenant, deleted={kind: [key]}, at_ms=NOW)
-        now = await world.screens()
+        now = await answers(world)
         for name in differing(shown, now):
-            if bare(shown[name]) != bare(now[name]):
-                sources = said[name].sources
-                assert kind in {k for s in sources for k in s.arrivals} | {
-                    f.kind for s in sources for f in s.fields
-                }, f"a {kind} going moved {name}"
+            sources = said[name].sources
+            assert kind in {k for s in sources for k in s.arrivals} | {
+                f.kind for s in sources for f in s.fields
+            }, f"a {kind} going moved {name}"
 
 
 @pytest.mark.parametrize("days", [1 / 24, 1, 8, 31])
@@ -137,13 +151,13 @@ async def test_only_what_says_so_moves_with_the_clock(
     for seed in range(24):
         world = World(library, 40_000 + seed)
         await world.engine.execute(world.tenant, full=True, at_ms=NOW)
-        shown = await world.screens()
+        shown = await answers(world)
         later = NOW + days * 86_400_000
         monkeypatch.setattr(serve, "now_ms", lambda later=later: later)
         await world.engine.execute(world.tenant, written={}, at_ms=later)
-        now = await world.screens()
+        now = await answers(world)
         monkeypatch.setattr(serve, "now_ms", lambda: NOW)
-        moved |= {name for name in differing(shown, now) if bare(shown[name]) != bare(now[name])}
+        moved |= differing(shown, now).keys()
     assert moved <= timed, f"moved with no record changing, and did not say so: {moved - timed}"
     if days == 31:
         assert timed <= moved, f"said the clock moves it, and it did not: {timed - moved}"
