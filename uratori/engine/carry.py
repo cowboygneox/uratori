@@ -436,7 +436,9 @@ async def materialise(
             before = held.get(subject)
             label = anchor_rows[row.anchor].label
             if before is None:
-                moved.append(Moved(subject, None, row.value, label, stands=True))
+                moved.append(
+                    Moved(subject, None, row.value, label, stands=True, members=row.members)
+                )
                 if not reading:
                     await store.save(
                         tenant, plan.name, plan.version, subject, row.value, row.members, label

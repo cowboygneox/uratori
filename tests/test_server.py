@@ -19,7 +19,7 @@ import asyncpg
 import httpx
 import pytest
 
-from uratori import compile_source
+from uratori import Uratori, compile_source
 from uratori.server import create_app
 
 from .test_schema import COURIER_SOURCE, COURIER_WORLD
@@ -1987,12 +1987,29 @@ async def test_a_run_that_dies_is_owed_and_the_next_pass_tells_everybody(
     async def dies(*_: object, **__: object) -> None:
         raise ConnectionError("the database went away")
 
-    with monkeypatch.context() as broken:
-        broken.setattr(Engine, "run", dies)
-        with pytest.raises(ConnectionError):
-            await http.post(door, json={})
-    # It cannot know what the one before it moved, so it names every figure.
+    async def broken_run() -> None:
+        with monkeypatch.context() as broken:
+            broken.setattr(Engine, "run", dies)
+            with pytest.raises(ConnectionError):
+                await http.post(door, json={})
+
+    # It cannot know what the one before it moved, so it names every figure,
+    # whichever door it comes through itself.
+    await broken_run()
     told = (await http.post("/tenants/t1/facts", json=batch)).json()["moved"]
     figures = {row["figure"] for row in first.json()["shown"]}
     assert figures and not figures & set(quiet.json()["moved"])
     assert figures <= set(told)
+
+    named: list[set[str]] = []
+    run = Uratori.run
+
+    async def listening(*args: Any, **kwargs: Any) -> Any:
+        report = await run(*args, **kwargs)
+        named.append(set(report.moved))
+        return report
+
+    await broken_run()
+    monkeypatch.setattr(Uratori, "run", listening)
+    assert (await http.post(door, json={})).status_code == 200
+    assert figures <= named[0]

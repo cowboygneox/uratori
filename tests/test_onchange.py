@@ -28,6 +28,8 @@ figure's name is the claim the other three back up.
 
 from __future__ import annotations
 
+from typing import Any
+
 import pytest
 
 from uratori import CheckError, Schema, SyntaxError_, compile_source
@@ -2063,3 +2065,96 @@ figure site.revised bucketed:
     with pytest.raises(CheckError) as caught:
         compile_source(world, ONCHANGE)
     assert "crosses a list" in caught.value.message, caught.value.message
+
+
+OCTOBER = 1_792_843_200_000.0  # 2026-10-24T12:00Z
+
+
+async def test_a_bucket_a_reading_shows_can_say_where_it_came_from(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from uratori.engine import serve
+
+    engine, store, library, _ = await _paced(at=AT)
+    monkeypatch.setattr(serve, "now_ms", lambda: OCTOBER)
+    name, plan = "site.target_month", library.figure("site.target_month")
+    ahead = "s1@2026-10"
+    evidence = await engine.evidence("t1", name, ahead)
+    working = await engine.working("t1", name, ahead)
+    assert await store.value("t1", name, plan.version, ahead) is None
+    assert await engine.evidence("t1", name, "s1@2026-11") is None, "it has not begun"
+    await engine.execute("t1", written={}, at_ms=OCTOBER)
+    assert await store.value("t1", name, plan.version, ahead) is not None
+    assert evidence is not None and evidence.members
+    assert evidence == await engine.evidence("t1", name, ahead)
+    assert working is not None and working == await engine.working("t1", name, ahead)
+
+
+async def test_a_pass_landing_inside_a_read_is_not_counted_twice() -> None:
+    from uratori.engine.serve import serve_reading
+
+    engine, store, library, facts = await _paced(at=AT)
+    plan = library.reading("site.target_pace")
+    calm = await serve_reading(store, library, "t1", plan, [3], at_ms=OCTOBER, facts=facts)
+    fetch = store.values_in_range
+
+    async def after_a_pass(*args: Any) -> Any:
+        store.values_in_range = fetch
+        await engine.execute("t1", written={}, at_ms=OCTOBER)
+        return await fetch(*args)
+
+    store.values_in_range = after_a_pass
+    raced = await serve_reading(store, library, "t1", plan, [3], at_ms=OCTOBER, facts=facts)
+    version = library.figure("site.target_month").version
+    assert await store.value("t1", "site.target_month", version, "s1@2026-10")
+    assert raced.subjects == calm.subjects
+
+
+async def test_an_older_window_lists_nobody_for_what_came_after_it() -> None:
+    from uratori import WindowSpec
+    from uratori.engine.serve import serve_reading
+
+    early = 1_754_308_800_000.0  # 2025-08-04T12:00Z
+    engine, store, library, facts = await _paced(at=early)
+    facts.put("t1", "site", "s2", {"name": "Late", "timezone": "UTC"})
+    facts.put("t1", "setting_change", "late", {
+        "site_id": "s2",
+        "setting": "target_minutes",
+        "value": 9,
+        "set_at": "2026-08-10T00:00:00Z",
+        "set_by": "x",
+    })
+    await engine.execute("t1", written={"site": ["s2"], "setting_change": ["late"]}, at_ms=AT)
+    plan = library.reading("site.target_pace")
+    window = [WindowSpec(4, 5)]
+    read = await serve_reading(store, library, "t1", plan, window, at_ms=OCTOBER, facts=facts)
+    assert "s2" not in {s.id for s in read.subjects}
+    await engine.execute("t1", written={}, at_ms=OCTOBER)
+    passed = await serve_reading(store, library, "t1", plan, window, at_ms=OCTOBER, facts=facts)
+    assert read.subjects == passed.subjects
+
+
+async def test_a_reading_is_judged_against_a_goal_carried_as_far_as_it_is() -> None:
+    from uratori import MemoryEngineStore, MemoryFactStore, Uratori
+    from uratori.engine.serve import serve_reading
+
+    goal = CARRIED.replace("site.target_month", "site.goal_month")
+    judged = PACE.replace("    depends:\n        t =", """    band on median:
+        when value >= site.goal_month then "met"
+        otherwise "short"
+
+    depends:
+        t =""")
+    assert judged != PACE
+    library = compile_world(judged + goal)
+    _, _, _, facts = await _paced(at=AT)
+    assert isinstance(facts, MemoryFactStore)
+    engine = Uratori(schema=ONCHANGE, library=library, store=MemoryEngineStore(), facts=facts)
+    await engine.run("t1", full=True, at_ms=AT)
+    plan = library.reading("site.target_pace")
+    store = engine._store
+    before = await serve_reading(store, library, "t1", plan, [1], at_ms=OCTOBER, facts=facts)
+    await engine.execute("t1", written={}, at_ms=OCTOBER)
+    after = await serve_reading(store, library, "t1", plan, [1], at_ms=OCTOBER, facts=facts)
+    assert after.subjects[0].windows[0].level == "met"
+    assert before.subjects == after.subjects

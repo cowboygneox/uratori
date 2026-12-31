@@ -35,7 +35,9 @@ from uratori import (
     compile_source,
 )
 from uratori.engine import serve
+from uratori.engine.engine import ENGINE
 from uratori.lang import ast
+from uratori.store import Pointer
 from uratori.store.postgres import PostgresEngineStore
 
 WORLD = Schema(kinds=frozenset())
@@ -1118,6 +1120,9 @@ class Board:
             schema=WORLD, library=self.library, store=self.store, facts=self.facts
         )
 
+    def taught(self, library: Library) -> Uratori:
+        return Uratori(schema=WORLD, library=library, store=self.store, facts=self.facts)
+
     async def write(self, kind: str, key: str, *, full: bool = False, **body: Any) -> None:
         self.facts.put("t", kind, key, body)
         await self.engine.execute("t", written={kind: [key]}, full=full, at_ms=NOW)
@@ -1164,17 +1169,86 @@ async def test_a_change_dated_out_of_reach_leaves_nothing_carried_behind() -> No
     assert "c1@2026-09" not in board.value("courier.monthly")
 
 
-async def test_rows_an_older_engine_left_wrong_are_put_right_by_the_next_pass() -> None:
-    from uratori.store import Pointer
-
+@pytest.mark.parametrize("wrong", ["everything", "courier.room_doubled"])
+async def test_what_an_older_engine_left_wrong_is_put_right_by_the_next_pass(wrong: str) -> None:
+    """Its rows, and the filing under them: recalculated over a grouping that
+    had left an order out, a count comes to the same wrong number. Wrong on its
+    own, a figure over figures has nothing moving below it to put it right."""
     board = Board()
-    await board.write("courier", "c1", name="Aki", limit=3)
+    await board.write("courier", "c1", name="Aki")
+    for key in ("o1", "o2"):
+        await board.write("order", key, ref=key, courier="c1", status="open")
+    right = {plan.name: board.value(plan.name) for plan in board.library.figures}
+    for name, stamp in (await board.store.index_stamps("t")).items():
+        was = stamp.settings_fingerprint
+        old = Pointer(stamp.version, was.replace(f"{ENGINE}:", f"{ENGINE - 1}:"))
+        await board.store.set_index_stamp("t", name, old)
+    for (tenant, name, version, subject), row in list(board.store._values.items()):
+        if wrong in ("everything", name):
+            await board.store.save(tenant, name, version, subject, 99.0, row.members, row.label)
+    if wrong == "everything":
+        await board.store.remove_member("t", "order.by_courier", "o2")
+    await board.write("depot", "d1", name="North")
+    assert {plan.name: board.value(plan.name) for plan in board.library.figures} == right
+
+
+async def test_calling_couriers_something_else_renames_every_row() -> None:
+    board = Board()
+    await board.write("courier", "c1", name="Aki", timezone="Asia/Tokyo")
     plan = board.library.figure("courier.room")
     assert plan is not None
-    await board.store.save("t", plan.name, plan.version, "c1", 99.0, (), "Aki")
-    await board.store.set_pointer("t", plan.name, Pointer(plan.version, ""))
-    await board.write("depot", "d1", name="North")
-    assert board.value("courier.room") == {"c1": 3.0}
+    text = source(through=False).replace(
+        "fact courier:\n    name name\n", "fact courier:\n    name timezone\n"
+    )
+    await board.taught(compile_source(text, WORLD)).execute("t", written={}, at_ms=NOW)
+    row = await board.store.value("t", plan.name, plan.version, "c1")
+    assert row is not None and row.label == "Asia/Tokyo"
+
+
+async def test_a_library_emptied_and_filled_again_starts_over() -> None:
+    board = Board()
+    await board.write("courier", "c1", name="Aki", limit=3)
+    board.facts.put("t", "courier", "c1", {"name": "Aki", "limit": 9})
+    empty = board.taught(compile_source(FACTS, WORLD))
+    await empty.execute("t", written={"courier": ["c1"]}, at_ms=NOW)
+    await board.engine.execute("t", written={}, at_ms=NOW)
+    assert board.value("courier.room") == {"c1": 9.0}
+
+
+async def test_a_name_lent_to_a_reading_comes_back_as_a_new_figure() -> None:
+    figure = """
+# Lent.
+figure courier.lent bucketed:
+    display "x"
+    unit count
+    depends:
+        mine = order.by_month:{courier}
+    calculate:
+        sum(order.weight over mine)
+"""
+    other = figure.replace("courier.lent", "courier.kept")
+    reading = """
+# Borrowed.
+reading courier.lent(range):
+    display "x"
+    depends:
+        t = courier.kept in range
+    calculate:
+        sum(t)
+"""
+    base = source(through=False)
+    first, lent = (compile_source(base + t, WORLD) for t in (figure + other, other + reading))
+    board = Board()
+    board.facts.put("t", "courier", "c1", {"name": "Aki"})
+    order = {"ref": "A", "courier": "c1", "placed": "2026-08-05T09:00:00+00:00"}
+    for weight, library in ((5, first), (50, lent), (50, first)):
+        board.facts.put("t", "order", "o1", {**order, "weight": weight})
+        written = {"order": ["o1"]} if library is lent else {}
+        await board.taught(library).execute("t", written=written, at_ms=NOW)
+    plan = first.figure("courier.lent")
+    assert plan is not None
+    row = await board.store.value("t", plan.name, plan.version, "c1@2026-08")
+    assert row is not None and row.value == 50.0
 
 
 async def test_an_edit_nothing_counts_does_not_recalculate_everybody() -> None:
@@ -1200,19 +1274,25 @@ async def test_an_edit_nothing_counts_does_not_recalculate_everybody() -> None:
     assert "courier.others" not in unheld.rebuilt
 
 
-async def test_a_day_is_over_when_it_is_over_where_the_orders_are() -> None:
+@pytest.mark.parametrize("zone", ['"Asia/Tokyo"', "courier.timezone"], ids=["written", "theirs"])
+async def test_a_day_is_over_when_it_is_over_where_the_orders_are(zone: str) -> None:
     """Midnight in Tokyo is mid-afternoon in UTC. Two alike orders, and only
     one of them written after it."""
     board = Board()
+    text = source(through=False)
+    was = 'excluding days gone in "Asia/Tokyo"'
+    assert was in text
+    text = text.replace(was, f"excluding days gone in {zone}")
+    engine = board.taught(compile_source(text, WORLD))
     ten = datetime(2026, 8, 20, 10, tzinfo=UTC).timestamp() * 1000
     span = {"courier": "c1", "placed": "2026-08-19T00:00:00Z", "due": "2026-08-21T23:00:00Z"}
-    board.facts.put("t", "courier", "c1", {"name": "Aki"})
+    board.facts.put("t", "courier", "c1", {"name": "Aki", "timezone": "Asia/Tokyo"})
     for key in ("o1", "o2"):
         board.facts.put("t", "order", key, {"ref": key, **span})
-    await board.engine.execute("t", full=True, at_ms=ten)
+    await engine.execute("t", full=True, at_ms=ten)
     assert "c1@2026-08-20" in board.value("courier.days_left")
     board.facts.put("t", "order", "o2", {"ref": "again", **span})
-    await board.engine.execute("t", written={"order": ["o2"]}, at_ms=ten + 6 * 3_600_000)
+    await engine.execute("t", written={"order": ["o2"]}, at_ms=ten + 6 * 3_600_000)
     assert board.value("courier.days_left") == {"c1@2026-08-21": 2.0, "c1@2026-08-22": 2.0}
 
 

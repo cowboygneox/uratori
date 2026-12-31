@@ -64,7 +64,7 @@ from .evaluate import _band_operand as band_operand
 from .evaluate import _band_word as band_word
 from .evaluate import _compare as compare
 from .project import format_value
-from .serve import availability, band_thresholds, thresholds_for
+from .serve import availability, band_thresholds, thresholds_for, value_shown
 
 RECORD_CAP = 60
 
@@ -1068,7 +1068,7 @@ async def build(
             root=None, band=None,
         )
 
-    stored = await store.value(tenant, plan.name, plan.version, subject)
+    stored = await value_shown(store, library, tenant, plan, subject, facts)
     if stored is None:
         return None
 

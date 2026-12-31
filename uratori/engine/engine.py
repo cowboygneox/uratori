@@ -41,8 +41,9 @@ from .evaluate import Parts, Readers, evaluate, same_value
 log = logging.getLogger("uratori.engine")
 
 ENGINE = 1
-"""Raised when a fix here means rows already stored may be wrong. Every figure
-is then recalculated once, by each tenant's next pass."""
+"""Raised when a fix here means what is already stored may be wrong. Every
+group is then filed afresh, and every figure recalculated, by each tenant's
+next pass."""
 
 
 @dataclass
@@ -68,6 +69,8 @@ class Engine:
         self._facts = facts
         self._library = library
         self._schema = schema
+        self._refused: set[str] = set()
+        """Keys already warned about, so a log says it once."""
 
     # ------------------------------------------------------------------ run --
 
@@ -96,23 +99,16 @@ class Engine:
         # Injectable because "how far has the sequence been extended" is
         # otherwise untestable without waiting.
         now = at_ms if at_ms is not None else _now_ms()
-        # Not `not lib.figures`: a projection's `from` reads index buckets with
-        # no figure anywhere near them, so a library of indexes and projections
-        # alone still has indexing work to do -- returning early would serve
-        # every such projection an empty page for ever.
-        if not lib.figures and not lib.indexes:
-            return Outcome(changes=(), covered=frozenset(), reindexed=(), rebuilt=())
-
         pending = {plan.name for plan in await self._pending(tenant)}
         # A definition that has gone takes its pointer with it. Kept, one put
         # back unchanged would look computed, over facts it never saw.
-        declared = {
-            plan.name
-            for plans in (lib.figures, lib.readings, lib.projections, lib.summaries, lib.bundles)
-            for plan in plans
-        }
+        # A reading that took its name does not keep it: that is held under
+        # `serve:`, and a bare name is what stored rows were computed as.
+        bare = {p.name for plans in (lib.figures, lib.projections, lib.summaries) for p in plans}
+        served = {p.name for plans in (lib.figures, lib.readings, lib.bundles) for p in plans}
         for name in await self._store.pointers(tenant):
-            if name.removeprefix("serve:") not in declared:
+            shown = name.removeprefix("serve:")
+            if shown not in (bare if shown == name else served):
                 await self._store.drop_pointer(tenant, name)
 
         # A figure notices its indexes changed because their specs are hashed
@@ -138,19 +134,11 @@ class Engine:
             for name, idx in lib.indexes.items()
         }
         if not built:
-            # The one-time upgrade window: no per-index stamps yet, but a
-            # pre-0.7 whole-set stamp may still stand. A stamp matching this
-            # library proves every grouping current -- seeded rather than
-            # rebuilt, so no tenant pays for the upgrade itself. A mismatch
-            # proves nothing and everything below reads as stale. Either way
-            # the stamp retires here; kept, it would shadow every later save.
-            legacy = await self._store.legacy_index_set(tenant)
-            if legacy is not None:
-                if _versions_if_legacy_current(legacy, lib) is not None:
-                    for name, stamp in wanted.items():
-                        await self._store.set_index_stamp(tenant, name, stamp)
-                    built = dict(wanted)
-                await self._store.drop_legacy_index_set(tenant)
+            # A pre-0.7 store holds one stamp for the whole set. It says which
+            # definitions the groupings were cut by and nothing about which
+            # engine cut them, so it proves nothing here: it is retired, and
+            # everything below reads as stale.
+            await self._store.drop_legacy_index_set(tenant)
         # A grouping is stale when its own spec version moved -- which is the
         # whole of what can change about how its buckets are cut, now that
         # nothing in one reads a dial. It is compared per grouping rather than
@@ -168,6 +156,17 @@ class Engine:
                 # resolves names through the library -- so they are storage
                 # debt, cleaned by the row's tenant being removed.)
                 await self._store.drop_index(tenant, name)
+
+        # Not `not lib.figures`: a projection's `from` reads index buckets with
+        # no figure anywhere near them, so a library of indexes and projections
+        # alone still has indexing work to do -- returning early would serve
+        # every such projection an empty page for ever.
+        #
+        # After the retiring above and never before it: a library emptied and
+        # filled again must not find what it left behind and take it for
+        # current.
+        if not lib.figures and not lib.indexes:
+            return Outcome(changes=(), covered=frozenset(), reindexed=(), rebuilt=())
 
         if pending or full:
             for plan in lib.figures:
@@ -287,17 +286,13 @@ class Engine:
         return out
 
     def _pointer_for(self, plan: FigurePlan) -> Any:
-        """What a figure's stored rows were computed under.
-
-        The definition's version, and beside it the two things that shape a
-        row and are not in one: which field its subjects are named by, and
-        `ENGINE`, so that rows an older engine left wrong are worked out again
-        by the first pass of a newer one rather than whenever they next move.
-        """
+        """What a figure's stored rows were computed under: the definition's
+        version, and beside it the one thing that shapes a row and is not in
+        one, which field its subjects are named by."""
         from ..store import Pointer
 
         named_by = self._schema.name_fields.get(plan.scope) or ""
-        return Pointer(version=plan.version, settings_fingerprint=f"{ENGINE}:{named_by}")
+        return Pointer(version=plan.version, settings_fingerprint=named_by)
 
     async def _zones_in(self, tenant: str, index: CompiledIndex) -> set[str]:
         """The calendars a grouping that moves with the clock is cut in."""
@@ -770,7 +765,8 @@ class Engine:
         its first half spells."""
         keys = {row.key for row in await self._facts.of_kind(tenant, kind)}
         refused = {key for key in keys if SEPARATOR in key}
-        if refused:
+        if refused - self._refused:
+            self._refused |= refused
             log.warning("%s: no figures for %d keys containing %r", kind, len(refused), SEPARATOR)
         return keys - refused
 
@@ -1412,7 +1408,10 @@ def _index_stamp(index: CompiledIndex, now_ms: float, zones: set[str]) -> Any:
         days = day_in(now_ms, None)
     else:
         days = ",".join(f"{zone}={day_in(now_ms, zone)}" for zone in sorted(zones))
-    return Pointer(version=_index_version(index), settings_fingerprint=days)
+    # `ENGINE` here and not on the figures: one recalculated over a grouping an
+    # older engine left a record out of comes to the same wrong number, and
+    # every figure is recalculated whole when a grouping it reads is refiled.
+    return Pointer(version=_index_version(index), settings_fingerprint=f"{ENGINE}:{days}")
 
 
 def _versions_if_legacy_current(legacy: str | None, library: Library) -> dict[str, str] | None:

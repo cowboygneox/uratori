@@ -58,6 +58,8 @@ class Moved:
     stands: bool
     """Whether there is still a row. `after` cannot say: a stored absence and
     no row at all are both None."""
+    members: tuple[str, ...] = ()
+    """What a carried row cites, for a read that shows it before it is stored."""
 
 
 @dataclass(frozen=True)

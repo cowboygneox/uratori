@@ -552,3 +552,19 @@ async def test_a_live_member_keeps_its_tile_off_the_bulk_surface_not_the_by_name
     assert "shop_courier.live_card" not in {r.name for r in everything}
     with pytest.raises(NotImplementedError):
         await engine.answer("t1", "shop_courier.live_card")
+
+
+async def test_a_pass_that_is_owed_names_everything_a_screen_can_show() -> None:
+    """The one before it may have moved anything and died before saying so."""
+    engine, facts = _engine()
+    await _settled(engine, facts)
+    library = engine._library
+    quiet = await engine.run("t1", written={})
+    owed = await engine.run("t1", written={}, owed=True)
+    everything = {
+        plan.name
+        for plans in (library.figures, library.readings, library.projections, library.bundles)
+        for plan in plans
+    }
+    assert "shop_courier.riding_now" not in quiet.moved
+    assert everything <= owed.moved
