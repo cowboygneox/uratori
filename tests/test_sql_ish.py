@@ -677,6 +677,7 @@ NINE_DAYS = {"placed": "2026-08-01T00:00:00+00:00", "due": "2026-08-10T00:00:00+
         ("unit effort\nselect courier.work + 1 hours", 3605.0),
         ("unit effort\nselect sum(weight) + 1 hours\nfrom order\ngroup by courier", 3605.0),
         ("unit count\nselect courier.typical / 1 days", 9.0),
+        ("unit duration\nselect courier.typical / 2", 4.5 * 86_400),
         ('select\n    when courier.held = 1 then "one"\n    otherwise "more"', "one"),
         ('select\n    when courier.held > -1 then "some"\n    otherwise "none"', "some"),
         ("unit count\nselect courier.held - -3", 4.0),
@@ -714,6 +715,9 @@ async def test_the_working_shows_a_time_as_it_was_written() -> None:
         ("unit effort\nselect courier.work + 1", "Write `1 days`"),
         ("unit count\nselect courier.work + 1 hours", "Say `duration`"),
         ("unit days\nselect courier.typical + 1 hours", "divide by `1 days`"),
+        ("unit count\nselect courier.typical / 2", "Say `duration`"),
+        ("unit count\nselect 2 * courier.typical", "Say `duration`"),
+        ("unit days\nselect courier.typical / 86400", "divide by `1 days`"),
         ("unit count\nselect courier.held days", "leave out `days`"),
         ("unit count\nselect courier.times + 1", "keeps a list"),
         ('select\n    when courier.times is nothing then "a"\n    otherwise "b"', "keeps a list"),
@@ -731,6 +735,10 @@ def test_a_time_beside_what_is_not_one_is_refused(body: str, said: str) -> None:
         ("read:\n    w = courier.work\nomit when w > 3", "Write `3 days`"),
         ("read:\n    n = courier.held\nomit when n > 3 days", "not one"),
         ("read:\n    w = courier.work\nvalue:\n    x in count = w + 1 days", "Say `duration`"),
+        ("read:\n    w = courier.work\nvalue:\n    x in duration =\n"
+         "        when w > 1 hours then 30 days\n        otherwise 5", "Write `5 days`"),
+        ("read:\n    w = courier.work\nvalue:\n    x in duration =\n"
+         "        when w > 1 hours then 5\n        otherwise 30 days", "Write `5 days`"),
         ("select n", "A projection has no `select`"),
     ],
 )

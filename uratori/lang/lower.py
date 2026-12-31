@@ -519,7 +519,8 @@ class _Lowering:
         for path in [p.field for p in parts] + [getattr(spec, "field", "")]:
             self._bare(kind, path, line)
         made = self._made.setdefault(name, IndexDecl(name=name, kind=kind, spec=spec, line=line))
-        assert isinstance(made, IndexDecl) and made.spec == spec, name
+        if not isinstance(made, IndexDecl) or made.spec != spec:
+            raise CheckError(f"Two different conditions are both called {name}.", line)
         return name
 
     def _bare(self, kind: str, path: str, line: int) -> None:

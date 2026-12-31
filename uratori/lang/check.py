@@ -4004,10 +4004,18 @@ def _seconds(
             out = replace(e, left=left, right=right)
             if isinstance(e, Pick) or e.op in ("+", "-"):
                 return out, alike(e.left, lq, e.right, rq)
-            return out, "other" if e.op == "/" and lq == rq == "time" else None
+            if lq == rq == "time":
+                return out, "other" if e.op == "/" else None
+            # Halved, or shared out over a count, a time is still one. By a
+            # field it may not be: that could hold a time of its own.
+            plain_left = lq == "other" or isinstance(e.left, Number)
+            plain_right = rq == "other" or isinstance(e.right, Number)
+            if (lq == "time" and plain_right) or (e.op == "*" and rq == "time" and plain_left):
+                return out, "time"
+            return out, None
         if isinstance(e, Ladder):
             rungs = []
-            answers: list[_Quantity] = []
+            answers: list[tuple[CalcExpr, _Quantity]] = []
             for r in e.rungs:
                 left, lq = walk(r.left)
                 then, tq = walk(r.then)
@@ -4015,11 +4023,15 @@ def _seconds(
                 if r.right is not None:
                     alike(r.left, lq, r.right, rq)
                 rungs.append(replace(r, left=left, then=then, right=right_))
-                answers.append(tq)
+                answers.append((r.then, tq))
             otherwise, oq = walk(e.otherwise)
-            answers.append(oq)
+            answers.append((e.otherwise, oq))
+            timed = next((a for a in answers if a[1] == "time"), None)
+            if timed is not None:
+                for answer in answers:
+                    alike(*timed, *answer)
             return replace(e, rungs=tuple(rungs), otherwise=otherwise), (
-                "time" if "time" in answers else None
+                "time" if timed is not None else None
             )
         return e, held(e)
 
