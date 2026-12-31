@@ -228,7 +228,7 @@ def parse_instant(text: str) -> float | None:
 def day_in(epoch_ms: float, zone: str | None) -> str:
     """Which calendar day an instant falls on, in a named zone.
 
-    A bare `by day` means UTC, and that is a choice a definition makes rather
+    A bare `day(...)` means UTC, and that is a choice a definition makes rather
     than a default it falls into: two figures on one card, one cut by UTC days
     and one by the tenant's, would be two rows headed "30d" measuring two
     different months.

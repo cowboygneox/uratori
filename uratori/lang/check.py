@@ -472,19 +472,10 @@ class _Checker:
             named=True,
         )
         parts = _index_fields(d.spec)
-        subject = parts[0] if parts and parts[0] is not part else None
-        if subject is None:
-            # No subject part: the record being bucketed is the thing, so the
-            # calendar has to be on it.
-            if zone.kind != d.kind:
-                raise CheckError(
-                    f"{what} buckets {d.kind} records with no subject part, so "
-                    f"the calendar is read off the record itself -- but it names "
-                    f"{zone.kind}.{zone.field}. Name a field on {d.kind}, or give the "
-                    "group a subject part whose records carry the calendar.",
-                    d.line,
-                )
-            return
+        # Always there: only a time can be cut by a calendar, and `group by`
+        # and `scoped by` both put somebody first.
+        assert parts and parts[0] is not part
+        subject = parts[0]
         if subject.through is not None and subject.through.kind != zone.kind:
             raise CheckError(
                 f"{what} fans out by {subject.through.kind} and reads its "
@@ -511,57 +502,25 @@ class _Checker:
     """
 
     def _check_span(self, d: IndexDecl, part: IndexField, what: str) -> None:
-        """The shape rules for `<from> until <to> by <grain>`.
+        """Which calendars a stretch between two times may be cut by.
 
-        Structural only -- whether the two ends are moments is checked against
-        the declared world in `_index_fields_exist`, beside the near end's own
-        rule, so the pair cannot drift apart.
+        The parser has already seen to it that there is one. Whether the two
+        ends are moments is checked in `_index_fields_exist`, beside the near
+        end's own rule, so the pair cannot drift apart.
         """
+        ends = f"{part.field} until {part.until}"
         if part.select is not None:
-            # Before the missing-grain rule, not after it: `_bucket_rule`
-            # answers a grain *or* a selective rule and never both, so a
-            # selective span arrives here with `truncate` unset -- and tested
-            # in the other order this said "gives no grain" to an author who
-            # had written one, and the message below could never be shown.
             raise CheckError(
-                f"{what} spans {part.field} until {part.until} by "
-                f"{part.select}. A selective rule picks one day a month and is "
-                "deliberately partial; a span enumerates a stretch. The two say "
-                "opposite things about what membership means.",
-                d.line,
-            )
-        if part.truncate is None:
-            raise CheckError(
-                f"{what} spans {part.field} until {part.until} and gives no grain. "
-                "There is nothing to enumerate between two instants without one -- "
-                "write `by week`, `by day`, or another grain, and the record joins "
-                "every bucket the two ends cross.",
+                f"{what} asks which {part.select} a stretch falls on, and it covers every "
+                f"day between its ends. Write `day({ends})`, or put one time in it: "
+                f"`{part.select}({part.field})`.",
                 d.line,
             )
         if part.truncate not in self._SPANNABLE:
             raise CheckError(
-                f"{what} spans {part.field} until {part.until} by {part.truncate}, "
-                "and a pass cannot honour that. Membership across a span moves with "
-                "the clock, and a pass is the only clock it has -- so a rule owing new "
-                f"buckets every {part.truncate} gets one per sync. Span at day grain "
-                "or coarser.",
-                d.line,
-            )
-        if part.through is not None:
-            raise CheckError(
-                f"{what} spans {part.field} until {part.until} and resolves through "
-                f"{part.through.kind}. A `through` maps one value onto the ids that own "
-                "it, which is a question about a subject; a span is a question about a "
-                "stretch of calendar. Put the two in separate parts.",
-                d.line,
-            )
-        if part.overdue_to_current and part.truncate not in self._SPANNABLE:
-            raise CheckError(
-                f"{what} carries overdue {part.truncate}s, and a pass cannot honour "
-                "that. The carried bucket is the current period, which moves with the "
-                "clock, and a pass is the only clock membership has -- so a rule owing "
-                f"a new current bucket every {part.truncate} gets one per sync. Use day "
-                "grain or coarser.",
+                f"{what} cuts a stretch of time by the {part.truncate}. Its records would "
+                f"join a new {part.truncate} each time one began, which is more often than "
+                f"anything is recalculated. Write `day({ends})` or longer.",
                 d.line,
             )
 
@@ -583,9 +542,8 @@ class _Checker:
                 self._record_field(part.through.kind, part.through.path, what, d.line)
             if (part.truncate is not None or part.select is not None) and node.type != "moment":
                 raise CheckError(
-                    f"{what} buckets {part.field} by {part.truncate or part.select}, and "
-                    f"{part.field} is a {node.type}. A time bucket reads an instant, so "
-                    "it needs a moment.",
+                    f"{what} needs a time, and {part.field} is a {node.type}. Name a "
+                    "field that is a moment.",
                     d.line,
                 )
             if part.until is not None:
@@ -599,10 +557,8 @@ class _Checker:
                 far_node, far_crossed = far
                 if far_node.type != "moment":
                     raise CheckError(
-                        f"{what} spans {part.field} until {part.until}, and {part.until} "
-                        f"is a {far_node.type}. A span runs between two instants -- with "
-                        "a far end that is not one there are no buckets between them, "
-                        "and the group holds nothing at all.",
+                        f"{what} needs a time at both ends, and {part.until} is a "
+                        f"{far_node.type}. Name a field that is a moment.",
                         d.line,
                     )
                 if far_crossed:

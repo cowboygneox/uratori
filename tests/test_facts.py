@@ -188,7 +188,7 @@ def test_a_selective_rule_needs_a_moment_like_any_time_bucket() -> None:
     refuses it exactly as it refuses `by day` over a text."""
     refuses(
         counted(by="ref, first monday of month(status)"),
-        "needs a moment",
+        "is a moment",
     )
 
 

@@ -1311,7 +1311,7 @@ def test_a_selective_rule_cannot_be_spanned() -> None:
     """
     with pytest.raises(CheckError) as caught:
         compile_world(filed('first monday of month(starts_at until ends_at) in ad_account.timezone'))
-    assert "selective rule" in str(caught.value)
+    assert "every day between its ends" in str(caught.value)
 
 
 def test_the_clip_clause_needs_a_span_and_must_name_the_right_grain() -> None:

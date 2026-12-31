@@ -89,7 +89,7 @@ class FactDecl:
 Truncation: TypeAlias = Literal[
     "minute", "15 minutes", "hour", "day", "week", "month", "quarter"
 ]
-"""`mergedAt by day` -- how a raw value is reduced before it becomes a key.
+"""`day(merged_at)` -- how a raw value is reduced before it becomes a key.
 
 The one place calendar vocabulary is welcome, because it is a declaration:
 a truncation decides how many values a figure has and which one an event
@@ -150,8 +150,7 @@ class Zone:
 
     `kind` is a fact kind, and the record is the one keyed by the bucket's
     **subject** -- part one of a composite, resolved through its hop where it
-    has one. For a group with no subject part (a bare `from set_at by day`)
-    it is the record being bucketed, and the kind must be that record's own.
+    has one. There is always one: `group by` names somebody before any time.
 
     Written as `<kind>.<field>` so a reader can see which record without
     tracing the group's first part, and so the checker can refuse the

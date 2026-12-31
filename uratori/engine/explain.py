@@ -438,7 +438,7 @@ class _Explainer:
                 code=f"{before_it} {code}",
                 rule=rule,
                 line=line,
-                    record_kind=kind,
+                record_kind=kind,
                 before=len(before),
                 after=len(after),
                 columns=columns,
