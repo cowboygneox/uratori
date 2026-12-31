@@ -1031,10 +1031,11 @@ def router(frame_ancestors: str, *, edit: bool = False) -> APIRouter:
             # deferred its pass left this tenant owing a FULL one, and an
             # editor pass that ran incremental over that gap would settle
             # the debt's flag without paying it.
-            full = body.full or await db.deferred(s.pool, tenant)
-            report = await facade.run(tenant, full=full)
-            if full:
-                await db.clear_deferred(s.pool, tenant)
+            owed = await db.deferred(s.pool, tenant)
+            full = body.full or owed
+            await db.mark_deferred(s.pool, tenant)
+            report = await facade.run(tenant, full=full, owed=owed)
+            await db.clear_deferred(s.pool, tenant)
             out = run_out(report, world, library, written=0, deleted=0)
             await record_pass(s, tenant, "run", full=full, out=out)
             # The editor's pass reaches the socket exactly as the API's does:

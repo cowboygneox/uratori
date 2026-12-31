@@ -305,14 +305,14 @@ Some situations rebuild a figure from all facts rather than incrementally:
   pointer no longer matches, and the next pass rebuilds that figure -- and
   only that figure -- from scratch.
 - **A pass that observed a deletion runs full, whatever shape it had.** The
-  warm path honours a deletion list, but the cold branch -- the ordinary
-  state between a deploy and the next sync -- never reads it. A deletion
-  arriving while any pointer is stale would be dropped on the floor, and the
-  departed record would keep its index memberships until the next full pass.
-  Rather than depend on the caller noticing that window, the engine escalates
-  every deleting pass to full: correct in every branch by construction, and a
-  full recompute is a fair price on the rare pass that reports something
-  gone.
+  warm path honours a deletion list, but escalating every deleting pass is
+  correct by construction, and a full recompute is a fair price on the rare
+  pass that reports something gone.
+- **A pass that never finished.** Facts are kept before the pass over them
+  runs, so one that dies part way (the database going away, a deploy) leaves
+  records no figure has heard of. The service marks the tenant as owing a full
+  pass in the same transaction that keeps the facts, and only a finished pass
+  clears it.
 - **A moved record of a kind groups only resolve *through* runs full**, for
   the same reason from the other direction. Consider
   `group shop_order.carried_by from courier_ref through shop_courier.handles`:

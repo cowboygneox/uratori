@@ -417,8 +417,10 @@ a clock measure rather than by the same rule: a clock measure decays every
 second, but membership does not -- a record crosses this line once, on a
 knowable day, and until it does the answer is unchanged. The question is not
 "is this value decaying" but "how long may the crossing go unnoticed", and the
-answer is *until the next full pass*. That only holds because the threshold is
-in days; the unit is fixed precisely so the unsafe version cannot be written.
+answer is *until the first pass of the next day*: age is judged as of midnight
+UTC, and the first pass after one refiles the filter and recalculates whatever
+reads it. That only holds because the threshold is in days; the unit is fixed
+precisely so the unsafe version cannot be written.
 A record whose moment cannot be read is in **no** age bucket -- an absent
 timestamp is not evidence of age.
 
@@ -478,9 +480,11 @@ subject and one more is all a value key can hold, and the checker says so at
 the figure, not the group. This is what lets a figure be per-person *and*
 per-day, or
 per-person *and* per-source, without the engine learning a second scope
-dimension. Because `@` joins the halves, a key value containing `@` is refused
-outright rather than encoded -- a subject that decomposes into the wrong pair
-is silent, and a refusal is not.
+dimension. Because `@` joins the halves, a record of a kind that figures are
+about may not have `@` in its key: the write is refused, naming the record,
+rather than encoded -- a subject that decomposes into the wrong pair is silent,
+and a refusal is not. A record that *names* such a key in a field is in no
+bucket, like one naming anybody else who is not there.
 
 `by day` truncates an instant to a calendar day. `in ...` names *whose*
 calendar, and it takes either shape a threshold does:
@@ -1272,13 +1276,12 @@ three**, so the rows are byte-identical whichever asked:
 - **A pass.** Every pass extends every carried figure to the bucket
   containing the pass's own instant. The pass is the event that notices time;
   the clock never is one.
-- **A read.** A read that finds an unmaterialised bucket materialises it in
-  place and then serves it, so a screen between passes is never told "never
-  computed" about a value that has demonstrably been in force for months.
-  Concurrent first-readers race benignly: both compute the same rows, and an
-  insert-or-nothing write decides which one counts as having created each.
+- **A read.** A read past the last pass works the missing buckets out, shows
+  them and stores nothing, so a screen between passes is never told "never
+  computed" about a value that has demonstrably been in force for months. The
+  next pass stores them and recalculates what reads them.
 
-Three code paths writing these rows would be three chances to disagree, and
+Three code paths working these rows out would be three chances to disagree, and
 every row would look plausible. A pass's **run report** names the figures it
 carried, so "the pass ran and moved nothing" stays a different finding from
 "the pass never reached this figure" -- which, for a construct whose whole

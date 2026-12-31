@@ -159,60 +159,24 @@ async def test_a_full_pass_still_rebuilds_everything() -> None:
     }
 
 
-async def test_the_legacy_stamp_seeds_an_up_to_date_tenant() -> None:
-    """The pre-0.7 store held one whole-set stamp. A tenant whose stamp
-    matches the current library was fully built the day before the upgrade,
-    and its first pass after must not pay for a rebuild it does not owe --
-    the stamp converts to per-index versions and retires."""
+async def test_a_store_from_before_per_grouping_stamps_is_filed_afresh() -> None:
+    """The pre-0.7 store held one whole-set stamp. It can say which definitions
+    the groupings were cut by, and not that the engine which cut them filed
+    every record, so even a matching one is no reason to skip the rebuild."""
     from uratori.engine.engine import _index_set_version
 
     store, facts = Ledger(), MemoryFactStore()
     _seed(facts)
     library = compile_source(BASE)
     await Engine(store, facts, library, WORLD).run(TENANT, full=True)
-
-    # What an upgrade finds: membership rows present, per-index versions
-    # absent, the old stamp still standing. Planted through the memory
-    # store's own legacy fields, which exist exactly to model this state.
     store._index_stamps.clear()
     store._index_sets[TENANT] = _index_set_version(library)
 
     store.rebuilt.clear()
     await Engine(store, facts, library, WORLD).run(TENANT)
-    assert store.rebuilt == [], (
-        "the stamp said every grouping was current; rebuilding anyway taxes "
-        "every tenant once per upgrade for nothing"
-    )
-    assert (await store.index_stamps(TENANT)).keys() == {
-        "work_issue.assigned_to",
-        "work_issue.active",
-    }
-    assert await store.legacy_index_set(TENANT) is None, (
-        "the stamp must retire once converted, or it shadows every later save"
-    )
-
-
-async def test_a_stale_legacy_stamp_forces_the_rebuild_it_names() -> None:
-    """The other side of the seed rule: a stamp naming a different set means
-    the buckets were built under other definitions, and trusting them would
-    serve memberships nobody defined."""
-    from uratori.engine.engine import _index_set_version
-
-    store, facts = Ledger(), MemoryFactStore()
-    _seed(facts)
-    old = compile_source(BASE)
-    await Engine(store, facts, old, WORLD).run(TENANT, full=True)
-    store._index_stamps.clear()
-    store._index_sets[TENANT] = _index_set_version(old)
-
-    store.rebuilt.clear()
-    grown = compile_source(BASE + PARKED)
-    await Engine(store, facts, grown, WORLD).run(TENANT)
-    assert set(store.rebuilt) == {
-        "work_issue.assigned_to",
-        "work_issue.active",
-        "work_issue.parked",
-    }
+    everything = {"work_issue.assigned_to", "work_issue.active"}
+    assert set(store.rebuilt) == everything
+    assert (await store.index_stamps(TENANT)).keys() == everything
     assert await store.legacy_index_set(TENANT) is None
 
 

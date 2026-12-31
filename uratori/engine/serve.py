@@ -388,6 +388,72 @@ def _level_word(word: str | None) -> Level:
 # ------------------------------------------------------------ evidence --
 
 
+async def _ahead(
+    store: EngineStore,
+    library: Library,
+    tenant: str,
+    plan: FigurePlan,
+    facts: FactSource | None,
+    *,
+    at_ms: float,
+    base: str | None = None,
+) -> list[StoredValue]:
+    """The rows a pass at this instant would add to a carried figure, for one
+    subject or for all of them. Worked out by the pass's own function, and not
+    stored."""
+    zone = zone_ref(library, plan)
+    keys = await store.bucket_keys(tenant, plan.scope_index or "")
+    try:
+        added = await _fill(
+            store,
+            plan,
+            tenant,
+            {subject_of(key) for key in keys} if base is None else {base},
+            at_ms=at_ms,
+            zones=await subject_zones(facts, tenant, zone) if facts is not None else {},
+            written=zone.named if zone is not None else None,
+            trigger="read",
+        )
+    except CarryReachExceeded as refused:
+        # The same refusal the window's own reach ceiling gives, and it wears
+        # the same clothes: a `WindowError` the HTTP door answers 422 with,
+        # because the fix is the caller's or the definition's. Escaping as a
+        # bare ValueError made it a 500, which says the server misbehaved.
+        raise WindowError(str(refused)) from None
+    return [StoredValue(r.subject, r.after, r.members, r.label) for r in added]
+
+
+def _beside(
+    rows: Sequence[StoredValue], added: Sequence[StoredValue], frm: str, to: str
+) -> list[StoredValue]:
+    """Stored rows with the ones not stored yet, each bucket once. A pass may
+    land between working the second lot out and fetching the first, and then
+    what it stored is the answer."""
+    held = {row.subject: row for row in rows}
+    for row in added:
+        if frm <= (tail_of(row.subject) or "") <= to:
+            held.setdefault(row.subject, row)
+    return list(held.values())
+
+
+async def value_shown(
+    store: EngineStore,
+    library: Library,
+    tenant: str,
+    plan: FigurePlan,
+    subject: str,
+    facts: FactSource,
+) -> StoredValue | None:
+    """One row as a screen shows it: stored, or carried to a bucket no pass has
+    reached yet. A number a reading shows can be asked where it came from."""
+    stored = await store.value(tenant, plan.name, plan.version, subject)
+    if stored is not None or not plan.carried:
+        return stored
+    base = subject_of(subject)
+    added = await _ahead(store, library, tenant, plan, facts, at_ms=now_ms(), base=base)
+    return next((row for row in added if row.subject == subject), None)
+
+
 async def serve_evidence(
     store: EngineStore,
     facts: FactSource,
@@ -411,7 +477,7 @@ async def serve_evidence(
             figure=plan.name, version=plan.version, subject=subject, state=state
         )
 
-    stored = await store.value(tenant, plan.name, plan.version, subject)
+    stored = await value_shown(store, library, tenant, plan, subject, facts)
     if stored is None:
         return None
 
@@ -835,53 +901,23 @@ async def serve_reading(
     all_labels = covering
 
     subjects: list[Subject] = []
+    added: list[StoredValue] = []
     if isinstance(state, Ok) and all_labels:
         if source.carried:
-            # **Lazy fill on first read.** A pass extends a carried figure to
-            # the bucket it ran in, so between passes the present bucket has
-            # no row -- and a screen asking for it would be told "never
-            # computed" about a value that has demonstrably been in force for
-            # months. A read that finds an unmaterialised bucket materialises
-            # it, through the same function the pass uses, and then serves it.
-            #
-            # Legal for exactly one reason: a carried row is deterministic and
-            # **time-invariant**. September's answer is the same answer for
-            # ever once September exists, so writing it during a read cannot
-            # make the store disagree with a pass. Nothing clock-*derived*
-            # could be stored from here -- only the question of whether a
-            # bucket exists yet is clock-dependent, and that is what the read
-            # is answering.
-            #
-            # Concurrent first-readers race benignly: both compute identical
-            # rows, and the insert-or-nothing write lets exactly one of them
-            # count as having created each.
-            try:
-                await _fill(
-                    store,
-                    source,
-                    tenant,
-                {
-                    subject_of(key)
-                    for key in await store.bucket_keys(tenant, source.scope_index or "")
-                },
-                    at_ms=fill_at,
-                    zones=zones if written is None else {},
-                    written=written,
-                    trigger="read",
-                )
-            except CarryReachExceeded as refused:
-                # The same refusal the window's own reach ceiling gives, and
-                # it wears the same clothes: a `WindowError` the HTTP door
-                # answers 422 with, because the fix is the caller's or the
-                # definition's. Escaping as a bare ValueError made it a 500,
-                # which says the server misbehaved.
-                raise WindowError(str(refused)) from None
+            # A pass extends a carried figure to the bucket it ran in, so
+            # between passes the present bucket has no row -- and a screen
+            # asking for it would be told "never computed" about a value that
+            # has demonstrably been in force for months. The missing buckets
+            # are worked out here by the same function the pass uses, shown,
+            # and **not stored**: a row filed by a read is one the next pass
+            # finds already there, so nothing that reads it is recalculated.
+            added = await _ahead(store, library, tenant, source, facts, at_ms=fill_at)
         rows = await store.values_in_range(
             tenant, source.name, source.version, min(all_labels), max(all_labels)
         )
         by_subject: dict[str, list[tuple[str, Value]]] = {}
         names: dict[str, str] = {}
-        for stored in rows:
+        for stored in _beside(rows, added, min(all_labels), max(all_labels)):
             base = subject_of(stored.subject)
             label = stored.subject.split(SEPARATOR, 1)[1]
             by_subject.setdefault(base, []).append((label, stored.value))
@@ -892,7 +928,7 @@ async def serve_reading(
         # below, so the window's total is judged against the total of the goal
         # across those buckets rather than against one bucket's worth of it.
         goals = await _band_goals(
-            store, library, tenant, plan, min(all_labels), max(all_labels)
+            store, library, tenant, plan, facts, min(all_labels), max(all_labels), at_ms=fill_at
         )
 
         if pool is not None:
@@ -1116,8 +1152,11 @@ async def _band_goals(
     library: Library,
     tenant: str,
     plan: ReadingPlan,
+    facts: FactSource | None,
     frm: str,
     to: str,
+    *,
+    at_ms: float,
 ) -> dict[str, dict[str, list[tuple[str, Value]]]]:
     """Every goal figure a reading's band names, by figure and by subject.
 
@@ -1138,7 +1177,11 @@ async def _band_goals(
         if not isinstance(await availability(store, library, tenant, goal), Ok):
             continue
         held: dict[str, list[tuple[str, Value]]] = {}
-        for stored in await store.values_in_range(tenant, goal.name, goal.version, frm, to):
+        added = (
+            await _ahead(store, library, tenant, goal, facts, at_ms=at_ms) if goal.carried else []
+        )
+        rows = await store.values_in_range(tenant, goal.name, goal.version, frm, to)
+        for stored in _beside(rows, added, frm, to):
             if SEPARATOR not in stored.subject:  # pragma: no cover - grain is checked
                 continue
             base, label = stored.subject.split(SEPARATOR, 1)

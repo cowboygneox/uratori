@@ -28,6 +28,8 @@ figure's name is the claim the other three back up.
 
 from __future__ import annotations
 
+from typing import Any
+
 import pytest
 
 from uratori import CheckError, Schema, SyntaxError_, compile_source
@@ -794,7 +796,7 @@ async def test_a_read_after_the_pass_fills_the_buckets_time_has_added() -> None:
     Told "never computed" there, a screen would report an absence for a value
     that has demonstrably been in force for months -- which is exactly the
     wrong answer for a figure whose whole point is that it persists. The read
-    materialises what time has added and then serves it.
+    works out what time has added and serves it.
     """
     from uratori.engine.serve import serve_reading
 
@@ -810,84 +812,41 @@ async def test_a_read_after_the_pass_fills_the_buckets_time_has_added() -> None:
     result = await serve_reading(
         store, library, "t1", plan, [3], at_ms=later, facts=facts
     )
-    after = {r.subject for r in await store.values("t1", figure.name, figure.version)}
-    assert {"s1@2026-09", "s1@2026-10"} <= after, (
-        "a read found unmaterialised buckets and served an absence instead of "
-        f"filling them: {sorted(after)}"
-    )
     window = result.subjects[0].windows[0]
     assert window.median == 1500.0, "the carried value did not reach the reader"
 
 
-async def test_the_read_writes_the_same_rows_a_pass_would_have() -> None:
-    """The third trigger, held to the same claim as the other two.
-
-    One world is filled by a read at October; another by a pass at October.
-    Every row must match -- value and evidence -- or the lazy path is a
-    second implementation wearing the first one's name.
-    """
+async def test_a_read_shows_what_a_pass_would_have_stored() -> None:
+    """One world is read in October having last passed in August; another has
+    had its October pass. A reader cannot tell which they are looking at."""
     from uratori.engine.serve import serve_reading
 
     later = 1_792_843_200_000.0  # 2026-10-24T12:00Z
-
-    _, read_store, read_lib, read_facts = await _paced(at=AT)
-    await serve_reading(
-        read_store,
-        read_lib,
-        "t1",
-        read_lib.reading("site.target_pace"),
-        [3],
-        at_ms=later,
-        facts=read_facts,
-    )
-    figure = read_lib.figure("site.target_month")
-    read_rows = {
-        r.subject: (r.value, r.members)
-        for r in await read_store.values("t1", figure.name, figure.version)
-    }
-
-    _, pass_store, pass_lib, _ = await _paced(at=later)
-    pass_figure = pass_lib.figure("site.target_month")
-    pass_rows = {
-        r.subject: (r.value, r.members)
-        for r in await pass_store.values("t1", pass_figure.name, pass_figure.version)
-    }
-
-    assert read_rows == pass_rows, (
-        "the lazy fill and the pass disagree about what a carried bucket says"
-    )
+    shown = []
+    for passed in (AT, later):
+        _, store, library, facts = await _paced(at=passed)
+        plan = library.reading("site.target_pace")
+        result = await serve_reading(store, library, "t1", plan, [3], at_ms=later, facts=facts)
+        shown.append(result.subjects)
+    assert shown[0] == shown[1]
 
 
-async def test_two_first_readers_race_benignly_and_only_one_creates_each_row() -> None:
-    """Both readers compute the same rows, because there is one materialiser
-    -- so the race cannot corrupt anything.
+async def test_a_read_stores_nothing_and_the_next_pass_reports_the_bucket() -> None:
+    """A row a read had filed would be one the pass finds already there: it
+    would report nothing, and recalculate nothing that reads it."""
+    from uratori.engine.serve import serve_reading
 
-    What it must not do is let both *report* having created a bucket: a
-    movement is pushed to every subscribed screen, and the same bucket
-    announced twice is a board that flickers for no reason anybody can point
-    at. The insert-or-nothing write is what settles it.
-    """
-    import asyncio
-
-    from uratori.engine.carry import materialise
-
-    _, store, library, _facts = await _paced(at=AT)
+    engine, store, library, facts = await _paced(at=AT)
     figure = library.figure("site.target_month")
-    later = 1_792_843_200_000.0
-
-    first, second = await asyncio.gather(
-        materialise(
-            store, figure, "t1", ["s1"], at_ms=later, zones={}, trigger="read"
-        ),
-        materialise(
-            store, figure, "t1", ["s1"], at_ms=later, zones={}, trigger="read"
-        ),
+    later = 1_792_843_200_000.0  # 2026-10-24T12:00Z
+    before = await store.values("t1", figure.name, figure.version)
+    await serve_reading(
+        store, library, "t1", library.reading("site.target_pace"), [3], at_ms=later, facts=facts
     )
-    created = [s for s, _, _ in first] + [s for s, _, _ in second]
-    assert len(created) == len(set(created)), (
-        f"a bucket was reported created twice: {sorted(created)}"
-    )
-    assert {"s1@2026-09", "s1@2026-10"} <= set(created)
+    assert await store.values("t1", figure.name, figure.version) == before
+    outcome = await engine.execute("t1", written={}, at_ms=later)
+    told = {c.subject for c in outcome.changes if c.figure == figure.name}
+    assert told == {"s1@2026-09", "s1@2026-10"}
 
 
 async def test_the_run_log_names_the_figures_a_pass_carried() -> None:
@@ -1518,66 +1477,6 @@ figure site.changes:
     )
 
 
-async def test_two_readers_taking_the_same_empty_snapshot_create_each_row_once() -> None:
-    """A real race, not two calls in sequence.
-
-    The in-memory store never yields at an `await`, so two `materialise`
-    calls gathered together simply run one after the other -- the second
-    sees the first's rows in its own snapshot and never reaches the insert
-    at all. That version of this test stayed green with the
-    insert-or-nothing guard removed entirely. Holding both readers at the
-    snapshot until each has taken it is what makes them contend.
-    """
-    import asyncio
-
-    from uratori.engine.carry import materialise
-
-    _, store, library, _facts = await _paced(at=AT)
-    figure = library.figure("site.target_month")
-    later = 1_792_843_200_000.0
-
-    both_have_read = asyncio.Event()
-    arrived = 0
-    real_values = store.values
-    inserts: list[tuple[str, bool]] = []
-    real_insert = store.save_if_absent
-
-    async def values(*a, **k):
-        nonlocal arrived
-        rows = await real_values(*a, **k)
-        arrived += 1
-        if arrived >= 2:
-            both_have_read.set()
-        await both_have_read.wait()
-        return rows
-
-    async def save_if_absent(tenant, name, version, subject, *a, **k):
-        did = await real_insert(tenant, name, version, subject, *a, **k)
-        inserts.append((subject, did))
-        return did
-
-    store.values = values  # type: ignore[method-assign]
-    store.save_if_absent = save_if_absent  # type: ignore[method-assign]
-    try:
-        first, second = await asyncio.gather(
-            materialise(store, figure, "t1", ["s1"], at_ms=later, zones={}, trigger="read"),
-            materialise(store, figure, "t1", ["s1"], at_ms=later, zones={}, trigger="read"),
-        )
-    finally:
-        store.values = real_values  # type: ignore[method-assign]
-        store.save_if_absent = real_insert  # type: ignore[method-assign]
-
-    assert any(not did for _, did in inserts), (
-        "no insert ever lost, so the two readers never actually contended and "
-        "the guard is untested"
-    )
-    created = [s for s, _, _ in first] + [s for s, _, _ in second]
-    assert len(created) == len(set(created)), (
-        f"a bucket was reported created twice: {sorted(created)}"
-    )
-    assert {"s1@2026-09", "s1@2026-10"} <= set(created)
-
-
 async def test_a_new_carried_bucket_reaches_the_push_surface() -> None:
     """A bucket materialised by a pass is a movement, and every screen
     watching the figure has to hear about it.
@@ -2166,3 +2065,96 @@ figure site.revised bucketed:
     with pytest.raises(CheckError) as caught:
         compile_source(world, ONCHANGE)
     assert "crosses a list" in caught.value.message, caught.value.message
+
+
+OCTOBER = 1_792_843_200_000.0  # 2026-10-24T12:00Z
+
+
+async def test_a_bucket_a_reading_shows_can_say_where_it_came_from(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from uratori.engine import serve
+
+    engine, store, library, _ = await _paced(at=AT)
+    monkeypatch.setattr(serve, "now_ms", lambda: OCTOBER)
+    name, plan = "site.target_month", library.figure("site.target_month")
+    ahead = "s1@2026-10"
+    evidence = await engine.evidence("t1", name, ahead)
+    working = await engine.working("t1", name, ahead)
+    assert await store.value("t1", name, plan.version, ahead) is None
+    assert await engine.evidence("t1", name, "s1@2026-11") is None, "it has not begun"
+    await engine.execute("t1", written={}, at_ms=OCTOBER)
+    assert await store.value("t1", name, plan.version, ahead) is not None
+    assert evidence is not None and evidence.members
+    assert evidence == await engine.evidence("t1", name, ahead)
+    assert working is not None and working == await engine.working("t1", name, ahead)
+
+
+async def test_a_pass_landing_inside_a_read_is_not_counted_twice() -> None:
+    from uratori.engine.serve import serve_reading
+
+    engine, store, library, facts = await _paced(at=AT)
+    plan = library.reading("site.target_pace")
+    calm = await serve_reading(store, library, "t1", plan, [3], at_ms=OCTOBER, facts=facts)
+    fetch = store.values_in_range
+
+    async def after_a_pass(*args: Any) -> Any:
+        store.values_in_range = fetch
+        await engine.execute("t1", written={}, at_ms=OCTOBER)
+        return await fetch(*args)
+
+    store.values_in_range = after_a_pass
+    raced = await serve_reading(store, library, "t1", plan, [3], at_ms=OCTOBER, facts=facts)
+    version = library.figure("site.target_month").version
+    assert await store.value("t1", "site.target_month", version, "s1@2026-10")
+    assert raced.subjects == calm.subjects
+
+
+async def test_an_older_window_lists_nobody_for_what_came_after_it() -> None:
+    from uratori import WindowSpec
+    from uratori.engine.serve import serve_reading
+
+    early = 1_754_308_800_000.0  # 2025-08-04T12:00Z
+    engine, store, library, facts = await _paced(at=early)
+    facts.put("t1", "site", "s2", {"name": "Late", "timezone": "UTC"})
+    facts.put("t1", "setting_change", "late", {
+        "site_id": "s2",
+        "setting": "target_minutes",
+        "value": 9,
+        "set_at": "2026-08-10T00:00:00Z",
+        "set_by": "x",
+    })
+    await engine.execute("t1", written={"site": ["s2"], "setting_change": ["late"]}, at_ms=AT)
+    plan = library.reading("site.target_pace")
+    window = [WindowSpec(4, 5)]
+    read = await serve_reading(store, library, "t1", plan, window, at_ms=OCTOBER, facts=facts)
+    assert "s2" not in {s.id for s in read.subjects}
+    await engine.execute("t1", written={}, at_ms=OCTOBER)
+    passed = await serve_reading(store, library, "t1", plan, window, at_ms=OCTOBER, facts=facts)
+    assert read.subjects == passed.subjects
+
+
+async def test_a_reading_is_judged_against_a_goal_carried_as_far_as_it_is() -> None:
+    from uratori import MemoryEngineStore, MemoryFactStore, Uratori
+    from uratori.engine.serve import serve_reading
+
+    goal = CARRIED.replace("site.target_month", "site.goal_month")
+    judged = PACE.replace("    depends:\n        t =", """    band on median:
+        when value >= site.goal_month then "met"
+        otherwise "short"
+
+    depends:
+        t =""")
+    assert judged != PACE
+    library = compile_world(judged + goal)
+    _, _, _, facts = await _paced(at=AT)
+    assert isinstance(facts, MemoryFactStore)
+    engine = Uratori(schema=ONCHANGE, library=library, store=MemoryEngineStore(), facts=facts)
+    await engine.run("t1", full=True, at_ms=AT)
+    plan = library.reading("site.target_pace")
+    store = engine._store
+    before = await serve_reading(store, library, "t1", plan, [1], at_ms=OCTOBER, facts=facts)
+    await engine.execute("t1", written={}, at_ms=OCTOBER)
+    after = await serve_reading(store, library, "t1", plan, [1], at_ms=OCTOBER, facts=facts)
+    assert after.subjects[0].windows[0].level == "met"
+    assert before.subjects == after.subjects

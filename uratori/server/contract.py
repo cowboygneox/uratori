@@ -300,8 +300,9 @@ class RunOut(BaseModel):
     Named rather than counted so "the pass ran and moved nothing" stays a
     different finding from "the pass never reached this figure" -- which,
     for a construct whose whole job is to fill buckets nobody wrote records
-    into, is otherwise impossible to tell apart from outside. A lazy fill on
-    a read is the other trigger and never appears here.
+    into, is otherwise impossible to tell apart from outside. A read past the
+    last pass shows the missing buckets without storing them, and never
+    appears here.
 
     Defaulted, so a client written before carried figures existed reads a
     run report unchanged."""

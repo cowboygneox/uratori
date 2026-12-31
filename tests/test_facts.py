@@ -979,3 +979,17 @@ def test_the_data_screen_can_cite_a_fact() -> None:
     assert "as the provider last showed it" in declaration_prose(library, "shop_order")
     body = declaration_source(library, "shop_order")
     assert body is not None and "placed_at as moment" in body
+
+
+@pytest.mark.parametrize("kind", ["courier", "depot"])
+def test_a_key_that_would_split_in_two_is_refused_before_it_is_kept(kind: str) -> None:
+    """Let in, one such record failed every later pass for the whole tenant."""
+    from uratori import Schema, compile_source, verify_writes
+
+    from .test_recalculation import source
+
+    kinds = frozenset({"courier", "depot", "order"})
+    library = compile_source(source(through=False), Schema(kinds=frozenset()))
+    with pytest.raises(FactError, match='may not contain "@"'):
+        verify_writes(library, kinds, {kind: {"a@b.example": {"name": "Aki"}}})
+    verify_writes(library, kinds, {kind: {"a": {"name": "a@b.example"}}})

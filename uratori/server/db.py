@@ -210,8 +210,11 @@ async def save_world(
     )
 
 
-async def mark_deferred(pool: asyncpg.Pool[Any], tenant: str) -> None:
-    await pool.execute(
+async def mark_deferred(at: Any, tenant: str) -> None:
+    """This tenant's stored values may not describe its facts: the next pass
+    has to be a full one. Set before every pass and cleared by the end of it,
+    so one that never got there leaves the mark behind."""
+    await at.execute(
         "insert into import_debt (tenant_id) values ($1) on conflict do nothing", tenant
     )
 

@@ -693,7 +693,12 @@ def buckets_of(
             # staleness rule nobody has stated, and guessing one files records
             # under a line the definition never drew.
             return []
-        age_days = (now_ms - moment) / 86_400_000
+        # As of the midnight (UTC) this day began at, not the moment of the
+        # pass. The filter is rebuilt on the first pass of a new day, so any
+        # finer clock would file what is written this afternoon by one line
+        # and everything already here by another.
+        midnight = now_ms - now_ms % 86_400_000
+        age_days = (midnight - moment) / 86_400_000
         inside = age_days >= days if spec.direction == "older" else age_days < days
         return [""] if inside else []
 
@@ -725,7 +730,11 @@ def buckets_of(
                 # a pair key with a hole in it is not a pair.
                 return []
             combos = grown
-        return [compose(c) for c in combos]
+        # Nobody can be called something with the separator in it, so a record
+        # naming somebody who is belongs to nobody, like any other name that
+        # matches no record. Raising here stopped the whole pass, and every
+        # pass after it, over one value in one field.
+        return [compose(c) for c in combos if not any(SEPARATOR in part for part in c)]
 
     assert_never(spec)
 

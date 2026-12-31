@@ -19,7 +19,7 @@ import asyncpg
 import httpx
 import pytest
 
-from uratori import compile_source
+from uratori import Uratori, compile_source
 from uratori.server import create_app
 
 from .test_schema import COURIER_SOURCE, COURIER_WORLD
@@ -1910,3 +1910,106 @@ async def test_an_unscoped_projection_still_refuses_subject_over_http(
     )
     assert got.status_code == 422, got.text
     assert "pooling is a reading's operation" in got.text
+
+
+async def test_a_pass_that_dies_is_made_good_by_the_next_one(
+    server: Server, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The facts are kept before the pass runs. One that dies there leaves
+    records no figure has heard of, and sending them again finds nothing
+    changed -- so the numbers were wrong until somebody forced a rebuild."""
+    from uratori.engine.engine import Engine
+
+    http = server.http
+    await _teach(http)
+    order = {"courier_id": "c1", "status": "open", "placed_at": "2026-08-20T09:00:00Z"}
+    first = {
+        "shop_courier": {"c1": {"name": "Aki"}},
+        "shop_order": {"o1": {"ref": "O1", **order}},
+    }
+    assert (await http.post("/tenants/t1/facts", json={"writes": first})).status_code == 200
+
+    async def dies(*_: object, **__: object) -> None:
+        raise ConnectionError("the database went away")
+
+    second = {"writes": {"shop_order": {"o2": {"ref": "O2", **order}}}}
+    with monkeypatch.context() as broken:
+        broken.setattr(Engine, "_recalculate", dies)
+        with pytest.raises(ConnectionError):
+            await http.post("/tenants/t1/facts", json=second)
+
+    again = await http.post("/tenants/t1/facts", json=second)
+    assert again.json()["written"] == 0, "the control: nothing is new to it the second time"
+    assert again.json()["changed"] > 0, "the order was kept and never counted"
+    settled = await http.post("/tenants/t1/facts", json=second)
+    assert settled.json()["changed"] == 0
+    assert settled.json()["rebuilt"] == [], "the debt is paid once"
+
+
+async def test_a_pass_over_nothing_new_is_owed_too_if_it_dies(
+    server: Server, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from uratori.engine.engine import Engine
+
+    http = server.http
+    await _teach(http)
+    batch = {"writes": {"shop_courier": {"c1": {"name": "Aki"}}}}
+    assert (await http.post("/tenants/t1/facts", json=batch)).status_code == 200
+
+    async def dies(*_: object, **__: object) -> None:
+        raise ConnectionError("the database went away")
+
+    owed = "select count(*) from import_debt where tenant_id = 't1'"
+    pool = server.app.state.uratori.pool
+    assert await pool.fetchval(owed) == 0
+    with monkeypatch.context() as broken:
+        broken.setattr(Engine, "_recalculate", dies)
+        with pytest.raises(ConnectionError):
+            await http.post("/tenants/t1/facts", json=batch)
+    assert await pool.fetchval(owed) == 1
+    assert (await http.post("/tenants/t1/facts", json=batch)).status_code == 200
+    assert await pool.fetchval(owed) == 0
+
+
+@pytest.mark.parametrize("door", ["/tenants/t1/runs", "/ui/api/tenants/t1/runs"])
+async def test_a_run_that_dies_is_owed_and_the_next_pass_tells_everybody(
+    server: Server, monkeypatch: pytest.MonkeyPatch, door: str
+) -> None:
+    from uratori.engine.engine import Engine
+
+    http = server.http
+    await _teach(http)
+    batch = {"writes": {"shop_courier": {"c1": {"name": "Aki"}}}}
+    first = await http.post("/tenants/t1/facts", json=batch)
+    assert first.status_code == 200
+    quiet = await http.post("/tenants/t1/facts", json=batch)
+
+    async def dies(*_: object, **__: object) -> None:
+        raise ConnectionError("the database went away")
+
+    async def broken_run() -> None:
+        with monkeypatch.context() as broken:
+            broken.setattr(Engine, "run", dies)
+            with pytest.raises(ConnectionError):
+                await http.post(door, json={})
+
+    # It cannot know what the one before it moved, so it names every figure,
+    # whichever door it comes through itself.
+    await broken_run()
+    told = (await http.post("/tenants/t1/facts", json=batch)).json()["moved"]
+    figures = {row["figure"] for row in first.json()["shown"]}
+    assert figures and not figures & set(quiet.json()["moved"])
+    assert figures <= set(told)
+
+    named: list[set[str]] = []
+    run = Uratori.run
+
+    async def listening(*args: Any, **kwargs: Any) -> Any:
+        report = await run(*args, **kwargs)
+        named.append(set(report.moved))
+        return report
+
+    await broken_run()
+    monkeypatch.setattr(Uratori, "run", listening)
+    assert (await http.post(door, json={})).status_code == 200
+    assert figures <= named[0]

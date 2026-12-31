@@ -99,6 +99,9 @@ class MemoryEngineStore:
         self._pointers[(tenant, name)] = pointer
         return True
 
+    async def drop_pointer(self, tenant: str, name: str) -> None:
+        self._pointers.pop((tenant, name), None)
+
     async def index_stamps(self, tenant: str) -> dict[str, Pointer]:
         return {
             index: stamp
@@ -254,24 +257,6 @@ class MemoryEngineStore:
         self._values[(tenant, name, version, subject)] = StoredValue(
             subject=subject, value=value, members=tuple(members), label=label
         )
-
-    async def save_if_absent(
-        self,
-        tenant: str,
-        name: str,
-        version: str,
-        subject: str,
-        value: Value,
-        members: Iterable[str],
-        label: str,
-    ) -> bool:
-        key = (tenant, name, version, subject)
-        if key in self._values:
-            return False
-        self._values[key] = StoredValue(
-            subject=subject, value=value, members=tuple(members), label=label
-        )
-        return True
 
     async def remove(self, tenant: str, name: str, version: str, subject: str) -> None:
         self._values.pop((tenant, name, version, subject), None)
