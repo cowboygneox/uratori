@@ -165,7 +165,7 @@ class Engine:
             # A cold pass **recomputes** rather than fills gaps: the reason it is
             # cold is that a definition or a dial moved, so the values that
             # already exist are exactly the ones that may now be wrong.
-            changes.extend(await self._backfill(tenant, only=only, gaps_only=False))
+            changes.extend(await self._backfill(tenant, only=only))
             rebuilt = tuple(sorted(only)) if only is not None else tuple(p.name for p in lib.figures)
             for plan in lib.figures:
                 await self._store.set_pointer(
@@ -217,9 +217,7 @@ class Engine:
                         healed.add(plan.name)
                 if healed:
                     changes.extend(
-                        await self._backfill(
-                            tenant, only=healed, gaps_only=False
-                        )
+                        await self._backfill(tenant, only=healed)
                     )
                     rebuilt = tuple(sorted(healed))
                     changes.extend(
@@ -266,7 +264,7 @@ class Engine:
                 # pass; an embedding host that mutates its FactSource out of
                 # band and polls a bare run() must reconcile with `written=`
                 # or `full` -- see `Uratori.run`.
-                changes.extend(await self._backfill(tenant))
+                changes.extend(await self._recompute(tenant, {}, fill_gaps=True))
 
         # **Extension on every pass.** The pass is the event that notices
         # time -- the clock itself never is one, which is the whole reason a
@@ -287,10 +285,9 @@ class Engine:
         for plan in lib.figures:
             if not plan.carried or plan.scope_index is None:
                 continue
-            bases = {
-                subject_of(key)
-                for key in await self._store.bucket_keys(tenant, plan.scope_index)
-            }
+            # Everybody here, not only whoever has a bucket: somebody whose
+            # one change has just gone has rows to retire and no bucket left
+            # to say so.
             alive = {row.key for row in await self._facts.of_kind(tenant, plan.scope)}
             zone = zone_ref(lib, plan)
             try:
@@ -298,7 +295,7 @@ class Engine:
                     self._store,
                     plan,
                     tenant,
-                    bases & alive,
+                    alive,
                     at_ms=now,
                     zones=await subject_zones(self._facts, tenant, zone),
                     written=zone.named if zone is not None else None,
@@ -573,8 +570,6 @@ class Engine:
                 ) or kind in _field_kinds(plan)
                 if not reads_kind:
                     continue
-                if plan.scope_index is None:
-                    continue
                 if kind == plan.scope:
                     # The written record IS the subject, so the figure to
                     # recompute is that subject's own -- it is not a *member*
@@ -598,12 +593,24 @@ class Engine:
                     # Hoisted out of the key loop: the same index scan for
                     # every written record turned a roster sync into one full
                     # pass over the bucket keys per subject.
+                    #
+                    # A figure built only on other figures has no grouping,
+                    # and used to be skipped before it got here: raise the
+                    # allowance under `max_orders - carrying` and the room
+                    # left kept its old number until a full pass. With no
+                    # grouping to list, its coordinates are the ones its
+                    # sources hold.
                     subjects_written = set(keys)
-                    for bucket in await self._store.bucket_keys(
-                        tenant, plan.scope_index
-                    ):
+                    coordinates = (
+                        await self._store.bucket_keys(tenant, plan.scope_index)
+                        if plan.scope_index is not None
+                        else await self._scopes_of(tenant, plan)
+                    )
+                    for bucket in coordinates:
                         if subject_of(bucket) in subjects_written:
                             touch(bucket, plan.name)
+                    continue
+                if plan.scope_index is None:
                     continue
                 for key in keys:
                     for bucket in await self._store.buckets_holding(
@@ -662,13 +669,45 @@ class Engine:
             for bucket in await self._store.buckets_holding(tenant, plan.scope_index, member):
                 touch(bucket, plan.name)
 
+    async def _existing(
+        self, tenant: str, plan: FigurePlan, subjects: set[str]
+    ) -> set[str]:
+        """The subjects whose own records are held, on both sides of a pair.
+
+        A group files a record under whatever it names, whether or not anybody
+        has collected that subject yet. A full pass answers for the roster and
+        nobody else, so an update that answered for a name alone would store a
+        number about somebody who is not here -- and keep it until the next
+        full pass took it away.
+        """
+        bases = {subject_of(s) for s in subjects}
+        alive = {r.key for r in await self._facts.some(tenant, plan.scope, sorted(bases))}
+        if plan.across is None:
+            return {s for s in subjects if subject_of(s) in alive}
+        tails = {tail for s in subjects if (tail := tail_of(s)) is not None}
+        dimension = {
+            r.key for r in await self._facts.some(tenant, plan.across, sorted(tails))
+        }
+        return {s for s in subjects if subject_of(s) in alive and tail_of(s) in dimension}
+
     async def _recompute(
-        self, tenant: str, touched: Mapping[str, set[str]]
+        self,
+        tenant: str,
+        touched: Mapping[str, set[str]],
+        *,
+        fill_gaps: bool = False,
     ) -> list[Change]:
         """Recompute in `depth` order so a part is never computed after its total.
 
         Declaration order is not dependency order, and on a cold build the wrong
         order stores a nought for everybody and never revisits it.
+
+        `fill_gaps` also computes every subject that should have a value and
+        has none: somebody who joined since the last sync. It is part of this
+        walk rather than one of its own because a filled gap is a movement like
+        any other -- a depot whose record arrives late gives a courier a part
+        they did not have, and the total over the parts already has a value, so
+        nothing but the part's own movement can say it is now wrong.
         """
         changes: list[Change] = []
         by_depth = sorted(self._library.figures, key=lambda p: p.depth)
@@ -682,6 +721,11 @@ class Engine:
             for subject, figures in pending.items():
                 if plan.name in figures:
                     subjects.add(subject)
+            if subjects:
+                subjects = await self._existing(tenant, plan, subjects)
+            if fill_gaps:
+                have = set(await self._store.subjects(tenant, plan.name, plan.version))
+                subjects |= set(await self._scopes_of(tenant, plan)) - have
             if not subjects:
                 continue
             # One reader context per figure per pass, not per subject. Nothing
@@ -702,9 +746,17 @@ class Engine:
             # `count()` of nothing and a genuinely-nought bucket are the same
             # `0.0`. Carried figures are exempt: their rows exist precisely
             # where no record does.
+            #
+            # One built only on other figures has a row exactly where they do,
+            # so it is asked of them: they come first in this walk, and a
+            # bucket one of them lost a moment ago is already gone.
             live: set[str] | None = None
-            if plan.grain is not None and not plan.carried and plan.scope_index is not None:
-                live = set(await self._store.bucket_keys(tenant, plan.scope_index))
+            if plan.grain is not None and not plan.carried:
+                live = set(
+                    await self._store.bucket_keys(tenant, plan.scope_index)
+                    if plan.scope_index is not None
+                    else await self._scopes_of(tenant, plan)
+                )
             for subject in sorted(subjects):
                 change = await self._recompute_one(tenant, plan, subject, readers, live)
                 if change is None:
@@ -901,7 +953,11 @@ class Engine:
           cross product.** Crossing every person with every source would write a
           nought against connections that categorically cannot hold the record.
           The consequence is that a pair reads nought once it has *ever*
-          appeared and is absent until then.
+          appeared and is absent until then. The index alone cannot say that:
+          it forgets a pair when its last record leaves, so the pairs already
+          answered for are asked too. Without them a full pass never revisits
+          an emptied pair, and it goes on reporting the records it used to
+          have.
         - **A rollup has no index at all**, so its subjects are the roster
           unioned with whatever its parts are stored under.
         """
@@ -915,7 +971,9 @@ class Engine:
             alive = {row.key for row in await self._facts.of_kind(tenant, plan.scope)}
             dimension = {row.key for row in await self._facts.of_kind(tenant, plan.across)}
             out: list[str] = []
-            for key in await self._store.bucket_keys(tenant, plan.scope_index):
+            pairs = set(await self._store.bucket_keys(tenant, plan.scope_index))
+            pairs |= set(await self._store.subjects(tenant, plan.name, plan.version))
+            for key in pairs:
                 base, _, tail = key.partition(SEPARATOR)
                 if base in alive and tail in dimension:
                     out.append(key)
@@ -1073,27 +1131,18 @@ class Engine:
         self,
         tenant: str,
         only: set[str] | None = None,
-        gaps_only: bool = True,
     ) -> list[Change]:
-        """Compute subjects that have no value, or every subject on a cold pass.
+        """Compute every subject outright, for a pass that cannot say what moved.
 
-        `gaps_only` is the whole difference between the two callers. After a warm
-        apply it fills in somebody who joined since the last sync and leaves the
-        rest alone -- recomputing the board on every webhook would be the
-        expensive path wearing the cheap path's name. On a cold pass it is false,
-        because the values that already exist are the ones a moved definition
-        has just invalidated.
+        The values that already exist are recomputed too, because they are the
+        ones a moved definition has just invalidated. Filling in only what is
+        missing is the ordinary pass's job: `_recompute` with `fill_gaps`.
         """
         changes: list[Change] = []
         for plan in sorted(self._library.figures, key=lambda p: p.depth):
             if only is not None and plan.name not in only:
                 continue
-            have = set(await self._store.subjects(tenant, plan.name, plan.version))
-            subjects = [
-                subject
-                for subject in await self._scopes_of(tenant, plan)
-                if not (gaps_only and subject in have)
-            ]
+            subjects = await self._scopes_of(tenant, plan)
             if not subjects:
                 continue
             # Hoisted for the reason `_recompute` gives: the context is fixed

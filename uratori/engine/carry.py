@@ -320,6 +320,14 @@ async def materialise(
         for row in await store.values(tenant, plan.name, plan.version)
     }
 
+    rows_by_base: dict[str, list[str]] = {}
+    for subject in held:
+        rows_by_base.setdefault(subject.partition(SEPARATOR)[0], []).append(subject)
+
+    async def retire(subject: str) -> None:
+        await store.remove(tenant, plan.name, plan.version, subject)
+        moved.append((subject, held.pop(subject).value, None))
+
     # Read once, not once per subject. Inside the loop this was a query per
     # subject on Postgres and a walk of the whole index each time -- paid on
     # every pass *and* every read of a carried figure, which is the shape
@@ -333,8 +341,14 @@ async def materialise(
     for base in sorted(set(bases)):
         anchor_labels = sorted(anchors_by_base.get(base, ()))
         if not anchor_labels:
-            # Nothing has ever been set for this subject, so there is nothing
-            # to carry. An absence, and the pass leaves it that way.
+            # Nothing is set for this subject, so there is nothing to carry --
+            # and nothing for a row already here to have been carried *from*.
+            # The one change there was has moved to another subject or lost
+            # its date, and its buckets would otherwise report it for ever: a
+            # full pass recomputes what a grouping holds, and it holds none
+            # of these.
+            for subject in rows_by_base.get(base, ()):
+                await retire(subject)
             continue
 
         anchors: list[Anchor] = []
@@ -403,13 +417,10 @@ async def materialise(
         # be justified by any clock, which is what makes that edge safe to
         # act on and the other edge not.
         earliest = anchors[0].label
-        for subject, row in list(held.items()):
-            head, sep, label = subject.partition(SEPARATOR)
-            if not sep or head != base or label >= earliest:
-                continue
-            await store.remove(tenant, plan.name, plan.version, subject)
-            held.pop(subject, None)
-            moved.append((subject, row.value, None))
+        for subject in rows_by_base.get(base, ()):
+            _, sep, label = subject.partition(SEPARATOR)
+            if sep and label < earliest:
+                await retire(subject)
 
         for row in wanted:
             if row.label in anchor_labels:
