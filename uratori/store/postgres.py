@@ -554,11 +554,21 @@ class PostgresFactStore:
         self._pool = pool
 
     async def of_kind(self, tenant: str, kind: str) -> list[FactRow]:
-        rows = await self._pool.fetch(
+        return self.decoded(await self.raw_of_kind(tenant, kind))
+
+    async def raw_of_kind(self, tenant: str, kind: str) -> list[Any]:
+        """The same rows, still encoded. Decoding a few hundred thousand is
+        seconds of Python, and a caller holding a thread can spend them there
+        rather than on the server's loop."""
+        rows: list[Any] = await self._pool.fetch(
             "select kind, key, value from fact where tenant_id = $1 and kind = $2",
             tenant,
             kind,
         )
+        return rows
+
+    @staticmethod
+    def decoded(rows: Iterable[Any]) -> list[FactRow]:
         return [_fact(r) for r in rows]
 
     async def some(self, tenant: str, kind: str, keys: Sequence[str]) -> list[FactRow]:

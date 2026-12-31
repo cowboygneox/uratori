@@ -599,7 +599,7 @@ async def test_a_reading_band_reads_the_goal_over_the_same_window_and_statistic(
     this rule exists to refuse.
     """
     engine, _store, _library, _facts = await _board(BANDED_READING)
-    served = await engine.answer("t1", "shop_courier.drops", trailing=["3-4"])
+    served = await engine.answer("t1", "shop_courier.drops", trailing=["2-3"], at="2026-08-24")
     assert isinstance(served, Result)
     [subject] = [s for s in served.subjects if s.id == "c1"]
     assert subject.windows is not None
@@ -629,7 +629,7 @@ async def test_a_reading_band_totals_the_goal_over_the_window_and_no_further() -
     against seven months of goal, wrong by the length of the sequence.
     """
     engine, _store, _library, _facts = await _board(BANDED_READING)
-    served = await engine.answer("t1", "shop_courier.drops", trailing=["4-4"])
+    served = await engine.answer("t1", "shop_courier.drops", trailing=["3-3"], at="2026-08-24")
     assert isinstance(served, Result)
     [subject] = [s for s in served.subjects if s.id == "c1"]
     assert subject.windows is not None
@@ -663,7 +663,7 @@ async def test_a_subject_with_no_goal_at_all_gets_no_word() -> None:
         )
     await engine.run("t1", full=True, at_ms=AT)
 
-    served = await engine.answer("t1", "shop_courier.drops", trailing=["2-3"])
+    served = await engine.answer("t1", "shop_courier.drops", trailing=["2-3"], at="2026-08-24")
     assert isinstance(served, Result)
     words = {
         s.id: (s.windows[0].level if s.windows else None) for s in served.subjects
