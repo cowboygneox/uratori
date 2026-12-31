@@ -660,12 +660,14 @@ def test_a_bare_subscribe_paints_tiles_too_and_serve_false_keeps_the_response_le
             assert "shop_courier.reviews_card" not in body["moved"]
 
             heard = set()
-            for _ in range(5):
+            for _ in range(6):
                 frame = socket.receive_json()
                 assert frame["type"] == "result"
                 heard.add(frame["result"]["name"])
             assert heard == {
                 "shop_courier.carrying",
+                # No lugging time moved, but the order is one more behind it.
+                "shop_courier.lugging",
                 "shop_courier.desk",
                 "shop_order.board",
                 "shop_courier.card",

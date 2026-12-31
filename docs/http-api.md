@@ -19,7 +19,7 @@ runnable end to end.
 
 ## The world the examples use
 
-Two fact kinds -- couriers and the orders they carry -- one dial, and two
+Two fact kinds -- couriers and the orders they carry -- and two
 figures, the second built on the first:
 
 ```bash
@@ -27,30 +27,26 @@ BASE=http://localhost:8080
 AUTH='Authorization: Bearer s3cret'   # harmless if the server runs tokenless
 
 cat > couriers.fig <<'EOF'
-group shop_order.carried_by from courier_id
 filter shop_order.open where status != "delivered"
 
 # How many orders this courier is carrying right now.
 figure shop_courier.carrying:
     display "{value} orders in hand"
-
-    depends:
-        mine = shop_order.carried_by:{shop_courier} & shop_order.open
-
-    calculate:
-        count(mine)
+    select count(*)
+    from shop_order
+    where open
+    group by courier_id
 
 # Whether a courier is over the carrying limit.
 figure shop_courier.load_band:
     display "{value}"
-
-    calculate:
+    select
         when shop_courier.carrying >= 3 then "over"
         otherwise "ok"
 EOF
 ```
 
-(`load_band` computes its word in `calculate:`, so the word *is* the value.
+(`load_band` works its word out in its `select`, so the word *is* the value.
 A figure can also carry a `band:` block beside a numeric value, which is
 what populates a `Result`'s `level` and `banded` -- see
 [the language guide](language.md).)
@@ -217,7 +213,7 @@ Responses:
 
 - `409` when no schema is declared yet (definitions compile against it).
 - `422` with the compiler's message, verbatim, whichever layer refused --
-  the parser's (`line 1: expected "fact", "group", "filter", …` for text
+  the parser's (`line 1: expected "fact", "filter", "figure", …` for text
   that does not parse) or the checker's (`"not a fact kind"` when a
   definition names a kind the world does not declare). A refused load
   changes nothing: the previously loaded definitions (or the untaught state)
@@ -249,19 +245,18 @@ Responses:
     {
       "name": "shop_courier.carrying",
       "declaration": "figure",
-      "version": "7a65feeb434b",
+      "version": "be33eb367297",
       "prose": "How many orders this courier is carrying right now.",
-      "source": "figure shop_courier.carrying:\n    depends:\n        mine = shop_order.carried_by:{shop_courier} & shop_order.open\n\n    calculate:\n        count(mine)",
+      "source": "figure shop_courier.carrying:\n    select count(*)\n    from shop_order\n    where open\n    group by courier_id",
       "display": "{value} orders in hand",
       "unit": "count",
       "kind": "shop_courier",
       "grain": null,
       "across": null,
       "banded": false,
-      "indexes": ["shop_order.carried_by", "shop_order.open"],
+      "indexes": ["shop_order.by(courier_id)", "shop_order.open"],
       "measures": [],
-      "reads": [],
-      "settings": []
+      "reads": []
     }
   ],
   "readings": [],
@@ -279,11 +274,11 @@ Responses:
   ],
   "indexes": [
     {
-      "name": "shop_order.carried_by",
+      "name": "shop_order.by(courier_id)",
       "declaration": "group",
       "version": null,
       "prose": "",
-      "source": "group shop_order.carried_by from courier_id",
+      "source": "group by courier_id",
       "kind": "shop_order",
       "id_space": "shop_order",
       "fields": ["courier_id"],
@@ -297,13 +292,14 @@ Responses:
 (Fields a declaration's kind has no use for are `null`/empty rather than
 invented; the wire carries them all.) `version` is the content hash of the
 declaration's semantics -- prose edits do not fork it (see
-[Concepts](concepts.md)); a group, filter or measure has none of its own
+[Concepts](concepts.md)); an index or a measure has none of its own
 because it is hashed into every reader's. `prose` is the `#` explanation
 above the declaration and `source` is the formula as written with the
 display template stripped -- the split a Data screen renders, served here so
 a host never needs the engine's code to describe the engine's library.
-`indexes` (the collective key groups and filters travel under), `measures`
-and `reads` are what a declaration rests on, one hop -- enough to draw a
+`indexes` (how the engine files records: each `group by`, and each condition in a
+`where`), `measures` (what is worked out from each record, as
+`merged_at - created_at`) and `reads` are what a declaration rests on, one hop -- enough to draw a
 derivation pane by following names -- and `fields`/`through` are the record
 paths it reads, enough for a host to hold its own drift guard ("every path
 my definitions read exists on the records I collect") without compiling
@@ -515,10 +511,10 @@ are served over. Each value is a **span of integer positions in the source
 figure's own bucket sequence**, counted back from the anchor, bucket 1
 being the bucket the request is anchored in. What one bucket *is* -- a
 day, an hour, a month, the first Monday of each month -- is the figure's
-group clause, declared and hashed there; the argument carries **no units
+`group by`, declared and hashed there; the argument carries **no units
 and no dates**, because the bucket rule changes what the number means and
 an argument may never do that. (The retired unit suffixes -- `1-48h`,
-`90m`, `30d` -- are a `422` pointing at the group clause, never silently
+`90m`, `30d` -- are a `422` pointing at the `group by`, never silently
 reinterpreted as bare positions.)
 
 - `?trailing=30` -- the last 30 buckets: thirty days of a day figure,
@@ -733,7 +729,7 @@ curl -s "$BASE/tenants/t1/evidence/shop_courier.carrying?subject=c1" -H "$AUTH"
 ```json
 {
   "figure": "shop_courier.carrying",
-  "version": "7a65feeb434b",
+  "version": "be33eb367297",
   "subject": "c1",
   "state": {"ok": true},
   "display": "2",
@@ -754,19 +750,16 @@ through the schema's `name_fields` and `url_fields`; `held: false` means the
 store was asked for this record and does not have it -- deleted at the source,
 or never collected -- and the member is listed anyway, because a list quietly
 shorter than the value beside it breaks the one check this payload exists to
-enable. (When a figure's members span more than one fact kind there is no one
-table to ask, so no lookup is made: the keys are served bare and `held` stays
-true, because "not held" is a claim only a lookup can earn.)
+enable.
 
 `display` is the member's own measurement, rendered. A `list` figure serves
 its stored values, positionally paired with the members. A `sum` or an
-extreme (`latest`/`earliest`) serves each held record **as its measure reads
-it now** -- live, so a record corrected after the pass visibly disagrees with
+extreme (`latest`/`earliest`) serves each held record **as it reads now** -- live, so a record corrected after the pass visibly disagrees with
 the stored value above it, which is true; the alternative is a panel that
 agrees with a number that has stopped being right. A count deliberately
 serves none -- a "1" beside each record would be a number nothing computed.
-The top-level `measure` names the measure those displays were read through
-(null for a count and for parts, and withheld whenever `note` withholds the
+The top-level `measure` says what those displays were taken of, as the figure
+writes it -- `merged_at - created_at`, `weight_grams` (null for a count and for parts, and withheld whenever `note` withholds the
 measurements).
 
 For a rollup, `parts` is true and the members are the stored cells it read --
@@ -821,7 +814,7 @@ A served figure from the courier world:
 {
   "kind": "figure",
   "name": "shop_courier.carrying",
-  "version": "7a65feeb434b",
+  "version": "be33eb367297",
   "at": "2026-08-24T12:00:03.214000+00:00",
   "zone": null,
   "unit": "count",
@@ -917,14 +910,14 @@ join.
 One window: a span of positions in the source figure's own bucket
 sequence, resolved by the server. `span` and `bucket` are the question and
 the bucket labels are the answer, and both travel: "buckets 31-60" depends
-on when the tenant's midnight was and what the figure's group declared,
+on when the subject's midnight was and what the figure's `group by` says,
 neither of which a client can know. Dates ride in answers, never in
 questions. Note the spelling -- the field is `frm`.
 
 | Field | Meaning |
 |---|---|
 | `span` | The bucket span asked for, in the canonical spelling: `"30"` (the last 30 buckets, bucket 1 being the anchor bucket), `"31-60"` (the 30 before them). Positions in the sequence `bucket` names -- read the pair; a client keying on `span` alone would conflate 48 days with 48 hours. |
-| `bucket` | What one bucket of the span is: the rule the figure's group declared -- `"day"`, `"minute"`, `"15 minutes"`, `"hour"`, `"week"`, `"month"`, `"quarter"`, or a selective rule's own text (`"first monday of month"`). |
+| `bucket` | What one bucket of the span is: the rule in the figure's `group by` -- `"day"`, `"minute"`, `"15 minutes"`, `"hour"`, `"week"`, `"month"`, `"quarter"`, or a selective rule's own text (`"first monday of month"`). |
 | `trailing` | The span as a plain trailing-days count, kept meaning what it always has: present exactly when the span *is* the last N days of a day-grained figure, `null` for an offset span or any other sequence -- an offset bucket wearing a trailing-looking number is the lie this field refuses to tell. |
 | `frm`, `to` | The first (oldest) and last (newest) bucket labels the span resolved to, in the sequence's own vocabulary: ISO days, `2026-08` months, `2026-Q3` quarters, `2026-W35` weeks, `2026-08-25T14:00` sub-day buckets. **Null when the span resolved to no bucket at all** -- only where the calendar runs out, an anchor in year 1 or a span reaching past it. An absence, not an empty string. |
 | `buckets` | Every covered bucket label, oldest first -- present exactly for a selective rule, whose covered days are not contiguous: edges alone would claim days no bucket covers. `null` for the contiguous rules, where the edges say it all. |

@@ -46,6 +46,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from ..lang.plan import Value
+from .change import Moved
 
 log = logging.getLogger("uratori.engine")
 
@@ -288,7 +289,7 @@ async def materialise(
     written: str | None = None,
     trigger: str,
     cap: int = MAX_CARRY_BUCKETS,
-) -> list[tuple[str, Value, Value]]:
+) -> list[Moved]:
     """Bring a carried figure's buckets up to the present, for these subjects.
 
     **The one implementation all three triggers use.** A fact landing, a pass
@@ -306,19 +307,35 @@ async def materialise(
     indistinguishable after the first pass, and the second pass would carry
     a carried value forward from a bucket nobody ever touched.
 
-    Returns `(subject, before, after)` per row that actually moved, so the
-    caller can report exactly what changed and nothing else. A pass in which
-    nothing moved writes nothing and says nothing.
+    Returns the rows that actually moved, so the caller can report exactly
+    what changed and nothing else. A pass in which nothing moved writes
+    nothing and says nothing.
+
+    **A read writes nothing.** It is handed the buckets time has added since
+    the last pass, to show beside the stored ones, and they are not stored
+    until a pass does it. A row a read had filed would be a movement the pass
+    then finds already made: it would report nothing, and recalculate nothing
+    that reads it.
     """
     from .buckets import SEPARATOR, compose
 
+    reading = trigger == "read"
     rule = plan.grain or "day"
-    moved: list[tuple[str, Value, Value]] = []
+    moved: list[Moved] = []
 
     held = {
         row.subject: row
         for row in await store.values(tenant, plan.name, plan.version)
     }
+
+    rows_by_base: dict[str, list[str]] = {}
+    for subject in held:
+        rows_by_base.setdefault(subject.partition(SEPARATOR)[0], []).append(subject)
+
+    async def retire(subject: str) -> None:
+        await store.remove(tenant, plan.name, plan.version, subject)
+        row = held.pop(subject)
+        moved.append(Moved(subject, row.value, None, row.label, stands=False))
 
     # Read once, not once per subject. Inside the loop this was a query per
     # subject on Postgres and a walk of the whole index each time -- paid on
@@ -333,8 +350,14 @@ async def materialise(
     for base in sorted(set(bases)):
         anchor_labels = sorted(anchors_by_base.get(base, ()))
         if not anchor_labels:
-            # Nothing has ever been set for this subject, so there is nothing
-            # to carry. An absence, and the pass leaves it that way.
+            # Nothing is set for this subject, so there is nothing to carry --
+            # and nothing for a row already here to have been carried *from*.
+            # The one change there was has moved to another subject or lost
+            # its date, and its buckets would otherwise report it for ever: a
+            # full pass recomputes what a grouping holds, and it holds none
+            # of these.
+            for subject in () if reading else rows_by_base.get(base, ()):
+                await retire(subject)
             continue
 
         anchors: list[Anchor] = []
@@ -354,9 +377,6 @@ async def materialise(
                 continue
             anchors.append(Anchor(label=label, value=row.value, members=row.members))
             anchor_rows[label] = row
-        if not anchors:
-            continue
-
         # This subject's own calendar. A carried sequence is a run of
         # consecutive buckets, and which buckets are consecutive is a question
         # only a calendar answers -- so the one that cut the anchors has to be
@@ -373,8 +393,10 @@ async def materialise(
 
             return resolve_span(_at, _zone, WindowSpec(first=1, last=n), rule)
 
+        sequence: list[str] = []
         try:
-            sequence = sequence_to_present(anchors[0].label, labels_back, cap=cap)
+            if anchors:
+                sequence = sequence_to_present(anchors[0].label, labels_back, cap=cap)
         except CarryReachExceeded as refused:
             # **Contained to the subject that caused it.** The ceiling is a
             # fact about one subject's data -- one site whose first change is
@@ -383,33 +405,26 @@ async def materialise(
             # away: they stayed on the board, reported in no change stream,
             # and the next pass found them equal and said nothing either, so
             # they were never announced at all.
+            #
+            # Carrying nothing, rather than leaving whatever is here: those
+            # rows were carried from where the change used to be.
             log.warning("%s, subject %s: %s", plan.name, base, refused)
-            continue
 
         wanted = carried_rows(anchors, sequence)
 
-        # **Rows before the first anchor are retired.** Nothing else
+        # **Whatever this pass would not write is retired.** Nothing else
         # revisits a bucket once written, so re-dating the first change from
         # February to May would leave March and April reporting a target
-        # that was never in force -- indistinguishable from real rows,
-        # because they *were* real until somebody corrected the date.
-        #
-        # Only *before* the earliest anchor, deliberately. Retiring
-        # everything outside this call's sequence looked tidier and was
-        # wrong: the sequence ends at the caller's own present, so a read
-        # filling at today's date would delete the buckets a pass anchored
-        # later had legitimately written, and the two triggers would spend
-        # for ever undoing each other. Nothing before the first anchor can
-        # be justified by any clock, which is what makes that edge safe to
-        # act on and the other edge not.
-        earliest = anchors[0].label
-        for subject, row in list(held.items()):
-            head, sep, label = subject.partition(SEPARATOR)
-            if not sep or head != base or label >= earliest:
-                continue
-            await store.remove(tenant, plan.name, plan.version, subject)
-            held.pop(subject, None)
-            moved.append((subject, row.value, None))
+        # that was never in force, and withdrawing a change dated next month
+        # would leave next month holding it: past the present there is no
+        # carried row to write over the top. Both are indistinguishable from
+        # real rows, because they *were* real until somebody corrected the
+        # date.
+        keep = {row.label for row in wanted} | set(anchor_labels)
+        for subject in () if reading else rows_by_base.get(base, ()):
+            _, sep, label = subject.partition(SEPARATOR)
+            if sep and label not in keep:
+                await retire(subject)
 
         for row in wanted:
             if row.label in anchor_labels:
@@ -419,25 +434,21 @@ async def materialise(
                 continue
             subject = compose([base, row.label])
             before = held.get(subject)
+            label = anchor_rows[row.anchor].label
             if before is None:
-                # **Insert-or-nothing.** Two readers racing on the same
-                # unmaterialised bucket both compute it, benignly -- the rows
-                # are identical because this function is the only thing that
-                # makes them -- but only the one that actually inserted may
-                # report a movement.
-                inserted = await store.save_if_absent(
-                    tenant,
-                    plan.name,
-                    plan.version,
-                    subject,
-                    row.value,
-                    row.members,
-                    anchor_rows[row.anchor].label,
+                moved.append(
+                    Moved(subject, None, row.value, label, stands=True, members=row.members)
                 )
-                if inserted:
-                    moved.append((subject, None, row.value))
+                if not reading:
+                    await store.save(
+                        tenant, plan.name, plan.version, subject, row.value, row.members, label
+                    )
                 continue
-            if before.value == row.value and before.members == row.members:
+            if reading or (
+                before.value == row.value
+                and before.members == row.members
+                and before.label == label
+            ):
                 # An unchanged bucket writes nothing and reports nothing: a
                 # pass in which nothing happened filling the log is how the
                 # log stops being read.
@@ -447,15 +458,9 @@ async def materialise(
             # what they already hold and are skipped by the line above, so
             # history is left alone without a rule saying so.
             await store.save(
-                tenant,
-                plan.name,
-                plan.version,
-                subject,
-                row.value,
-                row.members,
-                anchor_rows[row.anchor].label,
+                tenant, plan.name, plan.version, subject, row.value, row.members, label
             )
-            moved.append((subject, before.value, row.value))
+            moved.append(Moved(subject, before.value, row.value, label, stands=True))
 
     if moved:
         log.info(

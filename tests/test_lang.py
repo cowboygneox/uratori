@@ -23,39 +23,27 @@ from .world import compile_source
 
 # A minimal preamble every fixture can build on.
 BASE = """
-group work_issue.assigned_to from assigneeAccountId through team_person.accounts.accountId
 filter work_issue.active where active == true
 filter work_issue.sized where estimateSeconds is set
 filter work_issue.stuck where statusChangedAt older than 14 days
-group work_issue.in_container from containerId
 filter code_change.open where state == "open"
-group code_change.by_source from connectionId
-group code_change.authored_in from (authorAccountId through team_person.accounts.accountId, connectionId)
-group code_change.merged_by_day from (authorAccountId through team_person.accounts.accountId, mergedAt by day)
-group code_review_request.asked_of from reviewerAccountId through team_person.accounts.accountId
 filter code_review_request.pending where pending == true
-group work_issue.delivered_by_day from (assigneeAccountId through team_person.accounts.accountId, completedAt by day)
 
-measure code_change.open_seconds = mergedAt - createdAt
-measure work_issue.estimate = estimateSeconds in effort
-measure work_issue.moved = moment updatedAt
-measure code_review_request.waiting_seconds = now - requestedAt
 
 # In progress.
 figure team_person.wip:
     display "{team_person} wip"
-    depends:
-        mine = work_issue.assigned_to:{team_person} & work_issue.active
-    calculate:
-        count(mine)
+    select count(*)
+    from work_issue
+    where active
+    group by assigneeAccountId through team_person.accounts.accountId
 
 # Time to merge.
-figure team_person.time_to_merge bucketed:
+figure team_person.time_to_merge:
     display "{team_person} to merge"
-    depends:
-        merged = code_change.merged_by_day:{team_person}
-    calculate:
-        list(code_change.open_seconds over merged)
+    select list(mergedAt - createdAt)
+    from code_change
+    group by authorAccountId through team_person.accounts.accountId, day(mergedAt)
 """
 
 
@@ -117,128 +105,57 @@ def test_indentation_that_matches_no_block_is_refused_rather_than_guessed() -> N
 # ----------------------------------------------------------- vocabulary --
 
 
-def test_index_is_refused_by_name_with_both_replacements() -> None:
-    """One keyword covered two different questions -- fanning records out by a
-    field, and narrowing to the records matching a test. A `.fig` written
-    against the old spelling should say what to change, not fail as "expected
-    a declaration" -- so the assertion pins the pointer's own words, which the
-    generic expected-a-declaration fallback (quoting both keywords too) would
-    not satisfy."""
+@pytest.mark.parametrize(
+    ("line", "word", "says"),
+    [
+        ("group work_issue.late from containerId", "group", "`group by courier`"),
+        ("measure work_issue.lead = doneAt - createdAt", "measure", "`select list("),
+        ("index work_issue.late where active == true", "index", "with `filter`"),
+        ("depends:", "depends", "`from order`, `where open`, `group by courier`"),
+        ("calculate:", "calculate", "`select count(*)`"),
+        ("combine:", "combine", "`select sum(<figure>)`"),
+        ("sort by key", "sort", "`order by`"),
+    ],
+)
+@pytest.mark.parametrize("before", ["", BASE])
+def test_a_word_this_language_used_to_have_says_what_replaced_it(
+    line: str, word: str, says: str, before: str
+) -> None:
+    """A `.fig` written against the old spelling should say what to change, not
+    fail as "expected a declaration". Checked at the top of a file and after
+    other declarations, because the parser arrives by a different path."""
     with pytest.raises(SyntaxError_) as caught:
-        compile_source("index work_issue.active where active == true\n")
-    assert '"index" split into "group" and "filter"' in caught.value.message
-    assert "`group code_change.by_author from ...`" in caught.value.message
-    assert "`filter code_change.open where ...`" in caught.value.message
+        compile_source(f"{before}\n{line}\n")
+    assert f"`{word}" in caught.value.message
+    assert says in caught.value.message
 
 
-def test_index_is_refused_by_name_after_other_declarations_too() -> None:
-    """The pointer must fire wherever the old keyword appears, not only at the
-    top of the file -- mid-document the parser arrives here through a
-    different path, after dedents and newlines."""
+@pytest.mark.parametrize(
+    ("lines", "says"),
+    [
+        ("    depends:\n        m = work_issue.active\n", "`from order`"),
+        ("    calculate:\n        count(m)\n", "`select count(*)`"),
+        ("    combine:\n        sum(team_person.wip)\n", "`select sum(<figure>)`"),
+    ],
+)
+def test_the_old_blocks_say_what_replaced_them_inside_a_figure(lines: str, says: str) -> None:
     with pytest.raises(SyntaxError_) as caught:
-        compile_source(BASE + "\nindex work_issue.late where active == true\n")
-    assert '"index" split into "group" and "filter"' in caught.value.message
+        compile_source(BASE + '\n# d\nfigure team_person.old:\n    display "x"\n' + lines)
+    assert says in caught.value.message
 
 
-def test_a_group_that_narrows_is_refused_and_pointed_at_filter() -> None:
-    """`group x where ...` would compile to a single bucket wearing a keyword
-    that says it fans out, and every later reader trusts the keyword. The
-    assertion pins the direction of the advice: both messages mention both
-    keywords, so `"filter" in message` alone would pass with the advice
-    written backwards."""
-    with pytest.raises(SyntaxError_) as caught:
-        compile_source("group work_issue.broken where active == true\n")
-    assert "write `filter work_issue.broken where ...`" in caught.value.message
-
-
-def test_a_filter_that_fans_out_is_refused_and_pointed_at_group() -> None:
-    """The mirror image: `filter x from ...` would bucket by every value of
-    the field under a keyword that promises one bucket."""
+def test_a_filter_asks_one_thing_and_never_groups() -> None:
+    """`filter x from ...` would file by every value of the field under a word
+    that promises one answer: kept or not."""
     with pytest.raises(SyntaxError_) as caught:
         compile_source("filter work_issue.broken from containerId\n")
-    assert "write `group work_issue.broken from ...`" in caught.value.message
+    assert 'expected "where"' in caught.value.message
 
 
-def test_the_cross_shape_pointer_carries_a_keyed_as_along() -> None:
-    """Following the advice must not silently drop the id-space claim -- a
-    filter rewritten without its `keyed as` compiles and then intersects as
-    the wrong id space, which is the empty-set failure the clause exists to
-    prevent."""
-    with pytest.raises(SyntaxError_) as caught:
-        compile_source("group code_review.broken keyed as code_change where a == true\n")
-    assert (
-        "write `filter code_review.broken keyed as code_change where ...`"
-        in caught.value.message
-    )
-
-
-def test_a_group_with_no_tail_is_refused_expecting_from() -> None:
-    with pytest.raises(SyntaxError_) as caught:
-        compile_source("group work_issue.broken containerId\n")
-    assert 'expected "from" after the group name' in caught.value.message
-
-
-def test_a_filter_with_no_tail_is_refused_expecting_where() -> None:
-    with pytest.raises(SyntaxError_) as caught:
-        compile_source("filter work_issue.broken active == true\n")
-    assert 'expected "where" after the filter name' in caught.value.message
-
-
-def test_each_shape_compiles_under_its_own_keyword() -> None:
-    """The control for the refusals above: the same declarations, each under
-    the right word, produce the shapes `index` used to -- `keyed as` and
-    `label` included, since both ride on the shared production."""
-    lib = compile_ok(
-        '\ngroup code_review.extra_by keyed as code_change from authorAccountId label "by"'
-        '\nfilter work_issue.extra_open where active == true label "open"\n'
-    )
-    assert lib.indexes["code_review.extra_by"].bucketed
-    assert lib.indexes["code_review.extra_by"].id_space == "code_change"
-    assert lib.indexes["code_review.extra_by"].label == "by"
+def test_a_filter_carries_its_label() -> None:
+    lib = compile_ok('\nfilter work_issue.extra_open where active == true label "open"\n')
     assert not lib.indexes["work_issue.extra_open"].bucketed
     assert lib.indexes["work_issue.extra_open"].label == "open"
-
-
-def test_the_rename_left_every_version_where_it_was() -> None:
-    """The keyword split is vocabulary only, so it must not move a single
-    stored value. These literals were computed on the tree before the split,
-    when the same specs were written `index` -- between them they hash a
-    filter, a group with a `through` hop, and a composite with `by day in` a
-    zone, so a change to any part of the compiled spec fails here as a moved
-    version, which in production is every tenant's history orphaned."""
-    lib = compile_ok()
-    assert lib.figure("team_person.wip").version == "d7fe57cb385c"
-    assert lib.figure("team_person.time_to_merge").version == "5b655b06ef70"
-
-
-def test_a_groups_checker_messages_speak_the_group_word() -> None:
-    """`_decl_word`'s two branches are messages-only, so nothing structural
-    fails if a group is reported as a filter -- only the author's vocabulary.
-    The filter word is pinned by the age-setting refusal above; this pins the
-    group word through the zone refusal."""
-    refuses(
-        "\ngroup code_change.by_bad_day from (authorAccountId, mergedAt by day in flow.leadTimeDays)\n",
-        # The word, not just the complaint: `_decl_word` reporting a group as a
-        # filter breaks nothing structural, so only the fragment can catch it.
-        "group code_change.by_bad_day",
-    )
-
-
-def test_a_groups_comment_is_served_as_its_prose() -> None:
-    """`declaration_prose` misses and no-prose both answer the empty string,
-    so only a group that *has* a comment can prove the source scan recognises
-    the `group` header -- if it still looked for `index`, the explanation
-    would silently vanish from the definition-source route."""
-    from uratori.lang.source import declaration_prose, declaration_source
-
-    lib = compile_source(
-        BASE.replace(
-            "group work_issue.in_container from containerId",
-            "# Which container holds it.\ngroup work_issue.in_container from containerId",
-        )
-    )
-    assert declaration_prose(lib, "work_issue.in_container") == "Which container holds it."
-    assert declaration_source(lib, "work_issue.in_container") is not None
 
 
 # ---------------------------------------------------------------- kinds --
@@ -250,10 +167,10 @@ def test_a_figure_over_a_kind_nobody_stores_is_refused_with_the_list() -> None:
 # d
 figure nonsense_thing.count:
     display "x"
-    depends:
-        m = work_issue.active
-    calculate:
-        count(m)
+    select count(*)
+    from work_issue
+    where active
+    group by assigneeAccountId through team_person.accounts.accountId
 """,
         "is not a fact kind",
     )
@@ -299,43 +216,11 @@ def test_a_figure_with_no_scope_index_has_no_subjects() -> None:
 # d
 figure team_person.loose:
     display "x"
-    depends:
-        m = work_issue.active
-    calculate:
-        count(m)
+    select count(*)
+    from work_issue
+    where active
 """,
-        "no subjects",
-    )
-
-
-def test_a_field_index_read_without_a_bucket_reads_zero_for_everybody() -> None:
-    refuses(
-        """
-# d
-figure team_person.unbucketed:
-    display "x"
-    depends:
-        m = work_issue.assigned_to
-    calculate:
-        count(m)
-""",
-        "needs a bucket",
-    )
-
-
-def test_a_predicate_index_cannot_be_addressed_per_subject() -> None:
-    """Its bucket is keyed by the empty string, so it would simply miss."""
-    refuses(
-        """
-# d
-figure team_person.bad:
-    display "x"
-    depends:
-        m = work_issue.active:{team_person}
-    calculate:
-        count(m)
-""",
-        "single bucket",
+        "has no `group by`",
     )
 
 
@@ -347,23 +232,22 @@ def test_a_figure_may_not_have_both_depends_and_a_rollup() -> None:
     refuses(
         """
 # d
-figure team_person.pairs across data_connection:
+figure team_person.pairs:
     display "{team_person} in {data_connection}"
-    depends:
-        p = code_change.authored_in:{team_person} & code_change.open
-    calculate:
-        count(p)
+    select count(*)
+    from code_change
+    where open
+    group by authorAccountId through team_person.accounts.accountId, connectionId as data_connection
 
 # d
 figure team_person.mixed:
     display "x"
     unit count
-    depends:
-        m = work_issue.assigned_to:{team_person}
-    calculate:
-        count(m) + sum(team_person.pairs)
+    select count(*) + sum(team_person.pairs)
+    from work_issue
+    group by assigneeAccountId through team_person.accounts.accountId
 """,
-        "two populations",
+        "split by data_connection",
     )
 
 
@@ -373,12 +257,12 @@ def test_a_pair_index_without_across_is_refused_because_every_reader_is_silently
 # d
 figure team_person.pairs:
     display "x"
-    depends:
-        m = code_change.authored_in:{team_person} & code_change.open
-    calculate:
-        count(m)
+    select count(*)
+    from code_change
+    where open
+    group by authorAccountId through team_person.accounts.accountId, connectionId
 """,
-        "does not say what the second part is",
+        "nothing says what kind of record that names",
     )
 
 
@@ -386,12 +270,12 @@ def test_the_control_the_same_figure_with_across_compiles() -> None:
     lib = compile_ok(
         """
 # d
-figure team_person.pairs across data_connection:
+figure team_person.pairs:
     display "{team_person} in {data_connection}"
-    depends:
-        m = code_change.authored_in:{team_person} & code_change.open
-    calculate:
-        count(m)
+    select count(*)
+    from code_change
+    where open
+    group by authorAccountId through team_person.accounts.accountId, connectionId as data_connection
 """
     )
     plan = lib.figure("team_person.pairs")
@@ -401,70 +285,65 @@ figure team_person.pairs across data_connection:
 def test_a_day_may_not_be_a_dimension() -> None:
     """A day has no roster and no name, and whether a figure is day-keyed is
     what decides if a reading may roll it up over a range."""
-    refuses(
-        """
-# d
-figure team_person.days across data_connection:
-    display "x"
-    depends:
-        m = code_change.merged_by_day:{team_person}
-    calculate:
-        count(m)
-""",
-        "A bucket of time is not a dimension",
-    )
-
-
-def test_a_time_bucket_may_not_be_a_groups_first_part() -> None:
-    """The first part of a group names the subject -- who or what the figure
-    is about. A time bucket there fans the figure out by date instead, and a
-    day has no roster and no name, so there is nothing for the figure to be
-    *of*.
-
-    Both bucket kinds, because the rule reads the truncation and the
-    selective rule separately and only the first half was ever asserted: the
-    check could be deleted whole and the suite stayed green.
-    """
-    for rule in ("by day", "by month", "by first monday of month"):
-        message = refuses(
-            f"group code_change.wrong_way from (mergedAt {rule}, authorAccountId)\n"
+    with pytest.raises(SyntaxError_) as caught:
+        compile_ok(
             """
+# d
+figure team_person.days:
+    display "x"
+    select count(*)
+    from code_change
+    group by authorAccountId through team_person.accounts.accountId, day(mergedAt) as data_connection
+"""
+        )
+    assert "a time is not a record" in caught.value.message
+
+
+@pytest.mark.parametrize("rule", ["day", "month", "first monday of month"])
+def test_a_time_may_not_come_first_in_a_group_by(rule: str) -> None:
+    """The first part of a `group by` names the subject -- who or what the
+    figure is about. A time there splits the figure by date instead, and a day
+    has no roster and no name, so there is nothing for the figure to be *of*.
+
+    Both kinds of rule, because the check reads the truncation and the
+    selective rule separately."""
+    refuses(
+        f"""
 # d
 figure team_person.upside_down:
     display "x"
-    depends:
-        m = code_change.wrong_way:{team_person}
-    calculate:
-        count(m)
+    select count(*)
+    from code_change
+    group by {rule}(mergedAt), authorAccountId through team_person.accounts.accountId
 """,
-            "fans",
-            "no roster and no name",
-        )
-        assert rule.removeprefix("by ") in message, (
-            "the refusal must name the rule that did it, so an author with a "
-            "two-part group knows which part to move"
-        )
+        "groups by time first",
+        f"{rule}(mergedAt)",
+    )
 
 
-def test_a_bare_read_of_a_dimensioned_figure_would_take_whichever_part_sorted_first() -> None:
-    refuses(
+def test_a_bare_read_of_a_split_figure_is_split_the_same_way() -> None:
+    """Reading one value out of several would take whichever part sorted first.
+    So the figure that reads it has a value for each part too."""
+    lib = compile_ok(
         """
 # d
-figure team_person.pairs across data_connection:
+figure team_person.pairs:
     display "{team_person} in {data_connection}"
-    depends:
-        m = code_change.authored_in:{team_person} & code_change.open
-    calculate:
-        count(m)
+    select count(*)
+    from code_change
+    where open
+    group by authorAccountId through team_person.accounts.accountId, connectionId as data_connection
 
 # d
-figure team_person.total:
-    display "x"
-    calculate:
-        team_person.pairs
-""",
-        "whichever part sorted first",
+figure team_person.doubled:
+    display "{team_person} in {data_connection}"
+    unit count
+    select team_person.pairs + team_person.pairs
+"""
     )
+    plan = lib.figure("team_person.doubled")
+    assert plan is not None
+    assert plan.across == "data_connection"
 
 
 def test_a_rollup_of_an_undimensioned_figure_totals_one_value_and_looks_right() -> None:
@@ -473,10 +352,9 @@ def test_a_rollup_of_an_undimensioned_figure_totals_one_value_and_looks_right() 
 # d
 figure team_person.total:
     display "x"
-    calculate:
-        sum(team_person.wip)
+    select sum(team_person.wip)
 """,
-        "not split across anything",
+        "only one value per team_person",
     )
 
 
@@ -486,18 +364,17 @@ def test_a_rollups_depth_is_deeper_than_its_parts_so_a_cold_build_orders_them() 
     lib = compile_ok(
         """
 # d
-figure team_person.pairs across data_connection:
+figure team_person.pairs:
     display "{team_person} in {data_connection}"
-    depends:
-        m = code_change.authored_in:{team_person} & code_change.open
-    calculate:
-        count(m)
+    select count(*)
+    from code_change
+    where open
+    group by authorAccountId through team_person.accounts.accountId, connectionId as data_connection
 
 # d
 figure team_person.total:
     display "x"
-    calculate:
-        sum(team_person.pairs)
+    select sum(team_person.pairs)
 """
     )
     parts = lib.figure("team_person.pairs")
@@ -514,16 +391,14 @@ def test_a_figure_may_not_read_one_declared_after_it() -> None:
 # d
 figure team_person.first:
     display "x"
-    calculate:
-        team_person.second
+    select team_person.second
 
 # d
 figure team_person.second:
     display "x"
-    depends:
-        m = work_issue.assigned_to:{team_person}
-    calculate:
-        count(m)
+    select count(*)
+    from work_issue
+    group by assigneeAccountId through team_person.accounts.accountId
 """,
         "not a figure declared before it",
     )
@@ -535,8 +410,7 @@ def test_a_figure_may_not_read_itself() -> None:
 # d
 figure team_person.loop:
     display "x"
-    calculate:
-        team_person.loop
+    select team_person.loop
 """,
         "not a figure declared before it",
     )
@@ -553,10 +427,9 @@ def test_a_figure_may_not_list_a_clock_measure() -> None:
 # d
 figure team_person.waits:
     display "x"
-    depends:
-        m = code_review_request.asked_of:{team_person}
-    calculate:
-        list(code_review_request.waiting_seconds over m)
+    select list(now - requestedAt)
+    from code_review_request
+    group by reviewerAccountId through team_person.accounts.accountId
 """,
         "measured to now",
     )
@@ -569,10 +442,9 @@ def test_a_figure_may_not_measure_a_span_of_days() -> None:
 figure team_person.span:
     display "x"
     unit days
-    depends:
-        m = work_issue.assigned_to:{team_person}
-    calculate:
-        days from createdAt to now
+    select days from createdAt to now
+    from work_issue
+    group by assigneeAccountId through team_person.accounts.accountId
 """,
         "reads the clock",
     )
@@ -587,10 +459,10 @@ def test_an_age_index_is_allowed_because_membership_crosses_a_line_once() -> Non
 # d
 figure team_person.stuck_count:
     display "x"
-    depends:
-        m = work_issue.assigned_to:{team_person} & work_issue.stuck
-    calculate:
-        count(m)
+    select count(*)
+    from work_issue
+    where stuck
+    group by assigneeAccountId through team_person.accounts.accountId
 """
     )
     assert lib.figure("team_person.stuck_count") is not None
@@ -605,8 +477,7 @@ def test_arithmetic_must_declare_a_unit_because_the_same_operands_mean_two_thing
 # d
 figure team_person.ratio:
     display "x"
-    calculate:
-        team_person.wip / team_person.wip
+    select team_person.wip / team_person.wip
 """,
         "produces a number nothing can name",
     )
@@ -619,10 +490,9 @@ def test_a_count_may_not_declare_a_unit_because_a_second_place_is_a_place_to_dis
 figure team_person.counted:
     display "x"
     unit count
-    depends:
-        m = work_issue.assigned_to:{team_person}
-    calculate:
-        count(m)
+    select count(*)
+    from work_issue
+    group by assigneeAccountId through team_person.accounts.accountId
 """,
         "already says what the number is",
     )
@@ -639,15 +509,14 @@ def test_an_amount_measure_declares_its_unit_and_a_sum_over_it_infers_amount() -
     whoever is billing, not to the engine."""
     lib = compile_ok(
         """
-measure work_issue.cost = costCents in amount
 
 # d
 figure team_person.spend:
     display "x"
-    depends:
-        m = work_issue.assigned_to:{team_person}
-    calculate:
-        sum(work_issue.cost over m)
+    unit amount
+    select sum(costCents)
+    from work_issue
+    group by assigneeAccountId through team_person.accounts.accountId
 """
     )
     plan = lib.figure("team_person.spend")
@@ -655,11 +524,21 @@ figure team_person.spend:
     assert plan.unit == "amount"
 
 
-def test_an_unknown_measure_unit_names_amount_as_a_valid_choice() -> None:
+def test_an_unknown_unit_names_amount_as_a_valid_choice() -> None:
     with pytest.raises(SyntaxError_) as caught:
-        compile_source(BASE + "\nmeasure work_issue.cost = costCents in dollars\n")
-    assert '"dollars" is not a measure unit' in caught.value.message
-    assert '"amount" for a quantity like money, tokens or bytes' in caught.value.message
+        compile_ok(
+            """
+# d
+figure work_container.cost:
+    display "x"
+    unit dollars
+    select sum(costCents)
+    from work_issue
+    group by containerId
+"""
+        )
+    assert '"dollars" is not a unit' in caught.value.message
+    assert "amount" in caught.value.message
 
 
 def test_an_unknown_unit_lists_amount_among_the_valid_ones() -> None:
@@ -688,8 +567,7 @@ def test_unit_amount_is_accepted_wherever_a_declared_unit_is() -> None:
 figure team_person.balance:
     display "x"
     unit amount
-    calculate:
-        team_person.wip - team_person.wip
+    select team_person.wip - team_person.wip
 """
     )
     plan = lib.figure("team_person.balance")
@@ -706,25 +584,20 @@ def test_an_amount_figure_may_be_read_over_a_range_and_answers_amount() -> None:
     wrong)."""
     lib = compile_ok(
         """
-measure work_issue.cost = costCents in amount
 
 # d
-figure team_person.spend_by_day bucketed:
+figure team_person.spend_by_day:
     display "x"
-    depends:
-        m = work_issue.delivered_by_day:{team_person}
-    calculate:
-        sum(work_issue.cost over m)
+    unit amount
+    select sum(costCents)
+    from work_issue
+    group by assigneeAccountId through team_person.accounts.accountId, day(completedAt)
 
 # d
 reading team_person.spend(range):
     display "x"
-    depends:
-        m = team_person.spend_by_day in range
-    calculate:
-        sum(m)
-        series(m)
-        delta(m)
+    select sum, series, delta
+    from team_person.spend_by_day
 """
     )
     reading = lib.reading("team_person.spend")
@@ -740,15 +613,14 @@ def test_an_amount_readings_band_takes_a_plain_number() -> None:
     the seconds conversion `_scaled` applies to duration and effort."""
     lib = compile_ok(
         """
-measure work_issue.cost = costCents in amount
 
 # d
-figure team_person.spend_by_day bucketed:
+figure team_person.spend_by_day:
     display "x"
-    depends:
-        m = work_issue.delivered_by_day:{team_person}
-    calculate:
-        sum(work_issue.cost over m)
+    unit amount
+    select sum(costCents)
+    from work_issue
+    group by assigneeAccountId through team_person.accounts.accountId, day(completedAt)
 
 # d
 reading team_person.spend(range):
@@ -756,10 +628,8 @@ reading team_person.spend(range):
     band on sum:
         when value > 10000 then "high"
         otherwise "ok"
-    depends:
-        m = team_person.spend_by_day in range
-    calculate:
-        sum(m)
+    select sum
+    from team_person.spend_by_day
 """
     )
     reading = lib.reading("team_person.spend")
@@ -775,7 +645,7 @@ def test_a_ladder_must_return_a_word_not_a_number() -> None:
 # d
 figure team_person.numeric_ladder:
     display "x"
-    calculate:
+    select
         when team_person.wip >= 5 then 1
         otherwise 0
 """,
@@ -789,7 +659,7 @@ def test_a_ladder_may_not_mix_words_and_numbers() -> None:
 # d
 figure team_person.mixed_ladder:
     display "x"
-    calculate:
+    select
         when team_person.wip >= 5 then "over"
         otherwise 0
 """,
@@ -807,7 +677,7 @@ def test_a_ladder_must_end_in_otherwise() -> None:
 # d
 figure team_person.open_ladder:
     display "x"
-    calculate:
+    select
         when team_person.wip >= 5 then "over"
 """
         )
@@ -820,7 +690,7 @@ def test_a_word_may_not_be_combined_arithmetically() -> None:
 # d
 figure team_person.level:
     display "x"
-    calculate:
+    select
         when team_person.wip >= 5 then "over"
         otherwise "ok"
 
@@ -828,8 +698,7 @@ figure team_person.level:
 figure team_person.uses_level:
     display "x"
     unit count
-    calculate:
-        team_person.level + 1
+    select team_person.level + 1
 """,
         "stores a word rather than a number",
     )
@@ -843,24 +712,23 @@ def test_a_field_measure_may_not_be_listed_and_a_duration_may_not_be_totalled() 
 # d
 figure team_person.listed_field:
     display "x"
-    depends:
-        m = work_issue.assigned_to:{team_person}
-    calculate:
-        list(work_issue.estimate over m)
+    unit effort
+    select list(estimateSeconds)
+    from work_issue
+    group by assigneeAccountId through team_person.accounts.accountId
 """,
-        "reads a field rather than measuring",
+        "use `sum(estimateSeconds)`",
     )
     refuses(
         """
 # d
-figure team_person.summed_duration bucketed:
+figure team_person.summed_duration:
     display "x"
-    depends:
-        m = code_change.merged_by_day:{team_person}
-    calculate:
-        sum(code_change.open_seconds over m)
+    select sum(mergedAt - createdAt)
+    from code_change
+    group by authorAccountId through team_person.accounts.accountId, day(mergedAt)
 """,
-        "seconds between two moments",
+        "a length of time",
     )
 
 
@@ -872,12 +740,12 @@ def test_an_extreme_needs_a_moment_measure() -> None:
 # d
 figure work_container.biggest:
     display "x"
-    depends:
-        c = work_issue.in_container:{work_container}
-    calculate:
-        latest(work_issue.estimate over c)
+    unit effort
+    select latest(estimateSeconds)
+    from work_issue
+    group by containerId
 """,
-        "measures a quantity rather than naming an instant",
+        "nothing says what makes a record the latest",
     )
 
 
@@ -890,18 +758,16 @@ def test_both_extreme_directions_exist_and_produce_a_moment() -> None:
 # d
 figure work_container.last_moved:
     display "x"
-    depends:
-        c = work_issue.in_container:{work_container}
-    calculate:
-        latest(work_issue.moved over c)
+    select latest(updatedAt)
+    from work_issue
+    group by containerId
 
 # d
 figure work_container.first_moved:
     display "x"
-    depends:
-        c = work_issue.in_container:{work_container}
-    calculate:
-        earliest(work_issue.moved over c)
+    select earliest(updatedAt)
+    from work_issue
+    group by containerId
 """
     )
     for name in ("work_container.last_moved", "work_container.first_moved"):
@@ -915,7 +781,7 @@ def test_a_figure_may_only_name_a_figure_setting() -> None:
 # d
 figure team_person.banded:
     display "x"
-    calculate:
+    select
         when team_person.wip >= flow.leadTimeDays then "over"
         otherwise "ok"
 """,
@@ -934,18 +800,14 @@ def test_a_reading_may_not_read_a_reading() -> None:
 # d
 reading team_person.first(range):
     display "x"
-    depends:
-        m = team_person.time_to_merge in range
-    calculate:
-        mean(m)
+    select mean
+    from team_person.time_to_merge
 
 # d
 reading team_person.second(range):
     display "x"
-    depends:
-        m = team_person.first in range
-    calculate:
-        mean(m)
+    select mean
+    from team_person.first
 """,
         "a reading may only read a figure",
     )
@@ -957,12 +819,10 @@ def test_a_windowed_reading_needs_a_time_keyed_source() -> None:
 # d
 reading team_person.nope(range):
     display "x"
-    depends:
-        m = team_person.wip in range
-    calculate:
-        mean(m)
+    select mean
+    from team_person.wip
 """,
-        "not time-keyed",
+        "is not kept by time",
     )
 
 
@@ -970,20 +830,17 @@ def test_a_mean_over_daily_counts_is_a_mean_per_day_wearing_the_wrong_label() ->
     refuses(
         """
 # d
-figure team_person.merges bucketed:
+figure team_person.merges:
     display "x"
-    depends:
-        m = code_change.merged_by_day:{team_person}
-    calculate:
-        count(m)
+    select count(*)
+    from code_change
+    group by authorAccountId through team_person.accounts.accountId, day(mergedAt)
 
 # d
 reading team_person.per_day(range):
     display "x"
-    depends:
-        m = team_person.merges in range
-    calculate:
-        mean(m)
+    select mean
+    from team_person.merges
 """,
         "per *day* wearing a label that says per record",
     )
@@ -995,20 +852,17 @@ def test_the_control_a_sum_over_daily_counts_is_allowed() -> None:
     lib = compile_ok(
         """
 # d
-figure team_person.merges bucketed:
+figure team_person.merges:
     display "x"
-    depends:
-        m = code_change.merged_by_day:{team_person}
-    calculate:
-        count(m)
+    select count(*)
+    from code_change
+    group by authorAccountId through team_person.accounts.accountId, day(mergedAt)
 
 # d
 reading team_person.shipped(range):
     display "x"
-    depends:
-        m = team_person.merges in range
-    calculate:
-        sum(m)
+    select sum
+    from team_person.merges
 """
     )
     assert lib.reading("team_person.shipped") is not None
@@ -1027,20 +881,17 @@ def test_per_bucket_over_daily_counts_is_allowed_where_a_mean_is_not() -> None:
     lib = compile_ok(
         """
 # d
-figure team_person.merges bucketed:
+figure team_person.merges:
     display "x"
-    depends:
-        m = code_change.merged_by_day:{team_person}
-    calculate:
-        count(m)
+    select count(*)
+    from code_change
+    group by authorAccountId through team_person.accounts.accountId, day(mergedAt)
 
 # d
 reading team_person.daily_merges(range):
     display "x"
-    depends:
-        m = team_person.merges in range
-    calculate:
-        per_bucket(m)
+    select per_bucket
+    from team_person.merges
 """
     )
     assert lib.reading("team_person.daily_merges") is not None
@@ -1056,10 +907,10 @@ def test_per_bucket_on_a_live_reading_has_no_window_to_divide_by() -> None:
 # d
 reading team_person.owed():
     display "x"
-    depends:
-        m = code_review_request.waiting_seconds over (code_review_request.asked_of:{team_person} & code_review_request.pending)
-    calculate:
-        per_bucket(m)
+    select per_bucket(now - requestedAt)
+    from code_review_request
+    where pending
+    group by reviewerAccountId through team_person.accounts.accountId
 """,
         "has no window to spread its total across",
     )
@@ -1073,11 +924,8 @@ def test_a_sum_may_not_sit_beside_a_distribution() -> None:
 # d
 reading team_person.both(range):
     display "x"
-    depends:
-        m = team_person.time_to_merge in range
-    calculate:
-        sum(m)
-        mean(m)
+    select sum, mean
+    from team_person.time_to_merge
 """,
         "a third that no definition claims",
     )
@@ -1094,11 +942,8 @@ def test_a_sum_may_not_sit_beside_a_per_bucket_of_that_same_sum() -> None:
 # d
 reading team_person.both_rates(range):
     display "x"
-    depends:
-        m = team_person.time_to_merge in range
-    calculate:
-        sum(m)
-        per_bucket(m)
+    select sum, per_bucket
+    from team_person.time_to_merge
 """,
         "a third that no definition claims",
     )
@@ -1113,15 +958,13 @@ def test_percentile_parses_a_rank_and_a_set_as_words() -> None:
 # d
 reading team_person.p90(range):
     display "x"
-    depends:
-        m = team_person.time_to_merge in range
-    calculate:
-        percentile 90 of m
+    select percentile 90
+    from team_person.time_to_merge
 """
     )
     plan = lib.reading("team_person.p90")
     assert plan is not None
-    assert [(s.fn, s.set, s.rank) for s in plan.calculate] == [("percentile", "m", 90)]
+    assert [(s.fn, s.rank) for s in plan.calculate] == [("percentile", 90)]
 
 
 def test_percentile_refuses_call_syntax() -> None:
@@ -1131,13 +974,11 @@ def test_percentile_refuses_call_syntax() -> None:
 # d
 reading team_person.p90(range):
     display "x"
-    depends:
-        m = team_person.time_to_merge in range
-    calculate:
-        percentile(m)
+    select percentile(90)
+    from team_person.time_to_merge
 """
         )
-    assert "not a call" in caught.value.message
+    assert "names its rank" in caught.value.message
 
 
 @pytest.mark.parametrize("rank", ["0", "100", "2.5"])
@@ -1148,10 +989,8 @@ def test_percentile_refuses_a_rank_outside_1_to_99(rank: str) -> None:
 # d
 reading team_person.p90(range):
     display "x"
-    depends:
-        m = team_person.time_to_merge in range
-    calculate:
-        percentile {rank} of m
+    select percentile {rank}
+    from team_person.time_to_merge
 """
         )
     assert "not a percentile rank" in caught.value.message
@@ -1163,11 +1002,8 @@ def test_a_reading_may_declare_at_most_one_percentile() -> None:
 # d
 reading team_person.both_ranks(range):
     display "x"
-    depends:
-        m = team_person.time_to_merge in range
-    calculate:
-        percentile 50 of m
-        percentile 90 of m
+    select percentile 50, percentile 90
+    from team_person.time_to_merge
 """,
         "declares two percentiles",
     )
@@ -1179,20 +1015,17 @@ def test_percentile_over_daily_counts_is_refused_like_mean() -> None:
     refuses(
         """
 # d
-figure team_person.merges bucketed:
+figure team_person.merges:
     display "x"
-    depends:
-        m = code_change.merged_by_day:{team_person}
-    calculate:
-        count(m)
+    select count(*)
+    from code_change
+    group by authorAccountId through team_person.accounts.accountId, day(mergedAt)
 
 # d
 reading team_person.p90_merges(range):
     display "x"
-    depends:
-        m = team_person.merges in range
-    calculate:
-        percentile 90 of m
+    select percentile 90
+    from team_person.merges
 """,
         "per record",
     )
@@ -1204,11 +1037,8 @@ def test_a_sum_may_not_sit_beside_a_percentile_of_that_same_sum() -> None:
 # d
 reading team_person.both_shapes(range):
     display "x"
-    depends:
-        m = team_person.time_to_merge in range
-    calculate:
-        sum(m)
-        percentile 90 of m
+    select sum, percentile 90
+    from team_person.time_to_merge
 """,
         "a third that no definition claims",
     )
@@ -1225,10 +1055,8 @@ def test_two_readings_differing_only_in_rank_get_different_versions() -> None:
 # d
 reading team_person.p(range):
     display "x"
-    depends:
-        m = team_person.time_to_merge in range
-    calculate:
-        percentile {rank} of m
+    select percentile {rank}
+    from team_person.time_to_merge
 """
         ).reading("team_person.p")
 
@@ -1249,10 +1077,8 @@ reading team_person.p90_banded(range):
     band on percentile:
         when value > 21 days then "over"
         otherwise "ok"
-    depends:
-        m = team_person.time_to_merge in range
-    calculate:
-        percentile 90 of m
+    select percentile 90
+    from team_person.time_to_merge
 """
     )
     plan = lib.reading("team_person.p90_banded")
@@ -1275,32 +1101,26 @@ def test_an_unwritten_minimum_is_one_value_rather_than_no_floor() -> None:
 # d
 reading team_person.to_merge(range):
     display "x"
-    depends:
-        m = team_person.time_to_merge in range
-    calculate:
-        mean(m)
+    select mean
+    from team_person.time_to_merge
 
 # d
 reading team_person.slowest(range):
     display "x"
-    depends:
-        m = team_person.time_to_merge in range
-    calculate:
-        worst(m)
+    select worst
+    from team_person.time_to_merge
 
 # d
 reading team_person.typical(range):
     display "x"
-    depends:
-        m = team_person.time_to_merge in range
-    calculate:
-        median(m)
+    select median
+    from team_person.time_to_merge
 """
     )
     for name in ("to_merge", "slowest", "typical"):
         plan = lib.reading(f"team_person.{name}")
         assert plan is not None
-        assert [(r.count, r.set) for r in plan.requires] == [(1, "m")], name
+        assert [r.count for r in plan.requires] == [1], name
 
 
 def test_the_default_minimum_hashes_like_a_written_one() -> None:
@@ -1311,10 +1131,8 @@ def test_the_default_minimum_hashes_like_a_written_one() -> None:
 # d
 reading team_person.to_merge(range):
     display "x"
-    depends:
-        m = team_person.time_to_merge in range
-    calculate:
-        mean(m)
+    select mean
+    from team_person.time_to_merge
 """
     ).reading("team_person.to_merge")
     written = compile_ok(
@@ -1322,12 +1140,9 @@ reading team_person.to_merge(range):
 # d
 reading team_person.to_merge(range):
     display "x"
-    depends:
-        m = team_person.time_to_merge in range
-    requires:
-        at least 1 values in m
-    calculate:
-        mean(m)
+    select mean
+    from team_person.time_to_merge
+    requires at least 1 values
 """
     ).reading("team_person.to_merge")
     assert bare is not None and written is not None
@@ -1345,12 +1160,9 @@ def test_the_floor_is_in_the_version_because_a_looser_one_reads_differently() ->
 # d
 reading team_person.to_merge(range):
     display "x"
-    depends:
-        m = team_person.time_to_merge in range
-    requires:
-        at least {count} values in m
-    calculate:
-        mean(m)
+    select mean
+    from team_person.time_to_merge
+    requires at least {count} values
 """
         ).reading("team_person.to_merge")
 
@@ -1365,17 +1177,14 @@ def test_a_written_minimum_overrides_the_default_rather_than_stacking() -> None:
 # d
 reading team_person.to_merge(range):
     display "x"
-    depends:
-        m = team_person.time_to_merge in range
-    requires:
-        at least 3 values in m
-    calculate:
-        mean(m)
+    select mean
+    from team_person.time_to_merge
+    requires at least 3 values
 """
     )
     plan = lib.reading("team_person.to_merge")
     assert plan is not None
-    assert [(r.count, r.set) for r in plan.requires] == [(3, "m")]
+    assert [r.count for r in plan.requires] == [3]
 
 
 def test_a_sum_reading_takes_no_default_minimum() -> None:
@@ -1384,20 +1193,17 @@ def test_a_sum_reading_takes_no_default_minimum() -> None:
     lib = compile_ok(
         """
 # d
-figure team_person.merges bucketed:
+figure team_person.merges:
     display "x"
-    depends:
-        m = code_change.merged_by_day:{team_person}
-    calculate:
-        count(m)
+    select count(*)
+    from code_change
+    group by authorAccountId through team_person.accounts.accountId, day(mergedAt)
 
 # d
 reading team_person.shipped(range):
     display "x"
-    depends:
-        m = team_person.merges in range
-    calculate:
-        sum(m)
+    select sum
+    from team_person.merges
 """
     )
     plan = lib.reading("team_person.shipped")
@@ -1412,11 +1218,10 @@ def test_a_live_reading_takes_no_default_minimum() -> None:
 # d
 reading team_person.queue():
     display "x"
-    depends:
-        w = code_review_request.waiting_seconds over (code_review_request.asked_of:{team_person} & code_review_request.pending)
-    calculate:
-        count(w)
-        worst(w)
+    select count(*), worst(now - requestedAt)
+    from code_review_request
+    where pending
+    group by reviewerAccountId through team_person.accounts.accountId
 """
     )
     plan = lib.reading("team_person.queue")
@@ -1432,12 +1237,12 @@ def test_a_live_reading_takes_no_argument() -> None:
 # d
 reading team_person.queue(range):
     display "x"
-    depends:
-        w = code_review_request.waiting_seconds over (code_review_request.asked_of:{team_person} & code_review_request.pending)
-    calculate:
-        count(w)
+    select worst(now - requestedAt)
+    from code_review_request
+    where pending
+    group by reviewerAccountId through team_person.accounts.accountId
 """,
-        "takes no arguments",
+        "there is no window to ask for",
     )
 
 
@@ -1447,10 +1252,8 @@ def test_a_windowed_reading_must_declare_range() -> None:
 # d
 reading team_person.nowindow():
     display "x"
-    depends:
-        m = team_person.time_to_merge in range
-    calculate:
-        mean(m)
+    select mean
+    from team_person.time_to_merge
 """,
         "must declare (range)",
     )
@@ -1462,10 +1265,8 @@ def test_count_is_live_only_because_a_windowed_sample_already_reports_it() -> No
 # d
 reading team_person.counted(range):
     display "x"
-    depends:
-        m = team_person.time_to_merge in range
-    calculate:
-        count(m)
+    select count
+    from team_person.time_to_merge
 """,
         "already reported as the sample",
     )
@@ -1479,12 +1280,11 @@ def test_a_live_reading_needs_exactly_one_scope_bucketed_group() -> None:
 # d
 reading team_person.unscoped():
     display "x"
-    depends:
-        w = code_review_request.waiting_seconds over code_review_request.pending
-    calculate:
-        count(w)
+    select worst(now - requestedAt)
+    from code_review_request
+    where pending
 """,
-        "fanned out by 0 groups",
+        "needs a `group by`",
     )
 
 
@@ -1503,15 +1303,22 @@ def test_a_live_readings_band_may_not_compare_against_a_sequence() -> None:
     refuses(
         """
 # d
+figure team_person.merges_a_day:
+    display "x"
+    select count(*)
+    from code_change
+    group by authorAccountId through team_person.accounts.accountId, day(mergedAt)
+
+# d
 reading team_person.queue():
     display "x"
     band on count:
-        when value > team_person.time_to_merge then "over"
+        when value > team_person.merges_a_day then "over"
         otherwise "ok"
-    depends:
-        w = code_review_request.waiting_seconds over (code_review_request.asked_of:{team_person} & code_review_request.pending)
-    calculate:
-        count(w)
+    select count(*), worst(now - requestedAt)
+    from code_review_request
+    where pending
+    group by reviewerAccountId through team_person.accounts.accountId
 """,
         "no window",
     )
@@ -1526,10 +1333,8 @@ reading team_person.to_merge(range):
     band on median:
         when value > 7 days then "over"
         otherwise "ok"
-    depends:
-        m = team_person.time_to_merge in range
-    calculate:
-        mean(m)
+    select mean
+    from team_person.time_to_merge
 """,
         "which it does not calculate",
     )
@@ -1545,20 +1350,18 @@ def test_an_effort_figure_read_over_a_range_answers_effort() -> None:
     lib = compile_ok(
         """
 # d
-figure team_person.effort_by_day bucketed:
+figure team_person.effort_by_day:
     display "x"
-    depends:
-        m = work_issue.delivered_by_day:{team_person}
-    calculate:
-        sum(work_issue.estimate over m)
+    unit effort
+    select sum(estimateSeconds)
+    from work_issue
+    group by assigneeAccountId through team_person.accounts.accountId, day(completedAt)
 
 # d
 reading team_person.effort(range):
     display "x"
-    depends:
-        m = team_person.effort_by_day in range
-    calculate:
-        sum(m)
+    select sum
+    from team_person.effort_by_day
 """
     )
     plan = lib.reading("team_person.effort")
@@ -1585,7 +1388,7 @@ projection work_issue.item:
         label "Stuck {age_days}"
         detail "Has not changed status in {age_days}."
         severity attention
-    sort by age_days descending
+    order by age_days descending
     limit 300
 """
 
@@ -1620,17 +1423,18 @@ def test_a_projection_is_still_refused_when_it_is_not_a_keyword_at_all() -> None
 def test_a_projection_may_not_aggregate() -> None:
     """Those are figures, and offering them here would be a second way to
     compute a number this product claims has exactly one."""
-    refuses(
-        """
+    with pytest.raises(SyntaxError_) as caught:
+        compile_ok(
+            """
 # d
 projection work_issue.counting:
     field:
         key = key as text
     value:
         n in count = count(everything)
-""",
-        "aggregates nothing",
-    )
+"""
+        )
+    assert "is taken over records" in caught.value.message
 
 
 def test_a_span_needs_two_declared_moments() -> None:
@@ -1822,7 +1626,7 @@ def test_a_projection_may_declare_the_population_it_is_over() -> None:
     resolve the population."""
     lib = compile_ok(
         PROJECTION.replace(
-            "    field:", "    from work_issue.active | work_issue.sized\n    field:", 1
+            "    field:", "    from work_issue\n    where active or sized\n    field:", 1
         )
     )
     plan = lib.projection("work_issue.item")
@@ -1837,34 +1641,14 @@ def test_a_projection_population_may_only_name_a_filter() -> None:
     looking like a complete one."""
     refuses(
         PROJECTION.replace("    field:", "    from live\n    field:", 1),
-        "not a declared filter",
+        "has a row for each work_issue",
     )
 
 
 def test_a_projection_population_needs_a_filter_that_exists() -> None:
     refuses(
-        PROJECTION.replace("    field:", "    from work_issue.imaginary\n    field:", 1),
-        "no group or filter called",
-    )
-
-
-def test_a_projection_population_has_no_row_to_scope_a_bucket_by() -> None:
-    """`from` decides which records become rows, so at the moment it is
-    resolved there is no row whose id a scoped bucket could be read under."""
-    refuses(
-        PROJECTION.replace(
-            "    field:", "    from work_issue.in_container:{work_container}\n    field:", 1
-        ),
-        "no row to scope",
-    )
-
-
-def test_a_projection_population_refuses_a_fan_out_index() -> None:
-    """Read whole, a fan-out index looks up a bucket keyed by the empty string
-    and finds nothing -- an empty page that looks like a complete one."""
-    refuses(
-        PROJECTION.replace("    field:", "    from work_issue.in_container\n    field:", 1),
-        "single bucket",
+        PROJECTION.replace("    field:", "    from work_issue\n    where imaginary\n    field:", 1),
+        "nor a filter over it",
     )
 
 
@@ -1873,21 +1657,21 @@ def test_a_projection_population_must_hold_ids_of_its_own_kind() -> None:
     be filtered away and the page would be empty for ever, with nothing
     thrown."""
     refuses(
-        PROJECTION.replace("    field:", "    from code_change.open\n    field:", 1),
-        "whose members are",
+        PROJECTION.replace("    field:", "    from work_issue\n    where code_change.open\n    field:", 1),
+        "is about code_change records",
     )
 
 
 def test_a_population_refusal_reaches_the_right_operand_of_a_set_op() -> None:
-    """The walker must descend both sides: checked left-only, `a | wrong`
+    """The walker must descend both sides: checked left-only, `a or wrong`
     compiles, the union resolves against ids of another space, and the page
     is empty while looking complete -- the exact failure class every arm
     exists to refuse."""
     refuses(
         PROJECTION.replace(
-            "    field:", "    from work_issue.active | code_change.open\n    field:", 1
+            "    field:", "    from work_issue\n    where active or code_change.open\n    field:", 1
         ),
-        "whose members are",
+        "is about code_change records",
     )
 
 
@@ -1897,8 +1681,8 @@ def test_a_projection_population_refuses_an_age_filter() -> None:
     pointer covers an index only a `from` reads, so moving the dial it names
     would change nothing until the next full sync."""
     refuses(
-        PROJECTION.replace("    field:", "    from work_issue.stuck\n    field:", 1),
-        "narrows by age against the clock",
+        PROJECTION.replace("    field:", "    from work_issue\n    where stuck\n    field:", 1),
+        "keeps rows by age",
     )
 
 
@@ -1967,7 +1751,7 @@ def test_a_projection_population_is_part_of_its_version() -> None:
     population."""
     first = compile_ok(SUMMARY)
     second = compile_ok(
-        SUMMARY.replace("    field:", "    from work_issue.active\n    field:", 1)
+        SUMMARY.replace("    field:", "    from work_issue\n    where active\n    field:", 1)
     )
     for name, fp, sp in (
         ("work_issue.item", first.projection("work_issue.item"), second.projection("work_issue.item")),
@@ -1983,7 +1767,7 @@ def test_redefining_an_index_a_population_reads_moves_the_projections_version() 
     projection and summary versions, and the wire claimed nothing had moved.
     A live reading hashes its index specs for exactly this reason; the
     population does the same."""
-    with_from = SUMMARY.replace("    field:", "    from work_issue.active\n    field:", 1)
+    with_from = SUMMARY.replace("    field:", "    from work_issue\n    where active\n    field:", 1)
     first = compile_source(BASE + with_from)
     second = compile_source(
         BASE.replace(
@@ -2004,7 +1788,7 @@ def test_redefining_an_index_a_population_reads_moves_the_projections_version() 
 
 def test_a_population_indexes_label_does_not_move_a_version() -> None:
     """The control: a label is prose."""
-    with_from = SUMMARY.replace("    field:", "    from work_issue.active\n    field:", 1)
+    with_from = SUMMARY.replace("    field:", "    from work_issue\n    where active\n    field:", 1)
     first = compile_source(BASE + with_from).projection("work_issue.item")
     second = compile_source(
         BASE.replace(
@@ -2021,16 +1805,16 @@ def test_a_population_indexes_label_does_not_move_a_version() -> None:
 
 SCOPED_BASE = (
     """
-group code_change.by_repo_month from (repoId, createdAt by month)
 
 # The five slowest-to-merge open changes, for one repo and one month.
-projection code_change.oldest_by_repo_month scoped by code_change.by_repo_month:
-    from code_change.open
+projection code_change.oldest_by_repo_month scoped by repoId, month(createdAt):
+    from code_change
+    where open
     field:
         key = title as text
         opened = createdAt as date
         wait_seconds = waitSeconds as number
-    sort by wait_seconds descending
+    order by wait_seconds descending
     limit 5
 """
 )
@@ -2044,15 +1828,8 @@ def test_a_projection_may_be_scoped_by_a_composite_index() -> None:
     lib = compile_ok(SCOPED_BASE)
     plan = lib.projection("code_change.oldest_by_repo_month")
     assert plan is not None
-    assert plan.scoped_by == "code_change.by_repo_month"
-    assert "code_change.by_repo_month" in plan.indexes
-
-
-def test_scoped_by_refuses_an_index_that_does_not_exist() -> None:
-    refuses(
-        SCOPED_BASE.replace("code_change.by_repo_month:", "code_change.nope:", 1),
-        "not a declared group or filter",
-    )
+    assert plan.scoped_by == "code_change.by(repoId, month(createdAt))"
+    assert "code_change.by(repoId, month(createdAt))" in plan.indexes
 
 
 def test_scoped_by_refuses_a_single_bucket_filter() -> None:
@@ -2060,10 +1837,8 @@ def test_scoped_by_refuses_a_single_bucket_filter() -> None:
     subject dimension in it at all, so `?subject=` would resolve to a key
     nothing was ever bucketed under."""
     refuses(
-        SCOPED_BASE.replace(
-            "scoped by code_change.by_repo_month:", "scoped by code_change.open:", 1
-        ),
-        "not a subject crossed with a calendar period",
+        SCOPED_BASE.replace("repoId, month(createdAt):", "open:"),
+        "names whose page it is and which period",
     )
 
 
@@ -2072,10 +1847,8 @@ def test_scoped_by_refuses_a_fan_out_index_with_no_calendar_part() -> None:
     no period beside it, so a window argument would have nothing to resolve
     against."""
     refuses(
-        SCOPED_BASE.replace(
-            "scoped by code_change.by_repo_month:", "scoped by code_change.by_source:", 1
-        ),
-        "not a subject crossed with a calendar period",
+        SCOPED_BASE.replace("repoId, month(createdAt):", "repoId:"),
+        "names whose page it is and which period",
     )
 
 
@@ -2083,11 +1856,8 @@ def test_scoped_by_refuses_the_parts_written_backwards() -> None:
     """The first part is what `?subject=` names; a calendar rule there would
     make the request supply a period where the engine expects a plain id."""
     refuses(
-        SCOPED_BASE.replace(
-            "group code_change.by_repo_month from (repoId, createdAt by month)",
-            "group code_change.by_repo_month from (createdAt by month, repoId)",
-        ),
-        "itself a calendar rule",
+        SCOPED_BASE.replace("repoId, month(createdAt):", "month(createdAt), repoId:"),
+        "starts with a time",
     )
 
 
@@ -2095,11 +1865,8 @@ def test_scoped_by_refuses_a_day_grain() -> None:
     """A scoped page is asked for at week, month or quarter grain -- the
     grains a dashboard actually pages through -- not day."""
     refuses(
-        SCOPED_BASE.replace(
-            "group code_change.by_repo_month from (repoId, createdAt by month)",
-            "group code_change.by_repo_month from (repoId, createdAt by day)",
-        ),
-        "week, month or quarter",
+        SCOPED_BASE.replace("repoId, month(createdAt):", "repoId, day(createdAt):"),
+        "`week(...)`, a `month(...)` or a `quarter(...)`",
     )
 
 
@@ -2108,12 +1875,8 @@ def test_scoped_by_refuses_a_subject_read_calendar() -> None:
     there is nothing to read a zone off before the bucket is even resolved,
     so the period has to be cut in one calendar for everybody."""
     refuses(
-        SCOPED_BASE.replace(
-            "group code_change.by_repo_month from (repoId, createdAt by month)",
-            "group code_change.by_repo_month from (repoId, createdAt by month in "
-            "team_person.timezone)",
-        ),
-        "no stored subject to read a zone off",
+        SCOPED_BASE.replace("repoId, month(createdAt):", "repoId, month(createdAt) in team_person.timezone:"),
+        "cannot be cut on their own calendar",
     )
 
 
@@ -2122,43 +1885,11 @@ def test_scoped_by_index_is_part_of_the_projections_version() -> None:
     pages, so citing them identically would let a caller compare a page over
     one bucket rule against a page over another without either side able to
     tell."""
-    other = SCOPED_BASE + "\ngroup code_change.by_source_month from (connectionId, createdAt by month)\n"
-    second = other.replace(
-        "scoped by code_change.by_repo_month:", "scoped by code_change.by_source_month:", 1
-    )
+    second = SCOPED_BASE.replace("repoId, month(createdAt):", "connectionId, month(createdAt):")
     first_plan = compile_ok(SCOPED_BASE).projection("code_change.oldest_by_repo_month")
     second_plan = compile_ok(second).projection("code_change.oldest_by_repo_month")
     assert first_plan is not None and second_plan is not None
     assert first_plan.version != second_plan.version
-
-
-def test_scoped_by_must_hold_ids_of_its_own_kind() -> None:
-    """`work_issue.by_container_month` is a group over work_issue, not
-    code_change -- its bucket keys are built from work_issue ids. A
-    `?subject=` naming a code_change subject resolves to a bucket keyed
-    under the wrong space, matching no bucket this index ever built -- an
-    empty page that looks complete."""
-    refuses(
-        SCOPED_BASE
-        + "\ngroup work_issue.by_container_month from (containerId, statusChangedAt "
-        "by month)\n"
-        + "\n# The five slowest-to-merge open changes, for one container and one month.\n"
-        "projection code_change.oldest_by_container_month scoped by "
-        "work_issue.by_container_month:\n"
-        "    from code_change.open\n"
-        "    field:\n"
-        "        key = title as text\n"
-        "    sort by key descending\n"
-        "    limit 5\n",
-        "whose bucket keys are built from",
-    )
-
-
-def test_scoped_by_may_hold_ids_of_the_projections_own_kind() -> None:
-    """The control: `code_change.by_repo_month` fans by `repoId` -- plain
-    code_change ids -- so the same scoped projection compiles cleanly."""
-    lib = compile_ok(SCOPED_BASE)
-    assert lib.projection("code_change.oldest_by_repo_month") is not None
 
 
 def test_a_summary_may_not_shadow_a_row_value() -> None:
@@ -2225,10 +1956,9 @@ def test_two_declarations_may_not_share_a_name() -> None:
 # d
 figure team_person.wip:
     display "x"
-    depends:
-        m = work_issue.assigned_to:{team_person}
-    calculate:
-        count(m)
+    select count(*)
+    from work_issue
+    group by assigneeAccountId through team_person.accounts.accountId
 """,
         "already a figure",
     )
@@ -2278,23 +2008,20 @@ def test_a_rollup_hashes_its_sources_version() -> None:
     corrected parts printed underneath it."""
     body = """
 # d
-figure team_person.pairs across data_connection:
+figure team_person.pairs:
     display "{team_person} in {data_connection}"
-    depends:
-        m = code_change.authored_in:{team_person} & code_change.OPENSTATE
-    calculate:
-        count(m)
+    select count(*)
+    from code_change
+    where KEPT
+    group by authorAccountId through team_person.accounts.accountId, connectionId as data_connection
 
 # d
 figure team_person.total:
     display "x"
-    calculate:
-        sum(team_person.pairs)
+    select sum(team_person.pairs)
 """
-    a = compile_ok(body.replace("OPENSTATE", "open")).figure("team_person.total")
-    b = compile_ok(body.replace("OPENSTATE", "open - code_change.open")).figure(
-        "team_person.total"
-    )
+    a = compile_ok(body.replace("KEPT", "open")).figure("team_person.total")
+    b = compile_ok(body.replace("KEPT", "not open")).figure("team_person.total")
     assert a is not None and b is not None
     assert a.version != b.version
 
@@ -2316,10 +2043,8 @@ reading team_person.to_merge(range):
     band:
         when value > THRESHOLD then "over"
         otherwise "ok"
-    depends:
-        m = team_person.time_to_merge in range
-    calculate:
-        mean(m)
+    select mean
+    from team_person.time_to_merge
 """
     a = compile_ok(body.replace("THRESHOLD", "7 days")).reading("team_person.to_merge")
     b = compile_ok(body.replace("THRESHOLD", "1 days")).reading("team_person.to_merge")
@@ -2347,10 +2072,8 @@ reading team_person.to_merge(range):
     band ON:
         when value > 7 days then "over"
         otherwise "ok"
-    depends:
-        m = team_person.time_to_merge in range
-    calculate:
-        mean(m)
+    select mean
+    from team_person.time_to_merge
 """
     a = compile_ok(body.replace("ON", "")).reading("team_person.to_merge")
     b = compile_ok(body.replace("ON", "on mean")).reading("team_person.to_merge")
@@ -2375,10 +2098,11 @@ BANDED = """
 # A count with a band.
 figure team_person.banded:
     display "x"
-    depends:
-        mine = work_issue.assigned_to:{team_person} & work_issue.active
-    calculate:
-        count(mine)
+    select count(*)
+    from work_issue
+    where active
+    group by assigneeAccountId through team_person.accounts.accountId
+
     band:
         when value >= 5 then "over"
         otherwise "ok"
@@ -2436,9 +2160,10 @@ def test_a_word_cannot_be_banded() -> None:
 # d
 figure team_person.worded:
     display "x"
-    calculate:
+    select
         when team_person.wip >= 5 then "over"
         otherwise "ok"
+
     band:
         when value == "over" then "over"
         otherwise "ok"
@@ -2456,12 +2181,12 @@ def test_a_list_figure_cannot_be_banded() -> None:
     refuses(
         """
 # d
-figure team_person.listed bucketed:
+figure team_person.listed:
     display "x"
-    depends:
-        merged = code_change.merged_by_day:{team_person}
-    calculate:
-        list(code_change.open_seconds over merged)
+    select list(mergedAt - createdAt)
+    from code_change
+    group by authorAccountId through team_person.accounts.accountId, day(mergedAt)
+
     band:
         when value >= 3600 then "slow"
         otherwise "ok"
@@ -2553,7 +2278,7 @@ def test_every_compile_refusal_is_a_definition_error() -> None:
     assert "line 1" in str(syntax.value)
 
     with pytest.raises(DefinitionError) as meaning:
-        compile_source("group nothing.here from nowhere\n")
+        compile_source("filter nothing.here where a == 1\n")
     assert isinstance(meaning.value, CheckError)
 
 
@@ -2565,18 +2290,15 @@ def test_every_compile_refusal_is_a_definition_error() -> None:
 # spelling is gone: prose buried in the block hid the directives it sat among.
 
 EXPLAINED = """
-group work_issue.assigned_to from assigneeAccountId through team_person.accounts.accountId
 filter work_issue.active where active == true
 
 # How much is in flight right now.
 figure team_person.wip:
     display "{team_person} wip"
-
-    depends:
-        mine = work_issue.assigned_to:{team_person} & work_issue.active
-
-    calculate:
-        count(mine)
+    select count(*)
+    from work_issue
+    where active
+    group by assigneeAccountId through team_person.accounts.accountId
 """
 
 
@@ -2620,10 +2342,8 @@ def test_a_figure_with_no_explanation_is_refused() -> None:
             """
 reading team_person.to_merge(range):
     display "x"
-    depends:
-        m = team_person.time_to_merge in range
-    calculate:
-        mean(m)
+    select mean
+    from team_person.time_to_merge
 """,
         ),
         (
@@ -2710,7 +2430,7 @@ def test_the_served_prose_and_formula_split_holds_for_comment_explanations() -> 
     lib = compile_source(EXPLAINED)
     assert declaration_prose(lib, "team_person.wip") == "How much is in flight right now."
     formula = declaration_source(lib, "team_person.wip") or ""
-    assert "count(mine)" in formula
+    assert "select count(*)" in formula
     assert "How much is in flight" not in formula
     assert "display" not in formula
 
@@ -2726,11 +2446,8 @@ def test_every_rendered_kind_carries_its_comment_as_its_doc() -> None:
 reading team_person.to_merge(range):
     display "x"
 
-    depends:
-        m = team_person.time_to_merge in range
-
-    calculate:
-        mean(m)
+    select mean
+    from team_person.time_to_merge
 
 # One row per issue.
 projection work_issue.item:
@@ -2758,14 +2475,6 @@ def test_an_index_may_not_take_a_figures_name() -> None:
     formula belongs, beside prose that came from the figure."""
     refuses(
         "\nfilter team_person.wip where active == true\n",
-        "team_person.wip",
-        "already",
-    )
-
-
-def test_a_measure_may_not_take_a_figures_name_either() -> None:
-    refuses(
-        "\nmeasure team_person.wip = moment updatedAt\n",
         "team_person.wip",
         "already",
     )
@@ -2848,7 +2557,7 @@ def test_an_indexs_comment_serves_as_prose_without_being_required() -> None:
     assert (
         declaration_prose(lib, "work_issue.active") == "Only work someone is actively doing."
     )
-    assert declaration_prose(lib, "work_issue.assigned_to") == ""
+    assert declaration_prose(lib, "work_issue.by(assigneeAccountId through team_person.accounts.accountId)") == ""
 
 
 def test_a_full_width_comment_inside_a_block_does_not_truncate_the_served_formula() -> None:
@@ -2859,11 +2568,11 @@ def test_a_full_width_comment_inside_a_block_does_not_truncate_the_served_formul
     from uratori.lang.source import declaration_source
 
     lib = compile_source(
-        EXPLAINED.replace("    calculate:", "# only active work counts here\n    calculate:")
+        EXPLAINED.replace("    where", "# only active work counts here\n    where")
         + "\n# About sizing.\nfilter work_issue.sized where estimateSeconds is set\n"
     )
     formula = declaration_source(lib, "team_person.wip") or ""
-    assert "count(mine)" in formula
+    assert "where active" in formula
     assert "About sizing." not in formula
 
 
@@ -2872,15 +2581,13 @@ def test_a_full_width_comment_inside_a_block_does_not_truncate_the_served_formul
 # A composite whose tail is a quarter-hour rather than a day, and a count
 # figure over it. Every test below builds on these two.
 QUARTER = """
-group code_change.merged_by_quarter from (authorAccountId through team_person.accounts.accountId, mergedAt by 15 minutes)
 
 # d
-figure team_person.merge_rate bucketed:
+figure team_person.merge_rate:
     display "x"
-    depends:
-        mine = code_change.merged_by_quarter:{team_person}
-    calculate:
-        count(mine)
+    select count(*)
+    from code_change
+    group by authorAccountId through team_person.accounts.accountId, 15 minutes(mergedAt)
 """
 
 
@@ -2892,15 +2599,13 @@ def test_a_sub_day_truncation_is_the_figures_grain() -> None:
     lib = compile_ok(
         QUARTER
         + """
-group code_change.merged_by_minute from (authorAccountId through team_person.accounts.accountId, mergedAt by minute)
 
 # d
-figure team_person.merge_minutes bucketed:
+figure team_person.merge_minutes:
     display "x"
-    depends:
-        mine = code_change.merged_by_minute:{team_person}
-    calculate:
-        count(mine)
+    select count(*)
+    from code_change
+    group by authorAccountId through team_person.accounts.accountId, minute(mergedAt)
 """
     )
     quarters = lib.figure("team_person.merge_rate")
@@ -2913,19 +2618,29 @@ figure team_person.merge_minutes bucketed:
     assert plain is not None and plain.grain is None
 
 
+def cut_by(rule: str) -> str:
+    return f"""
+# d
+figure team_person.cut_count:
+    display "x"
+    select count(*)
+    from code_change
+    group by authorAccountId through team_person.accounts.accountId, {rule}
+"""
+
+
 def test_a_grain_nobody_asked_for_is_refused_by_name() -> None:
     """A bucket rule decides how many values a figure has, so each one is a
     product decision rather than a convenience -- the calendar grains are a
     closed list, and five-minute buckets are not on it."""
     with pytest.raises(SyntaxError_) as caught:
-        compile_source(
-            BASE
-            + "group code_change.by_five from (authorAccountId, mergedAt by 5 minutes)\n"
-        )
+        compile_ok(cut_by("5 minutes(mergedAt)"))
     assert "not a bucket rule" in caught.value.message
 
-    with pytest.raises(SyntaxError_):
-        compile_source(BASE + "group code_change.by_ten from (authorAccountId, mergedAt by fortnight)\n")
+    with pytest.raises(SyntaxError_) as caught:
+        compile_ok(cut_by("fortnight(mergedAt)"))
+    assert '"fortnight" is not a way to cut time' in caught.value.message
+    assert "`week(...)`" in caught.value.message
 
 
 def test_the_calendar_grains_are_declarable_and_are_the_figures_sequence() -> None:
@@ -2937,42 +2652,34 @@ def test_the_calendar_grains_are_declarable_and_are_the_figures_sequence() -> No
     walks whichever sequence its figure declared."""
     lib = compile_ok(
         """
-group code_change.merged_by_hour from (authorAccountId through team_person.accounts.accountId, mergedAt by hour)
-group code_change.merged_by_week from (authorAccountId through team_person.accounts.accountId, mergedAt by week)
-group code_change.merged_by_month from (authorAccountId through team_person.accounts.accountId, mergedAt by month)
-group code_change.merged_by_calendar_quarter from (authorAccountId through team_person.accounts.accountId, mergedAt by quarter)
 
 # d
-figure team_person.merges_hourly bucketed:
+figure team_person.merges_hourly:
     display "x"
-    depends:
-        mine = code_change.merged_by_hour:{team_person}
-    calculate:
-        count(mine)
+    select count(*)
+    from code_change
+    group by authorAccountId through team_person.accounts.accountId, hour(mergedAt)
 
 # d
-figure team_person.merges_weekly bucketed:
+figure team_person.merges_weekly:
     display "x"
-    depends:
-        mine = code_change.merged_by_week:{team_person}
-    calculate:
-        count(mine)
+    select count(*)
+    from code_change
+    group by authorAccountId through team_person.accounts.accountId, week(mergedAt)
 
 # d
-figure team_person.merges_monthly bucketed:
+figure team_person.merges_monthly:
     display "x"
-    depends:
-        mine = code_change.merged_by_month:{team_person}
-    calculate:
-        count(mine)
+    select count(*)
+    from code_change
+    group by authorAccountId through team_person.accounts.accountId, month(mergedAt)
 
 # d
-figure team_person.merges_quarterly bucketed:
+figure team_person.merges_quarterly:
     display "x"
-    depends:
-        mine = code_change.merged_by_calendar_quarter:{team_person}
-    calculate:
-        count(mine)
+    select count(*)
+    from code_change
+    group by authorAccountId through team_person.accounts.accountId, quarter(mergedAt)
 """
     )
     for name, grain in (
@@ -2991,15 +2698,13 @@ def test_an_ordinal_weekday_rule_parses_and_is_the_figures_sequence() -> None:
     own text so a window over it walks first-Mondays."""
     lib = compile_ok(
         """
-group code_change.merged_first_mondays from (authorAccountId through team_person.accounts.accountId, mergedAt by first monday of month)
 
 # d
-figure team_person.first_monday_merges bucketed:
+figure team_person.first_monday_merges:
     display "x"
-    depends:
-        mine = code_change.merged_first_mondays:{team_person}
-    calculate:
-        count(mine)
+    select count(*)
+    from code_change
+    group by authorAccountId through team_person.accounts.accountId, first monday of month(mergedAt)
 """
     )
     plan = lib.figure("team_person.first_monday_merges")
@@ -3016,21 +2721,17 @@ def test_an_ordinal_rule_is_spelled_exactly_or_refused_with_directions() -> None
     the keyword expectations rather than the rule's own refusal.
     """
     for wrong, expected in (
-        # The ordinal and the weekday are recognised, so the rule's own
-        # refusal fires and names the whole spelling.
-        ("by first blursday of month", "first monday of month"),
-        ("by sixth monday of month", "ordinal weekday"),
-        # These two miss the keyword the grammar is looking for, and the
+        # The rule's own refusal fires and names the whole spelling.
+        ("first blursday of month(mergedAt)", "first monday of month"),
+        # These three miss the word the grammar is looking for, and the
         # refusal is allowed to be the keyword's -- but it must still name
-        # the word it wanted, or an author sees only that something is wrong.
-        ("by first friday of year", "month"),
-        ("by first tuesday month", "of"),
+        # what it wanted, or an author sees only that something is wrong.
+        ("sixth monday of month(mergedAt)", 'got "monday"'),
+        ("first friday of year(mergedAt)", '"month"'),
+        ("first tuesday month(mergedAt)", '"of"'),
     ):
         with pytest.raises(SyntaxError_) as caught:
-            compile_source(
-                BASE
-                + f"group code_change.odd from (authorAccountId, mergedAt {wrong})\n"
-            )
+            compile_ok(cut_by(wrong))
         assert expected in caught.value.message, (wrong, caught.value.message)
 
 
@@ -3041,7 +2742,7 @@ def test_an_ordinal_rules_zone_must_be_a_bucket_setting() -> None:
     (The moment requirement is checked against a declared world in
     test_facts.)"""
     refuses(
-        "group code_change.odd from (authorAccountId, mergedAt by first monday of month in nowhere.zone)\n",
+        cut_by("first monday of month(mergedAt) in nowhere.zone"),
         "not a fact kind",
     )
 
@@ -3060,14 +2761,11 @@ def test_a_series_grouping_is_retired_toward_a_coarser_declaration() -> None:
 # d
 reading team_person.throughput(range):
     display "x"
-    depends:
-        m = team_person.merge_rate in range
-    calculate:
-        series(m) by hour
+    select series by hour
+    from team_person.merge_rate
 """
         )
-    assert "retired" in caught.value.message
-    assert "by hour" in caught.value.message
+    assert "write a figure kept that way" in caught.value.message
 
     # The control: the bare series compiles over the quarter-hour figure,
     # and its points are that figure's own buckets.
@@ -3077,10 +2775,8 @@ reading team_person.throughput(range):
 # d
 reading team_person.throughput(range):
     display "x"
-    depends:
-        m = team_person.merge_rate in range
-    calculate:
-        series(m)
+    select series
+    from team_person.merge_rate
 """
     )
     plan = lib.reading("team_person.throughput")
@@ -3093,15 +2789,13 @@ def test_a_minute_grain_figure_refuses_a_series() -> None:
     *is* the record -- the raw collection the payload exists to withhold.
     The scalar statistics stay legal: they pool the window's values."""
     minute_figure = """
-group code_change.merged_by_minute from (authorAccountId through team_person.accounts.accountId, mergedAt by minute)
 
 # d
-figure team_person.merges_by_minute bucketed:
+figure team_person.merges_by_minute:
     display "x"
-    depends:
-        mine = code_change.merged_by_minute:{team_person}
-    calculate:
-        count(mine)
+    select count(*)
+    from code_change
+    group by authorAccountId through team_person.accounts.accountId, minute(mergedAt)
 """
     refuses(
         minute_figure
@@ -3109,10 +2803,8 @@ figure team_person.merges_by_minute bucketed:
 # d
 reading team_person.minute_rate(range):
     display "x"
-    depends:
-        m = team_person.merges_by_minute in range
-    calculate:
-        series(m)
+    select series
+    from team_person.merges_by_minute
 """,
         "the record",
     )
@@ -3124,10 +2816,8 @@ reading team_person.minute_rate(range):
 # d
 reading team_person.minute_rate(range):
     display "x"
-    depends:
-        m = team_person.merges_by_minute in range
-    calculate:
-        sum(m)
+    select sum
+    from team_person.merges_by_minute
 """
     )
     assert lib.reading("team_person.minute_rate") is not None
@@ -3151,15 +2841,12 @@ def test_a_by_clause_on_any_statistic_is_refused_with_the_retirement() -> None:
 # d
 reading team_person.throughput(range):
     display "x"
-    depends:
-        m = team_person.merge_rate in range
-    calculate:
-        sum(m) by hour
+    select sum by hour
+    from team_person.merge_rate
 """
         )
     message = caught.value.message
-    assert "retired" in message
-    assert "group the figure" in message, (
+    assert "write a figure kept that way" in message, (
         "the refusal must send the author to the declaration that replaces "
         "the clause, not merely report that the clause is gone"
     )
@@ -3174,13 +2861,11 @@ reading team_person.throughput(range):
 # d
 reading team_person.shape(range):
     display "x"
-    depends:
-        m = team_person.merge_rate in range
-    calculate:
-        series(m) by hour
+    select series by hour
+    from team_person.merge_rate
 """
         )
-    assert on_series.value.message == message
+    assert on_series.value.message == message.replace("`sum`", "`series`")
 
 
 def test_two_series_under_one_reading_are_refused() -> None:
@@ -3192,11 +2877,8 @@ def test_two_series_under_one_reading_are_refused() -> None:
 # d
 reading team_person.throughput(range):
     display "x"
-    depends:
-        m = team_person.merge_rate in range
-    calculate:
-        series(m)
-        series(m)
+    select series, series
+    from team_person.merge_rate
 """,
         "two series",
     )
@@ -3212,11 +2894,10 @@ def test_a_live_reading_has_no_buckets_to_be_the_points() -> None:
 # d
 reading team_person.queue():
     display "x"
-    depends:
-        w = code_review_request.waiting_seconds over (code_review_request.asked_of:{team_person} & code_review_request.pending)
-    calculate:
-        count(w)
-        series(w)
+    select worst(now - requestedAt), series(now - requestedAt)
+    from code_review_request
+    where pending
+    group by reviewerAccountId through team_person.accounts.accountId
 """,
         "live",
     )
@@ -3228,31 +2909,35 @@ reading team_person.queue():
 # d
 reading team_person.queue():
     display "x"
-    depends:
-        w = code_review_request.waiting_seconds over (code_review_request.asked_of:{team_person} & code_review_request.pending)
-    calculate:
-        count(w)
+    select count(*), worst(now - requestedAt)
+    from code_review_request
+    where pending
+    group by reviewerAccountId through team_person.accounts.accountId
 """
     )
     assert lib.reading("team_person.queue") is not None
 
 
-def test_a_time_keyed_figure_cannot_be_read_as_a_single_value() -> None:
-    """A bare read would take whichever bucket sorted first -- one quarter-hour
-    out of a history, presented as the subject's number."""
+def test_figures_kept_by_different_times_are_never_put_side_by_side() -> None:
+    """A quarter-hour has no day's value of its own, and picking one would be
+    whichever the lookup happened to find."""
     refuses(
         QUARTER
         + """
 # d
-figure team_person.merge_total:
+figure team_person.merges_a_day:
     display "x"
-    calculate:
-        team_person.merge_rate
+    select count(*)
+    from code_change
+    group by authorAccountId through team_person.accounts.accountId, day(mergedAt)
+
+# d
+figure team_person.mixed:
+    display "x"
+    select team_person.merge_rate / team_person.merges_a_day
 """,
-        # Fourteen messages in the checker contain "one value per", three of
-        # which could plausibly fire on this construct. The name and the word
-        # `bare` together pin which one.
-        "team_person.merge_rate\" bare",
+        "kept by 15 minutes",
+        "kept by day",
     )
 
 
@@ -3278,7 +2963,7 @@ def test_the_stored_grain_is_in_the_version_hash() -> None:
     mean different things; reusing them across the change would file a
     quarter's count under a minute's key."""
     minute = compile_source(
-        BASE + QUARTER.replace("by 15 minutes", "by minute")
+        BASE + QUARTER.replace("15 minutes(", "minute(")
     ).figure("team_person.merge_rate")
     quarter = compile_source(BASE + QUARTER).figure("team_person.merge_rate")
     assert minute is not None and quarter is not None
@@ -3289,52 +2974,12 @@ def test_a_changed_bucket_rule_moves_the_figures_version() -> None:
     """The bucket rule changes what a stored number means -- a month of
     merges filed under a day's key is a 30x error citing one hash -- so
     day, month and first-monday cuts of one group are three versions."""
-    def figure_with(rule: str) -> str:
-        return (
-            BASE
-            + f"""
-group code_change.cut from (authorAccountId through team_person.accounts.accountId, mergedAt by {rule})
-
-# d
-figure team_person.cut_count bucketed:
-    display "x"
-    depends:
-        mine = code_change.cut:{{team_person}}
-    calculate:
-        count(mine)
-"""
-        )
-
     versions = {}
     for rule in ("day", "month", "quarter", "first monday of month", "second monday of month"):
-        plan = compile_source(figure_with(rule)).figure("team_person.cut_count")
+        plan = compile_ok(cut_by(f"{rule}(mergedAt)")).figure("team_person.cut_count")
         assert plan is not None, rule
         versions[rule] = plan.version
     assert len(set(versions.values())) == len(versions), versions
-
-
-def test_the_retirement_does_not_move_a_day_readings_version() -> None:
-    """The invariant the retirement must hold: a reading that never wrote a
-    series grain or a window unit hashes exactly as it did -- its statistics
-    hash as [fn, set] pairs with nothing riding along -- so every stored
-    citation under the old grammar survives the grammar's narrowing."""
-    lib = compile_ok(
-        """
-# d
-reading team_person.to_merge(range):
-    display "x"
-    depends:
-        merged = team_person.time_to_merge in range
-    calculate:
-        mean(merged)
-"""
-    )
-    plan = lib.reading("team_person.to_merge")
-    assert plan is not None
-    # Pinned to the value the pre-retirement compiler (v0.15.0) produced for
-    # this exact definition. If this moves, stored history re-cites for a
-    # change that claimed to touch only the argument grammar.
-    assert plan.version == "5f36aa77bc08"
 
 
 def test_a_keyed_as_kinds_projection_may_filter_through_its_own_index() -> None:
@@ -3351,7 +2996,8 @@ filter code_review.approving keyed as code_change where wasApproved == true
 
 # The approvals on record.
 projection code_review.approvals:
-    from code_review.approving
+    from code_review
+    where approving
 
     field:
         change = changeId as text

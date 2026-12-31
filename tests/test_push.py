@@ -35,53 +35,44 @@ WORLD = Schema(
 )
 
 SOURCE = """
-group shop_order.carried_by from courier_id
-group shop_limit.set_for from courier_id
-group shop_limit.set_by_day from (courier_id, set_at by day)
 filter shop_order.open where status != "delivered"
-group shop_order.delivered_by_day from (courier_id, delivered_at by day)
-group shop_review.rated_by from courier_id
 
-measure shop_order.riding_seconds = delivered_at - picked_up_at
-measure shop_limit.orders = orders in count
-measure shop_order.lug_seconds = lug_seconds in effort
 
 # How many orders this courier is cleared to hold at once.
 figure shop_courier.hand_limit:
     display "{value} allowed"
-    depends:
-        set = shop_limit.set_for:{shop_courier}
-    calculate:
-        sum(shop_limit.orders over set)
+    unit count
+    select sum(orders)
+    from shop_limit
+    group by courier_id
 
 # How long a ride this courier's round is meant to take, as last set --
 # carried across the days nobody changed it, so every day has a budget.
-figure shop_courier.ride_budget bucketed:
+figure shop_courier.ride_budget:
     display "{value} budget"
     unit duration
-    depends:
-        set = shop_limit.set_by_day:{shop_courier}
-    calculate:
-        latest(shop_limit.seconds over set) carried forward
+    select latest(seconds) carried forward
+    from shop_limit
+    group by courier_id, day(set_at)
 
 # Orders in hand right now.
 figure shop_courier.carrying:
     display "{value} in hand"
-    depends:
-        mine = shop_order.carried_by:{shop_courier} & shop_order.open
-    calculate:
-        count(mine)
+    select count(*)
+    from shop_order
+    where open
+    group by courier_id
+
     band:
         when value >= shop_courier.hand_limit then "over"
         otherwise "ok"
 
 # Every delivery's ride time, day by day.
-figure shop_courier.ride_times bucketed:
+figure shop_courier.ride_times:
     display "{shop_courier} rides"
-    depends:
-        done = shop_order.delivered_by_day:{shop_courier}
-    calculate:
-        list(shop_order.riding_seconds over done)
+    select list(delivered_at - picked_up_at)
+    from shop_order
+    group by courier_id, day(delivered_at)
 
 # The typical ride, over a window.
 reading shop_courier.typical_ride(range):
@@ -89,26 +80,24 @@ reading shop_courier.typical_ride(range):
     band:
         when value >= shop_courier.ride_budget then "over"
         otherwise "ok"
-    depends:
-        rides = shop_courier.ride_times in range
-    calculate:
-        mean(rides)
+    select mean
+    from shop_courier.ride_times
 
 # How many reviews this courier has collected.
 figure shop_courier.reviews:
     display "{value} reviews"
-    depends:
-        mine = shop_review.rated_by:{shop_courier}
-    calculate:
-        count(mine)
+    select count(*)
+    from shop_review
+    group by courier_id
 
 # Working time in hand right now.
 figure shop_courier.lugging:
     display "{value} in hand"
-    depends:
-        mine = shop_order.carried_by:{shop_courier} & shop_order.open
-    calculate:
-        sum(shop_order.lug_seconds over mine)
+    unit effort
+    select sum(lug_seconds)
+    from shop_order
+    where open
+    group by courier_id
 
 # One row per courier, with their working time in hand.
 projection shop_courier.desk:
@@ -120,7 +109,7 @@ projection shop_courier.desk:
 
 # One row per order, alphabetically.
 projection shop_order.board:
-    sort by ref ascending
+    order by ref
 
     field:
         ref = ref as text
@@ -146,10 +135,10 @@ bundle shop_order.board_card:
 # Orders being ridden right now, against the clock.
 reading shop_courier.riding_now():
     display "{value}"
-    depends:
-        w = shop_order.riding_seconds over (shop_order.carried_by:{shop_courier} & shop_order.open)
-    calculate:
-        count(w)
+    select count(*), worst(now - picked_up_at)
+    from shop_order
+    where open
+    group by courier_id
 
 # The live tile: a member that is not servable yet.
 bundle shop_courier.live_card:
@@ -552,3 +541,19 @@ async def test_a_live_member_keeps_its_tile_off_the_bulk_surface_not_the_by_name
     assert "shop_courier.live_card" not in {r.name for r in everything}
     with pytest.raises(NotImplementedError):
         await engine.answer("t1", "shop_courier.live_card")
+
+
+async def test_a_pass_that_is_owed_names_everything_a_screen_can_show() -> None:
+    """The one before it may have moved anything and died before saying so."""
+    engine, facts = _engine()
+    await _settled(engine, facts)
+    library = engine._library
+    quiet = await engine.run("t1", written={})
+    owed = await engine.run("t1", written={}, owed=True)
+    everything = {
+        plan.name
+        for plans in (library.figures, library.readings, library.projections, library.bundles)
+        for plan in plans
+    }
+    assert "shop_courier.riding_now" not in quiet.moved
+    assert everything <= owed.moved

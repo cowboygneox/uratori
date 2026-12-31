@@ -89,7 +89,7 @@ class FactDecl:
 Truncation: TypeAlias = Literal[
     "minute", "15 minutes", "hour", "day", "week", "month", "quarter"
 ]
-"""`mergedAt by day` -- how a raw value is reduced before it becomes a key.
+"""`day(merged_at)` -- how a raw value is reduced before it becomes a key.
 
 The one place calendar vocabulary is welcome, because it is a declaration:
 a truncation decides how many values a figure has and which one an event
@@ -150,8 +150,7 @@ class Zone:
 
     `kind` is a fact kind, and the record is the one keyed by the bucket's
     **subject** -- part one of a composite, resolved through its hop where it
-    has one. For a group with no subject part (a bare `from set_at by day`)
-    it is the record being bucketed, and the kind must be that record's own.
+    has one. There is always one: `group by` names somebody before any time.
 
     Written as `<kind>.<field>` so a reader can see which record without
     tracing the group's first part, and so the checker can refuse the
@@ -358,6 +357,27 @@ class ByPresence:
 
 
 @dataclass(frozen=True)
+class ByCompare:
+    """`where points_for > 30` -- the record's own number against a written one.
+
+    Never against another field or another record's: the answer has to be
+    settled by this record alone, so that a change to it is the only thing that
+    can move it. A record with no number there does not match.
+    """
+
+    field: str
+    op: Literal[">", ">=", "<", "<="]
+    value: float
+
+
+@dataclass(frozen=True)
+class ByEverything:
+    """Every record of the kind, for a projection whose `where` starts with
+    `not`. Only the translation makes one, and only for a projection: a figure
+    has its `group by` to take things away from."""
+
+
+@dataclass(frozen=True)
 class ByAge:
     """`where updated_at older than 3 days`, or `older than stale_days from
     repo_id through code_repo.id` -- membership decided by how long ago a
@@ -372,10 +392,11 @@ class ByAge:
     the answer is unchanged.
 
     So the question is not "is this value decaying" but "how long may the
-    crossing go unnoticed", and the answer is **until the next full reconcile**.
-    That holds only because the threshold is in days, which is why the unit is
-    fixed here rather than written: making it configurable would make the
-    unsafe version writable.
+    crossing go unnoticed", and the answer is **until the first pass of the next
+    day** (UTC). Age is judged as of that day's midnight, so every pass in a
+    day draws one line. That holds only because the threshold is in days, which
+    is why the unit is fixed here rather than written: making it configurable
+    would make the unsafe version writable.
 
     The threshold used to be a dial, and this was the hardest position to take
     one out of: a filter narrows records *before* anything buckets them by
@@ -435,7 +456,9 @@ class ByComposite:
     parts: tuple[IndexField, ...]
 
 
-IndexBy: TypeAlias = ByField | ByPredicate | ByPresence | ByAge | ByComposite
+IndexBy: TypeAlias = (
+    ByField | ByPredicate | ByPresence | ByCompare | ByEverything | ByAge | ByComposite
+)
 
 
 @dataclass(frozen=True)
@@ -500,12 +523,6 @@ class SetIndex:
 
 
 @dataclass(frozen=True)
-class SetRef:
-    name: str
-    line: int = 0
-
-
-@dataclass(frozen=True)
 class SetOp:
     op: Literal["intersect", "union", "difference"]
     left: SetExpr
@@ -513,7 +530,7 @@ class SetOp:
     line: int = 0
 
 
-SetExpr: TypeAlias = SetIndex | SetRef | SetOp
+SetExpr: TypeAlias = SetIndex | SetOp
 """A set of record ids.
 
 There is no filter here on purpose: `depends` may narrow only by set
@@ -747,6 +764,17 @@ class Number:
     what the declaration already says. `561600` is six and a half days and
     nobody reads it as one.
     """
+
+    said: str | None = field(default=None, compare=False)
+    """`6.5 days`, once `value` holds the seconds: what an explanation shows."""
+
+    @property
+    def seconds(self) -> Number:
+        assert self.scale is not None
+        return Number(
+            self.value * SECONDS_PER[self.scale], self.line,
+            said=f"{self.value:.10g} {self.scale}",
+        )
 
 
 @dataclass(frozen=True)
@@ -1213,40 +1241,85 @@ CalcExpr: TypeAlias = (
 
 
 @dataclass(frozen=True)
-class Combine:
-    """`sources = team_person.open_mrs_by_source over data_connection`
-
-    One figure read by another. Its own block rather than an entry in `depends`,
-    because the two bind different kinds of thing: a `depends` set is a set of
-    *record ids* combined with `&`, `|` and `-`; this is a set of *stored
-    values*, and no operation means anything applied to both. Sharing the block
-    would also make the grammar ambiguous where it is currently decidable -- both
-    are dotted names, so the parser would have to guess which namespace was
-    meant and a typo in an index name would be reported as a missing figure.
-
-    **`over` absent means the source is read as a single value**, not as a set of
-    parts: the one value under this same subject. The two are one keyword apart
-    and mean entirely different things, so which is which is decided by the
-    source's own shape rather than by the reader's expectation. Neither mistake
-    fails loudly -- a bare read of a dimensioned figure takes whichever part
-    sorts first, and a rollup of an undimensioned one totals a single value and
-    looks right for ever -- so the checker refuses both by name.
-
-    `over` is deliberately redundant with the source's own `across`, so the two
-    can be checked against each other: a source later split across something else
-    fails the build here rather than quietly changing what this is a total of.
-    """
-
+class NamedSet:
     name: str
-    figure: str
-    over: str | None = None
+    expr: SetExpr
     line: int = 0
 
 
 @dataclass(frozen=True)
-class NamedSet:
+class Agg:
+    """`count(*)`, `sum(points_for)`, `list(kickoff - previous_kickoff)`: one
+    number, or one list, from the records a query kept.
+
+    Written by the parser and gone before the checker: `lower` turns it into
+    one of the reads above, which it can do only once the `from` is known. Not
+    in `CalcExpr`, so that nothing past `lower` has to say what it would do
+    with one.
+    """
+
+    fn: Literal[
+        "count", "sum", "list", "mean", "median", "worst", "latest", "earliest", "spread"
+    ]
+    field: str | None = None
+    """A field of the record, or another figure. `None` for `count(*)`."""
+
+    minus: str | None = None
+    """The earlier moment, where what is read is the time between two."""
+
+    line: int = 0
+
+
+@dataclass(frozen=True)
+class Named:
+    """A bare word in a `where`: a declared filter, or a yes-or-no field."""
+
     name: str
-    expr: SetExpr
+    line: int = 0
+
+
+@dataclass(frozen=True)
+class Test:
+    spec: IndexBy
+    line: int = 0
+
+
+@dataclass(frozen=True)
+class And:
+    left: Cond
+    right: Cond
+    line: int = 0
+
+
+@dataclass(frozen=True)
+class Or:
+    left: Cond
+    right: Cond
+    line: int = 0
+
+
+@dataclass(frozen=True)
+class Not:
+    """Every record the condition does not hold for, a record that never says
+    included. SQL's third answer, neither yes nor no, does not exist here."""
+
+    of: Cond
+    line: int = 0
+
+
+Cond: TypeAlias = Named | Test | And | Or | Not
+
+
+@dataclass(frozen=True)
+class Query:
+    """`from`, `where` and `group by`. The `select` is the figure's `calculate`."""
+
+    kind: str | None = None
+    where: Cond | None = None
+    group: tuple[IndexField, ...] = ()
+    dimension: str | None = None
+    """The kind a second, untimed part names: `season as nfl_season`."""
+
     line: int = 0
 
 
@@ -1323,17 +1396,6 @@ class FigureDecl:
 
     unit: DeclaredUnit | None = None
     sets: tuple[NamedSet, ...] = ()
-    combines: tuple[Combine, ...] = ()
-    """The retired `combine:` block, parsed only so the checker can refuse it
-    with the line it becomes.
-
-    It was four lines and a name for one operation whose only legal consumer
-    was the `sum` immediately below it. `sum(<figure>)` in `calculate:` is the
-    rollup now; a figure still has `depends` or a rollup and never both,
-    because reading indexes *and* another figure's parts would be two
-    populations arriving at one calculation with no rule for how they
-    relate."""
-
     band: Ladder | None = None
     """The second thing this figure answers: which band its number falls in.
 
@@ -1363,6 +1425,9 @@ class FigureDecl:
       compute a second number here, which is the thing `combine` and a separate
       figure are for.
     """
+
+    query: Query | None = None
+    """How it was written, until `lower` has put it in the engine's terms."""
 
     line: int = 0
 
@@ -1557,6 +1622,30 @@ class ReadingSet:
 
 
 @dataclass(frozen=True)
+class Stat:
+    """One thing a reading's `select` asks for, as written: `mean`,
+    `percentile 90`, `worst(now - asked_at)`, `count(*)`."""
+
+    fn: StatisticFn
+    rank: int | None = None
+    of: tuple[str, str] | None = None
+    """The two ends of the gap measured, or None where nothing is."""
+    counted: bool = False
+    line: int = 0
+
+
+@dataclass(frozen=True)
+class ReadingQuery:
+    source: str | None = None
+    """The figure whose stored values are summarised, or the kind of record."""
+    select: tuple[Stat, ...] = ()
+    where: Cond | None = None
+    group: tuple[IndexField, ...] = ()
+    least: int | None = None
+    line: int = 0
+
+
+@dataclass(frozen=True)
 class ReadingDecl:
     """A figure is stored; a reading is evaluated.
 
@@ -1589,6 +1678,7 @@ class ReadingDecl:
     requires: tuple[Requirement, ...] = ()
     band: ReadingBand | None = None
     line: int = 0
+    query: ReadingQuery | None = None
 
 
 # ----------------------------------------------------------- projection --
@@ -1801,6 +1891,10 @@ class ProjectDecl:
     the rule is one-directional."""
 
     line: int = 0
+    source: str | None = None
+    where: Cond | None = None
+    scope: tuple[IndexField, ...] = ()
+    """As written, until `lower` has put them in `frm` and `scoped_by`."""
 
 
 # ------------------------------------------------------------ summarise --

@@ -48,6 +48,7 @@ from ..store.postgres import PostgresFactStore
 from ..verify import FactError
 from ..windows import WindowError, WindowSpec, expand_window_args
 from . import db
+from . import notebook as builtin_notebook
 from . import ui as builtin_ui
 from .contract import (
     Ack,
@@ -338,6 +339,8 @@ def create_app(
         except FactError as refusal:
             raise HTTPException(status_code=422, detail=str(refusal)) from refusal
         async with s.lock_for(tenant):
+            owed = await db.deferred(s.pool, tenant)
+            full = body.full or owed
             # One transaction for the whole mutation: verification is the
             # first line of defence, but a value it missed (or a database
             # refusal it could not foresee) must fail the batch whole, not
@@ -359,6 +362,15 @@ def create_app(
                     written += len(changed)
                     if changed:
                         moved[kind] = changed
+                # Owed from the moment the facts are kept, in the same
+                # transaction. A pass that dies after this -- the database
+                # going away, a deploy, a caller hanging up -- leaves records
+                # no figure has heard of, and sending them again finds
+                # nothing changed. With the debt standing, whichever pass
+                # comes next recalculates everything. Owed by a batch that
+                # changed nothing too: its pass may be the day's first, and
+                # refile what has aged.
+                await db.mark_deferred(connection, tenant)
             if body.defer:
                 # The batch is landed and verified; the pass is the caller's
                 # to run. No results are re-served because nothing recomputed
@@ -369,7 +381,6 @@ def create_app(
                 # the import any way other than the documented full run
                 # would otherwise be served stale values as current, for
                 # ever, with nothing to see.
-                await db.mark_deferred(s.pool, tenant)
                 out = RunOut(
                     written=written,
                     deleted=sum(len(v) for v in body.deletes.values()),
@@ -381,7 +392,6 @@ def create_app(
                 )
                 await record_pass(s, tenant, "facts-deferred", full=False, out=out)
                 return out
-            full = body.full or await db.deferred(s.pool, tenant)
             # `serve: false` skips evaluating the full default results ONLY
             # when no firehose subscriber needs them anyway: the caller may
             # own its own delivery, but the server's socket owns its own
@@ -394,11 +404,11 @@ def create_app(
                 deleted={k: list(v) for k, v in body.deletes.items()},
                 full=full,
                 serve=serve,
+                owed=owed,
             )
-            if full:
-                # Settled after the pass actually ran: a debt cleared up
-                # front would be forgiven, not paid, if the pass died.
-                await db.clear_deferred(s.pool, tenant)
+            # Settled after the pass actually ran: a debt cleared up front
+            # would be forgiven, not paid, if the pass died.
+            await db.clear_deferred(s.pool, tenant)
             out = run_out(
                 report,
                 world,
@@ -418,11 +428,12 @@ def create_app(
         world, library = ready(s)
         facade = facade_for(s, world, library)
         async with s.lock_for(tenant):
-            full = body.full or await db.deferred(s.pool, tenant)
+            owed = await db.deferred(s.pool, tenant)
+            full = body.full or owed
             serve = body.serve or s.hub.wants_everything(tenant)
-            report = await facade.run(tenant, full=full, serve=serve)
-            if full:
-                await db.clear_deferred(s.pool, tenant)
+            await db.mark_deferred(s.pool, tenant)
+            report = await facade.run(tenant, full=full, serve=serve, owed=owed)
+            await db.clear_deferred(s.pool, tenant)
             out = run_out(
                 report,
                 world,
@@ -777,6 +788,7 @@ def create_app(
             await s.hub.leave(client)
 
     if resolved_ui:
+        app.include_router(builtin_notebook.router(edit=resolved_edit))
         app.include_router(builtin_ui.router(resolved_ancestors, edit=resolved_edit))
 
     return app
@@ -911,6 +923,7 @@ def _library_out(library: Library) -> LibraryOut:
     call (`declaration_prose`/`declaration_source`), so the HTTP door and the
     library door describe one library identically and cannot drift.
     """
+    from ..lang import written
     from ..lang.ast import ByAge, IndexBy
     from ..lang.check import _index_fields
     from ..lang.source import declaration_prose, declaration_source
@@ -952,7 +965,9 @@ def _library_out(library: Library) -> LibraryOut:
         return DeclarationOut(
             name=name,
             prose=declaration_prose(library, name),
-            source=declaration_source(library, name) or "",
+            # A grouping or a measure nobody declared is written where it is
+            # used, so its text is that clause.
+            source=declaration_source(library, name) or written.clause(name),
             declaration=declaration,
             version=version,
             display=display,

@@ -6,6 +6,7 @@ works in ids, which is what makes a figure's declared dependencies true.
 
 from __future__ import annotations
 
+import operator
 import re
 from calendar import monthrange
 from collections.abc import Callable, Mapping, Sequence
@@ -13,7 +14,16 @@ from datetime import UTC, date, datetime, timedelta
 from datetime import time as dt_time
 from typing import Any, assert_never
 
-from ..lang.ast import ByAge, ByComposite, ByField, ByPredicate, ByPresence, IndexField
+from ..lang.ast import (
+    ByAge,
+    ByCompare,
+    ByComposite,
+    ByEverything,
+    ByField,
+    ByPredicate,
+    ByPresence,
+    IndexField,
+)
 from ..lang.plan import CompiledIndex, CompiledMeasure
 from ..windows import WindowSpec, _zone
 
@@ -29,6 +39,8 @@ A value containing the separator is refused rather than escaped, because an
 escape scheme is a second thing to keep in step and no provider id has ever
 contained one.
 """
+
+_COMPARE = {">": operator.gt, ">=": operator.ge, "<": operator.lt, "<=": operator.le}
 
 OwnerReader = Callable[[str, str, str], list[Mapping[str, Any]]]
 """(fact kind, path, value) -> the *records* that own this value.
@@ -216,7 +228,7 @@ def parse_instant(text: str) -> float | None:
 def day_in(epoch_ms: float, zone: str | None) -> str:
     """Which calendar day an instant falls on, in a named zone.
 
-    A bare `by day` means UTC, and that is a choice a definition makes rather
+    A bare `day(...)` means UTC, and that is a choice a definition makes rather
     than a default it falls into: two figures on one card, one cut by UTC days
     and one by the tenant's, would be two rows headed "30d" measuring two
     different months.
@@ -682,6 +694,13 @@ def buckets_of(
         present = _is_set(record, spec.field)
         return [""] if present != spec.negated else []
 
+    if isinstance(spec, ByEverything):
+        return [""]
+
+    if isinstance(spec, ByCompare):
+        number = read_number(record, spec.field)
+        return [""] if number is not None and _COMPARE[spec.op](number, spec.value) else []
+
     if isinstance(spec, ByAge):
         moment = read_instant(record, spec.field)
         if moment is None:
@@ -693,7 +712,12 @@ def buckets_of(
             # staleness rule nobody has stated, and guessing one files records
             # under a line the definition never drew.
             return []
-        age_days = (now_ms - moment) / 86_400_000
+        # As of the midnight (UTC) this day began at, not the moment of the
+        # pass. The filter is rebuilt on the first pass of a new day, so any
+        # finer clock would file what is written this afternoon by one line
+        # and everything already here by another.
+        midnight = now_ms - now_ms % 86_400_000
+        age_days = (midnight - moment) / 86_400_000
         inside = age_days >= days if spec.direction == "older" else age_days < days
         return [""] if inside else []
 
@@ -725,7 +749,11 @@ def buckets_of(
                 # a pair key with a hole in it is not a pair.
                 return []
             combos = grown
-        return [compose(c) for c in combos]
+        # Nobody can be called something with the separator in it, so a record
+        # naming somebody who is belongs to nobody, like any other name that
+        # matches no record. Raising here stopped the whole pass, and every
+        # pass after it, over one value in one field.
+        return [compose(c) for c in combos if not any(SEPARATOR in part for part in c)]
 
     assert_never(spec)
 
@@ -830,19 +858,11 @@ def _keys_for(
             # and no subject to miss on, which is the whole point of it.
             zone_name = part.zone.named
         elif part.zone is not None:
-            assert part.zone.field is not None
-            if subject is not None:
-                # The subject's own calendar. Absent means the subject has no
-                # calendar recorded, and a record cannot be filed under a day
-                # nobody has said how to cut -- so it is in no bucket, never
-                # in UTC's.
-                zone_name = (zones or {}).get(subject)
-            else:
-                # No subject part, so the record is the thing: read the
-                # calendar off it directly. The checker has already required
-                # the kind named to be this record's own.
-                held = read_path(record, part.zone.field)
-                zone_name = str(held[0]) if len(held) == 1 else None
+            # The subject's own calendar. Absent means the subject has no
+            # calendar recorded, and a record cannot be filed under a day
+            # nobody has said how to cut -- so it is in no bucket, never in
+            # UTC's.
+            zone_name = (zones or {}).get(subject) if subject is not None else None
             if zone_name is None:
                 return []
         if part.until is not None:

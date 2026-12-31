@@ -7,11 +7,13 @@
 // arbitrary JSON from providers, and a page that interpolates them into
 // markup is a page they can script.
 
+import { notebookView } from './notebook.js';
+
 const API = 'api';
 
 // ------------------------------------------------------------- utilities --
 
-function el(tag, attrs, ...children) {
+export function el(tag, attrs, ...children) {
   const node = document.createElement(tag);
   for (const [key, value] of Object.entries(attrs || {})) {
     if (value == null) continue; // {disabled: undefined} means "not disabled"
@@ -29,14 +31,14 @@ function el(tag, attrs, ...children) {
   return node;
 }
 
-async function get(path) {
+export async function get(path) {
   const response = await fetch(`${API}/${path}`);
   let body = null;
   try { body = await response.json(); } catch { /* a non-JSON error page */ }
   return { ok: response.ok, status: response.status, body };
 }
 
-async function send(method, path, payload) {
+export async function send(method, path, payload) {
   const response = await fetch(`${API}/${path}`, {
     method,
     headers: { 'content-type': 'application/json' },
@@ -52,7 +54,7 @@ function safeDecode(text) {
   try { return decodeURIComponent(text); } catch { return null; }
 }
 
-function safeUrl(candidate) {
+export function safeUrl(candidate) {
   // Evidence URLs come out of stored provider records; only a fetchable
   // scheme may become a clickable link on this (unauthenticated) origin.
   try {
@@ -62,7 +64,7 @@ function safeUrl(candidate) {
   return null;
 }
 
-function problem(answer, sentence) {
+export function problem(answer, sentence) {
   const detail = answer.body && answer.body.detail ? answer.body.detail : `HTTP ${answer.status}`;
   return el('div', { class: 'notice problem' }, sentence, ' ', el('span', { class: 'mono' }, detail));
 }
@@ -77,7 +79,7 @@ let world = null;        // the /ui/api/world payload, fetched once per page loa
 let byName = new Map();  // declaration name -> declaration
 let usedBy = new Map();  // declaration name -> [names that rest on it]
 
-function tenant() { return localStorage.getItem('uratori.tenant') || ''; }
+export function tenant() { return localStorage.getItem('uratori.tenant') || ''; }
 
 tenantSelect.addEventListener('change', () => {
   localStorage.setItem('uratori.tenant', tenantSelect.value);
@@ -131,7 +133,10 @@ function routes() {
   ];
   // The tab exists only where the deployment grants editing -- a door drawn
   // on a wall is worse than no door, and the world payload already says.
-  if (world && world.editable) held.push(['#/edit', 'Editor']);
+  if (world && world.editable) {
+    held.splice(1, 0, ['#/notebook', 'Notebook']);
+    held.push(['#/edit', 'Editor']);
+  }
   return held;
 }
 
@@ -162,6 +167,7 @@ async function render() {
   // would split it in two -- a record page for half a key.
   const segments = path ? path.split('/').map(safeDecode) : [];
   const argument = segments.length ? segments[0] : null;
+  view.classList.toggle('wide', route === 'notebook');
   view.replaceChildren(el('p', { class: 'faint' }, 'loading…'));
 
   if (world === null) {
@@ -180,6 +186,7 @@ async function render() {
   const draw = (nodes) => view.replaceChildren(...nodes.flat(Infinity).filter((n) => n != null));
   if (route === 'facts') draw(await factsView(segments, params));
   else if (route === 'activity') draw(await activityView(params));
+  else if (route === 'notebook') draw(await notebookView(params));
   else if (route === 'edit') draw(await editorView(params));
   else if (route === 'work') draw(await workView(segments[0], segments[1]));
   else draw(await definitionsView(argument, params));
@@ -187,7 +194,7 @@ async function render() {
 
 // -------------------------------------------------------- definitions --
 
-const KIND_ORDER = ['bundle', 'figure', 'reading', 'projection', 'summary', 'group', 'filter', 'measure', 'fact'];
+const KIND_ORDER = ['bundle', 'figure', 'reading', 'projection', 'summary', 'filter', 'fact'];
 
 function namespaceOf(name) {
   const dot = name.indexOf('.');
@@ -275,7 +282,7 @@ function libraryPlate() {
       el('div', { class: 'tb-doc' },
         el('p', { class: 'prose' },
           'Every declaration this deployment computes from, including the ',
-          'groups, filters and measures that have no version of their own. ',
+          'filters that have no version of their own. ',
           'Pick one to read it as written, see what can move it, and drill ',
           'through the records it filed down to the facts themselves.'))),
     world.refusal
@@ -387,6 +394,10 @@ async function declarationPane(name, params) {
         declaration.grain
           ? el('span', { class: 'badge' }, `by ${declaration.grain}`)
           : null,
+        world.editable && declaration.kind === 'figure'
+          ? el('a', { class: 'tb-edit', href: `#/notebook?open=${encodeURIComponent(declaration.name)}` },
+              'open in the notebook')
+          : null,
         world.editable
           ? el('a', { class: 'tb-edit', href: `#/edit/?at=${encodeURIComponent(declaration.name)}` },
               'edit source')
@@ -486,15 +497,10 @@ async function declarationPane(name, params) {
     parts.push(el('h2', {}, 'Records — tenant ',
       el('span', { class: 'verbatim' }, tenant() || '?')));
     parts.push(await factCountLine(declaration));
-  } else if (declaration.kind === 'group' || declaration.kind === 'filter') {
-    parts.push(el('h2', {},
-      declaration.kind === 'filter' ? 'Matching records — tenant ' : 'Buckets — tenant ',
+  } else if (declaration.kind === 'filter') {
+    parts.push(el('h2', {}, 'Matching records — tenant ',
       el('span', { class: 'verbatim' }, tenant() || '?')));
     parts.push(await membershipSection(declaration, params));
-  } else if (declaration.kind === 'measure') {
-    parts.push(el('h2', {}, 'Measurements — tenant ',
-      el('span', { class: 'verbatim' }, tenant() || '?')));
-    parts.push(await measuredSection(declaration, params));
   } else {
     // The tenant id rides in a verbatim span: the label style uppercases,
     // and a case-mangled identifier on this page would be a small lie.
@@ -505,7 +511,7 @@ async function declarationPane(name, params) {
   return parts;
 }
 
-// ------------------------------------------------- membership & measures --
+// ------------------------------------------------- what a filter kept --
 
 // A fact declaration's data section: the count from the same endpoint the
 // Facts tab reads, and the door to the records themselves.
@@ -534,112 +540,43 @@ async function factCountLine(declaration) {
 
 async function membershipSection(declaration, params) {
   if (!tenant()) return el('p', { class: 'faint' }, 'No tenant to ask.');
-  const bq = new URLSearchParams();
-  const bafter = params.get('bafter');
-  if (bafter) bq.set('buckets_after', bafter);
   const answer = await get(
-    `tenants/${encodeURIComponent(tenant())}/membership/`
-    + `${encodeURIComponent(declaration.name)}${bq.toString() ? '?' + bq : ''}`);
+    `tenants/${encodeURIComponent(tenant())}/membership/${encodeURIComponent(declaration.name)}`);
   if (!answer.ok) return problem(answer, 'The engine declined to answer:');
   const m = answer.body;
   if (!m.state.ok) return unavailable(m.state);
-  const blocks = [];
   // Chrome, not a computation: every number in these sentences arrived from
   // the server; this only places them side by side. Under `keyed as` the
   // members are another kind's ids, so "N of M records" would compare two
   // different populations — the sentence says what the ids are instead.
-  const keyed = m.fact_kind !== m.id_space;
-  blocks.push(el('p', { class: 'dim' },
-    keyed
-      ? [`${m.members} `, el('span', { class: 'mono' }, m.id_space),
-         ' ids are filed, keyed from ', el('span', { class: 'mono' }, m.fact_kind),
-         ' records',
-         m.kind === 'group' ? ` across ${m.buckets_total} buckets.` : '.']
-      : [`${m.members} of ${m.population} `, el('span', { class: 'mono' }, m.id_space),
-         m.kind === 'filter'
-           ? ' records match.'
-           : ` records are filed, across ${m.buckets_total} buckets.`]));
-  if (m.note) blocks.push(el('p', { class: 'faint' }, m.note));
-
-  const chosen = m.kind === 'filter' ? '' : params.get('bucket');
-  // A bucket chosen from a worksheet is what an iframe reader came for --
-  // "which records were in this bucket" -- so its list goes first, right
-  // under the counts sentence. The ledger that names every OTHER bucket is
-  // the browsing tool, not the answer, and folds under <details> so it does
-  // not push the answer below the fold; with no bucket chosen there is no
-  // answer yet, so the ledger is what there is and opens as it always did.
-  if (chosen !== null) {
-    blocks.push(await memberList(declaration, m, chosen, params));
-  }
-  if (m.kind === 'group') {
-    const lastBucket = m.buckets.length ? m.buckets[m.buckets.length - 1].bucket : null;
-    const ledger = [
-      el('table', { class: 'ledger' },
-        el('tr', {}, el('th', {}, 'bucket'), el('th', { class: 'num' }, 'records')),
-        m.buckets.map((b) => el('tr', { class: b.bucket === chosen ? 'here' : '' },
-          el('td', {},
-            el('a', {
-              class: 'mono',
-              href: defHash(declaration.name, { bucket: b.bucket, bafter, btrail: params.get('btrail') }),
-              ...(b.bucket === chosen ? { 'aria-current': 'true' } : {}),
-            }, b.label || b.bucket),
-            b.label ? el('span', { class: 'faint' }, ' ', b.bucket) : null,
-            b.coordinate ? el('span', { class: 'dim' }, ` × ${b.coordinate}`) : null),
-          el('td', { class: 'mono num' }, String(b.members))))),
-    ];
-    if (m.buckets_total > m.buckets.length || m.buckets_more || params.get('btrail')) {
-      ledger.push(el('div', { class: 'controls' },
-        el('span', { class: 'spacer' }),
-        pager(params, m.buckets_more, lastBucket, (nextAfter, trail) => {
-          location.hash = defHash(declaration.name, { bafter: nextAfter, btrail: trail });
-        }, { after: 'bafter', trail: 'btrail' })));
-    }
-    blocks.push(el('details', { open: chosen === null ? '' : undefined },
-      el('summary', {}, `${m.buckets_total} buckets`),
-      ...ledger));
-    if (chosen === null) {
-      blocks.push(el('p', { class: 'faint' }, 'Pick a bucket to see the records it holds.'));
-    }
-  }
-  return el('div', {}, blocks);
+  return el('div', {},
+    el('p', { class: 'dim' },
+      m.fact_kind !== m.id_space
+        ? [`${m.members} `, el('span', { class: 'mono' }, m.id_space),
+           ' ids match, keyed from ', el('span', { class: 'mono' }, m.fact_kind), ' records.']
+        : [`${m.members} of ${m.population} `, el('span', { class: 'mono' }, m.id_space),
+           ' records match.']),
+    m.note ? el('p', { class: 'faint' }, m.note) : null,
+    await memberList(declaration, m, params));
 }
 
-async function memberList(declaration, m, bucket, params) {
-  const query = new URLSearchParams();
-  query.set('bucket', bucket);
+async function memberList(declaration, m, params) {
   const after = params.get('after');
-  if (after) query.set('after', after);
   const answer = await get(
     `tenants/${encodeURIComponent(tenant())}/membership/`
-    + `${encodeURIComponent(declaration.name)}/members?${query}`);
+    + `${encodeURIComponent(declaration.name)}/members`
+    + (after ? `?after=${encodeURIComponent(after)}` : ''));
   if (!answer.ok) return problem(answer, 'Could not read the members:');
   const page = answer.body;
   const lastKey = page.records.length ? page.records[page.records.length - 1].key : null;
   const go = (nextAfter, trail) => {
-    location.hash = defHash(declaration.name, {
-      bucket: m.kind === 'group' ? bucket : null,
-      bafter: params.get('bafter'), btrail: params.get('btrail'),
-      after: nextAfter, trail,
-    });
+    location.hash = defHash(declaration.name, { after: nextAfter, trail });
   };
-  // The label the ledger would show for this same bucket, served here too
-  // because this page is reachable for a bucket the ledger's current page
-  // does not carry -- a hand-typed cursor, or a worksheet link straight to
-  // an older bucket.
-  const heading = page.subject_kind
-    ? el('a', { href: recordHash(page.subject_kind, page.subject) }, page.label || page.subject)
-    : (page.label || page.subject);
   return el('div', {},
     // Count and pager in one bar, above the rows: a pager fifty rows below
     // the total is a pager the reader has already lost their place by.
     el('div', { class: 'controls' },
-      el('span', { class: 'dim' },
-        m.kind === 'group'
-          ? ['bucket ', heading,
-             page.coordinate ? ` × ${page.coordinate}` : '',
-             el('span', { class: 'faint' }, ' ', bucket),
-             ` — ${page.total} records`]
-          : `${page.total} records`),
+      el('span', { class: 'dim' }, `${page.total} records`),
       el('span', { class: 'spacer' }),
       pager(params, page.more, lastKey, go)),
     page.records.length
@@ -657,48 +594,6 @@ async function memberList(declaration, m, bucket, params) {
           // Reachable by a hand-typed cursor: the population is above, so
           // "nothing" here means past-the-cursor, and ← back is the way out.
           page.total ? 'No records past this cursor.' : 'Nothing here.'));
-}
-
-async function measuredSection(declaration, params) {
-  if (!tenant()) return el('p', { class: 'faint' }, 'No tenant to ask.');
-  const after = params.get('after');
-  const answer = await get(
-    `tenants/${encodeURIComponent(tenant())}/measured/${encodeURIComponent(declaration.name)}`
-    + (after ? `?after=${encodeURIComponent(after)}` : ''));
-  if (!answer.ok) return problem(answer, 'The engine declined to answer:');
-  const page = answer.body;
-  if (!page.total) {
-    // total, not this page's rows: an empty page past a cursor is not an
-    // empty population, and claiming "nothing collected" over 17,000 records
-    // strands the reader on a lie.
-    return el('p', { class: 'faint' },
-      'Nothing collected for ', el('span', { class: 'mono' }, page.fact_kind),
-      ', so there is nothing to measure.');
-  }
-  const lastKey = page.records.length ? page.records[page.records.length - 1].key : null;
-  const go = (nextAfter, trail) => {
-    location.hash = defHash(declaration.name, { after: nextAfter, trail });
-  };
-  return el('div', {},
-    el('div', { class: 'controls' },
-      el('span', { class: 'dim' },
-        `${page.total} `, el('span', { class: 'mono' }, page.fact_kind), ' records'),
-      el('span', { class: 'spacer' }),
-      pager(params, page.more, lastKey, go)),
-    page.records.length
-      ? el('table', { class: 'ledger' },
-          el('tr', {}, el('th', {}, 'key'), el('th', {}, 'name'),
-            el('th', { class: 'num' }, 'measures as')),
-          page.records.map((record) => el('tr', {},
-            el('td', {}, el('a', {
-              class: 'mono', href: recordHash(page.fact_kind, record.key),
-            }, record.key)),
-            el('td', {}, record.name ?? el('span', { class: 'faint' }, '—')),
-            // null is the server saying "no measurement for this record" — an
-            // absence to show as one, never a rendered nought.
-            el('td', { class: 'mono num' },
-              record.display ?? el('span', { class: 'faint' }, '— no measurement')))))
-      : el('p', { class: 'faint' }, 'No records past this cursor.'));
 }
 
 async function answerSection(declaration) {
@@ -1050,14 +945,10 @@ function workingTree(step, opts) {
 
 function workLabelLink(step) {
   // The label goes to the most specific place there is: an operand that is
-  // itself a stored value opens ITS worksheet; a set's index opens the very
-  // bucket; only a measure or a set-less definition falls back to the
-  // declaration page, because nothing more specific exists for it.
+  // itself a stored value opens ITS worksheet; anything else that was
+  // written down opens its definition.
   if (step.figure && step.figure_subject) {
     return el('a', { class: 'mono', href: workHash(step.figure, step.figure_subject) }, step.label);
-  }
-  if (step.definition && step.bucket) {
-    return el('a', { class: 'mono', href: defHash(step.definition, { bucket: step.bucket }) }, step.label);
   }
   if (step.definition) {
     return el('a', { class: 'mono', href: defHash(step.definition) }, step.label);
@@ -1438,7 +1329,7 @@ async function recordView(kind, key) {
   // Both verdict sections are tenant-scoped, and must say so the way every
   // definition page does — switching the tenant switches every verdict here.
   const bare = !world.declarations.length;
-  parts.push(el('h2', {}, 'Filed under — tenant ',
+  parts.push(el('h2', {}, 'Filters — tenant ',
     el('span', { class: 'verbatim' }, tenant() || '?')));
   if (bare) {
     parts.push(el('p', { class: 'faint' },
@@ -1447,47 +1338,33 @@ async function recordView(kind, key) {
     parts.push(unavailable(record.filed_state));
   } else if (!record.filed.length) {
     parts.push(el('p', { class: 'faint' },
-      'No group or filter is keyed by ', el('span', { class: 'mono' }, kind), ' ids.'));
+      'No filter reads ', el('span', { class: 'mono' }, kind), ' records.'));
   } else {
-    // Every grouping over this kind reports, the rejections included: "this
+    // Every filter over this kind reports, the rejections included: "this
     // filter did not take it" is exactly the verdict a verifier came to check.
     parts.push(el('table', { class: 'ledger' },
-      el('tr', {}, el('th', {}, 'declaration'), el('th', {}, 'kind'),
-        el('th', {}, 'verdict')),
+      el('tr', {}, el('th', {}, 'filter'), el('th', {}, 'verdict')),
       record.filed.map((filed) => el('tr', {},
-        el('td', {}, el('a', {
-          class: 'mono', href: `#/definitions/${encodeURIComponent(filed.index)}`,
-        }, filed.index)),
-        el('td', {}, el('span', { class: `badge ${filed.kind}` }, filed.kind)),
-        el('td', { class: 'mono' },
-          filed.kind === 'filter'
-            ? (filed.member ? 'matches'
-               : el('span', { class: 'dim' }, 'does not match'))
-            : (filed.member
-               ? ['in ', filed.buckets.map((bucket, i) => [
-                   i ? ', ' : null,
-                   el('a', { class: 'mono', href: defHash(filed.index, { bucket }) }, bucket),
-                 ])]
-               : el('span', { class: 'dim' }, 'in no bucket')))))));
+        el('td', {}, el('a', { class: 'mono', href: defHash(filed.filter) }, filed.filter)),
+        el('td', { class: 'mono' }, filed.member
+          ? 'matches' : el('span', { class: 'dim' }, 'does not match'))))));
   }
 
-  parts.push(el('h2', {}, 'Measured as — tenant ',
+  parts.push(el('h2', {}, 'Values read — tenant ',
     el('span', { class: 'verbatim' }, tenant() || '?')));
   if (bare) {
     parts.push(el('p', { class: 'faint' },
       'No definitions are loaded, so there is nothing to measure with.'));
   } else if (!record.measured.length) {
     parts.push(el('p', { class: 'faint' },
-      'No measure reads ', el('span', { class: 'mono' }, kind), ' records.'));
+      'No definition works a value out of ', el('span', { class: 'mono' }, kind), ' records.'));
   } else {
     parts.push(el('table', { class: 'ledger' },
-      el('tr', {}, el('th', {}, 'measure'), el('th', { class: 'num' }, 'value')),
+      el('tr', {}, el('th', {}, 'read as'), el('th', { class: 'num' }, 'value')),
       record.measured.map((entry) => el('tr', {},
-        el('td', {}, el('a', {
-          class: 'mono', href: `#/definitions/${encodeURIComponent(entry.measure)}`,
-        }, entry.measure)),
+        el('td', { class: 'mono' }, entry.measure),
         el('td', { class: 'mono num' },
-          entry.display ?? el('span', { class: 'faint' }, '— no measurement'))))));
+          entry.display ?? el('span', { class: 'faint' }, '— nothing'))))));
   }
 
   // The upward half: what the library made of this record. Three verdicts,
@@ -2032,12 +1909,12 @@ async function activityView(params) {
 // rather than served because they are compile-time constants of the engine
 // build this page shipped inside -- the world-dependent lists (kinds, fields,
 // declared names) DO arrive from the server, on /ui/api/source.
-const FIG_DECLS = ['fact', 'group', 'filter', 'measure', 'figure', 'reading', 'projection', 'summarise', 'bundle'];
+const FIG_DECLS = ['fact', 'filter', 'figure', 'reading', 'projection', 'summarise', 'bundle'];
 const FIG_SECTIONS = {
   fact: ['name', 'url', 'one', 'many'],
-  figure: ['display', 'unit', 'depends', 'combine', 'calculate', 'band'],
-  reading: ['display', 'band', 'depends', 'requires', 'calculate'],
-  projection: ['from', 'field', 'read', 'value', 'flag', 'omit', 'sort', 'limit'],
+  figure: ['display', 'unit', 'select', 'from', 'where', 'group by', 'band'],
+  reading: ['display', 'select', 'from', 'where', 'group by', 'requires at least', 'band'],
+  projection: ['from', 'where', 'order by', 'limit', 'field', 'read', 'value', 'flag', 'omit'],
   summarise: ['count', 'total', 'value', 'flag'],
 };
 const FIG_UNITS = ['share', 'days', 'effort', 'count', 'duration'];
@@ -2046,10 +1923,11 @@ const FIG_FIELD_TYPES = ['text', 'date', 'number', 'flag'];
 const FIG_WORDS = new Set([
   ...FIG_DECLS.filter((word) => word !== 'fact'),
   ...Object.values(FIG_SECTIONS).flat(),
+  'group', 'order', 'requires', 'and', 'or',
   'from', 'where', 'keyed', 'as', 'through', 'by', 'in', 'label', 'is', 'set', 'not',
-  'older', 'younger', 'than', 'against', 'on', 'at', 'least', 'values', 'over',
+  'older', 'younger', 'than', 'on', 'at', 'least', 'values', 'over',
   'when', 'then', 'otherwise', 'now', 'days', 'moment', 'ascending', 'descending',
-  'bucketed', 'carried', 'forward',
+  'carried', 'forward', 'scoped',
   'detail', 'action', 'severity', 'info', 'attention', 'true', 'false',
   'mean', 'median', 'worst', 'sum', 'spread', 'series', 'delta', 'per_bucket',
   'percentile', 'list', 'latest', 'earliest',
@@ -2058,8 +1936,7 @@ const FIG_WORDS = new Set([
   'until', 'excluding', 'gone', 'carrying', 'overdue',
   ...FIG_UNITS, ...FIG_FACT_TYPES, ...FIG_FIELD_TYPES,
   // Every grain, singular and plural, and the selective rule's vocabulary.
-  // The coarse three were missing before spans arrived: `by week` rendered
-  // half-coloured in a language that has had week buckets all along.
+  // 
   'hour', 'hours', 'minute', 'minutes', 'day', 'days', 'week', 'weeks',
   'month', 'months', 'quarter', 'quarters',
   'first', 'second', 'third', 'fourth', 'fifth', 'of',
@@ -2070,6 +1947,11 @@ const FIG_WORDS = new Set([
 // re-renders everything, and an hour of drafting must not ride on nobody
 // touching the chrome. Cleared by a save, superseded by somebody else's.
 let draft = null; // { base: fingerprint the draft edits, text }
+
+// The notebook hands its draft over already written into the library's text;
+// reviewing and saving it is the Editor's job, and stays only the Editor's.
+export function stageDraft(base, text) { draft = { base, text }; }
+export function heldDraft() { return draft === null ? null : draft.text; }
 
 window.addEventListener('beforeunload', (event) => {
   if (draft) event.preventDefault(); // the browser words the warning itself
@@ -2129,69 +2011,28 @@ function highlightInto(hl, text, errorLine) {
         cls ? el('span', { class: `tok-${cls}` }, piece) : piece))));
 }
 
-async function editorView(params) {
-  const answer = await get('source');
-  if (!answer.ok) return [problem(answer, 'Nothing to edit yet:')];
-  const page = answer.body;
-  if (!page.editable) {
-    return [el('h1', {}, 'Editor'),
-      el('div', { class: 'notice' },
-        'This deployment does not grant editing from the UI — the source is ',
-        'readable under Definitions, and the operator can grant editing with ',
-        el('span', { class: 'mono' }, 'URATORI_UI_EDIT=on'), '.')];
-  }
-
-  // What the completion knows. `names` learns from every green check, so a
-  // figure drafted a minute ago completes inside the next one.
-  const vocab = {
-    kinds: page.kinds,
-    names: new Map(page.declarations.map((d) => [d.name, d.kind])),
-  };
-
-  let base = page.fingerprint;
-  let restored = false;
-  let orphan = null;
-  let text = page.source;
-  if (draft && draft.base === base && draft.text !== page.source) {
-    text = draft.text;
-    restored = true;
-  } else if (draft && draft.base !== base) {
-    // Drafted against text that has since been replaced. Dropping it
-    // silently would eat work the beforeunload guard promised to protect;
-    // restoring it silently would hide that the ground moved. So it is
-    // held aside and the choice is stated.
-    orphan = draft;
-    draft = null;
-  }
-
+// The typing surface: a textarea under a highlighted copy of itself, with the
+// gutter, the completion and the keys. Shared by the Editor and the notebook,
+// so the language is written the same way in both.
+//
+// `vocab` is held by reference, not copied: its owner teaches it new names
+// after a good compile and the next completion offers them.
+export function codeSurface({ text, vocab, label, onEdit, onSave, onRun }) {
   // ---- the surface -------------------------------------------------------
   const gutterInner = el('div', { class: 'ed-lines mono' });
   const gutter = el('div', { class: 'ed-gutter', 'aria-hidden': 'true' }, gutterInner);
   const hl = el('pre', { class: 'ed-hl mono', 'aria-hidden': 'true' });
   const input = el('textarea', {
     class: 'ed-input mono', spellcheck: 'false', autocapitalize: 'off',
-    autocomplete: 'off', wrap: 'off', 'aria-label': 'definitions source',
+    autocomplete: 'off', wrap: 'off', 'aria-label': label,
   });
   input.value = text;
   const popup = el('ul', { class: 'ed-popup', role: 'listbox', hidden: '' });
   const scroll = el('div', { class: 'ed-scroll' }, hl, input, popup);
   const shell = el('div', { class: 'ed-shell' }, gutter, scroll);
 
-  const status = el('span', { class: 'ed-status faint', 'aria-live': 'polite' }, 'checking…');
-  const saveButton = el('button', { class: 'ed-save', onclick: () => save() }, 'Save');
-  const discard = el('button', {
-    hidden: restored ? undefined : '',
-    onclick: () => {
-      draft = null;
-      input.value = page.source;
-      discard.hidden = true;
-      onEdit();
-    },
-  }, 'discard draft');
-  const bar = el('div', { class: 'controls ed-bar' },
-    status, el('span', { class: 'spacer' }), discard, saveButton);
-  const report = el('div', { class: 'ed-report' });
-  const outcome = el('div', {});
+  let errorAt = null; // the refused line, kept on the highlight
+  let markedAt = null; // the line somebody is pointing at from elsewhere
 
   let lineHeight = 21;
   let charWidth = 8.4;
@@ -2229,19 +2070,399 @@ async function editorView(params) {
     return offset;
   }
 
+  function paint() {
+    highlightInto(hl, input.value, errorAt);
+    if (markedAt !== null && hl.children[markedAt - 1]) {
+      hl.children[markedAt - 1].classList.add('marked');
+    }
+    renumber();
+    markError(errorAt);
+    sync();
+  }
+
+  // ---- completion --------------------------------------------------------
+  let items = [];
+  let active = 0;
+  let wordStart = 0;
+
+  function completionClose() {
+    popup.hidden = true;
+    items = [];
+  }
+
+  function enclosingDeclaration(uptoLine) {
+    const lines = input.value.split('\n');
+    for (let i = uptoLine; i >= 0; i -= 1) {
+      const line = lines[i];
+      if (!line || /^\s/.test(line) || line.startsWith('#')) continue;
+      const m = /^([a-z]+)\s+([A-Za-z0-9_.]+)/.exec(line);
+      if (m && FIG_DECLS.includes(m[1])) return { kw: m[1], name: m[2], at: i };
+      return null;
+    }
+    return null;
+  }
+
+  function sectionAbove(uptoLine, declLine) {
+    const lines = input.value.split('\n');
+    for (let i = uptoLine; i > declLine; i -= 1) {
+      const m = /^\s+([a-z]+)\s*:\s*(#.*)?$/.exec(lines[i]);
+      if (m) return m[1];
+    }
+    return null;
+  }
+
+  function fieldsOf(kind) {
+    return (vocab.kinds[kind] || []).map((field) => [field, 'field']);
+  }
+
+  function namesOf(...kinds) {
+    const out = [];
+    for (const [name, kind] of vocab.names) {
+      if (kinds.includes(kind)) out.push([name, kind]);
+    }
+    return out;
+  }
+
+  function kindPaths() {
+    const out = [];
+    for (const [kind, fields] of Object.entries(vocab.kinds)) {
+      for (const field of fields) out.push([`${kind}.${field}`, 'field']);
+    }
+    return out;
+  }
+
+  // The kind a figure's `from` names, wherever in the block it is written.
+  function queriedKind(lineNo, at) {
+    const lines = input.value.split('\n');
+    for (let n = at + 1; n < lines.length && !/^\S/.test(lines[n]); n += 1) {
+      const found = /^\s+from\s+([A-Za-z0-9_]+)/.exec(lines[n]);
+      if (found) return found[1];
+    }
+    return null;
+  }
+
+  // What may be written here. Deliberately modest: it reads one line and one
+  // enclosing block, offers the closed lists the parser will accept, and
+  // leaves being *right* to the compiler running underneath.
+  function candidates() {
+    const caret = input.selectionStart;
+    const before = input.value.slice(0, caret);
+    const lineStart = before.lastIndexOf('\n') + 1;
+    const lineNo = (before.match(/\n/g) || []).length;
+    let start = caret;
+    while (start > lineStart && /[A-Za-z0-9_.]/.test(input.value[start - 1])) start -= 1;
+    const prefix = input.value.slice(start, caret);
+    const head = input.value.slice(lineStart, start);
+    const decl = enclosingDeclaration(lineNo);
+    const ownLine = decl && decl.at === lineNo;
+    const kindOf = decl ? decl.name.split('.')[0] : null;
+    const prev = (/([A-Za-z0-9_.]+)\s+$/.exec(head)
+      || /(=)\s*$/.exec(head) || [])[1] || null;
+
+    const queried = decl && !ownLine && ['figure', 'reading', 'projection'].includes(decl.kw);
+    const clause = (queried && /^\s+(select|where|group)\b/.exec(head) || [])[1] || null;
+    let list = null;
+    if (head.trim() === '' && !/^\s/.test(head + prefix) ) {
+      list = FIG_DECLS.map((word) => [word, 'kw']);
+    } else if (head.trim() === '' && decl && !ownLine) {
+      list = (FIG_SECTIONS[decl.kw] || []).map((word) => [word, 'kw']);
+      if (decl.kw === 'fact') list.push(...FIG_FACT_TYPES.map((w) => [w, 'kw']));
+    } else if (prev === 'through') {
+      list = kindPaths();
+    } else if (queried && prev === 'from') {
+      list = Object.keys(vocab.kinds).map((kind) => [kind, 'fact']);
+      if (decl.kw === 'reading') list.push(...namesOf('figure'));
+    } else if (clause === 'select' && decl.kw === 'reading') {
+      list = ['count(*)', 'sum', 'mean', 'median', 'worst', 'percentile', 'per_bucket',
+        'series', 'delta'].map((word) => [word, 'kw']);
+    } else if (clause) {
+      const from = queriedKind(lineNo, decl.at);
+      const inside = /\(\s*$/.test(head);
+      list = [...(from ? fieldsOf(from) : []), ...(clause === 'select' ? namesOf('figure') : [])];
+      if (clause === 'where' && from) {
+        list.push(...namesOf('filter').filter(([name]) => name.startsWith(`${from}.`))
+          .map(([name, kind]) => [name.slice(from.length + 1), kind]),
+        ['and', 'kw'], ['or', 'kw'], ['not', 'kw'], ['is set', 'kw'], ['is not set', 'kw'],
+        ['older than', 'kw'], ['younger than', 'kw'], ['in', 'kw']);
+      }
+      if (clause === 'select' && !inside) {
+        list = [['count(*)', 'kw'], ...['sum', 'list', 'mean', 'median', 'worst', 'latest',
+          'earliest', 'spread', 'max', 'min', 'when'].map((word) => [word, 'kw']), ...list];
+      }
+      if (clause === 'group' && !inside) {
+        list.push(...['day', 'week', 'month', 'quarter', 'hour', 'through', 'as']
+          .map((word) => [word, 'kw']));
+      }
+    } else if (prev === 'where') {
+      list = kindOf ? fieldsOf(kindOf) : [];
+    } else if (prev === 'when') {
+      // Band ladders compare `value`; projection ladders and omits compare
+      // fields and bound names. The compiler is the judge of which.
+      list = [...(kindOf ? fieldsOf(kindOf) : []), ['value', 'kw']];
+    } else if (prev === 'is') {
+      list = [['set', 'kw'], ['not set', 'kw'], ['nothing', 'kw'], ['something', 'kw']];
+    } else if (prev === 'unit') {
+      list = FIG_UNITS.map((word) => [word, 'kw']);
+    } else if (prev === 'as') {
+      list = (decl && decl.kw === 'projection' ? FIG_FIELD_TYPES : FIG_FACT_TYPES)
+        .map((word) => [word, 'kw']);
+    } else if (prev === 'in') {
+      list = FIG_UNITS.map((word) => [word, 'kw']);
+    } else if (prev === 'over') {
+      list = namesOf('projection');
+    } else if (prev === '=') {
+      list = [...(kindOf ? fieldsOf(kindOf) : []), ...namesOf('figure')];
+    } else if (prefix.includes('.')) {
+      list = [...[...vocab.names].map(([name, kind]) => [name, kind]),
+              ...kindPaths()];
+    } else if (prefix.length >= 2) {
+      list = [...(kindOf ? fieldsOf(kindOf) : []),
+              ...[...vocab.names].map(([name, kind]) => [name, kind]),
+              ...[...FIG_WORDS].map((word) => [word, 'kw'])];
+    }
+    if (!list) return { start, prefix, found: [] };
+
+    const seen = new Set();
+    const found = [];
+    for (const rank of [0, 1]) {
+      for (const [label, type] of list) {
+        if (seen.has(label) || label === prefix) continue;
+        const hit = rank === 0
+          ? label.startsWith(prefix)
+          : prefix.length >= 2 && label.includes(prefix);
+        if (!hit) continue;
+        seen.add(label);
+        found.push({ label, type });
+        if (found.length >= 12) break;
+      }
+      if (found.length >= 12) break;
+    }
+    return { start, prefix, found };
+  }
+
+  function completionOpen(force) {
+    const { start, prefix, found } = candidates();
+    if (!found.length || (!force && prefix.length === 0)) { completionClose(); return; }
+    items = found;
+    active = 0;
+    wordStart = start;
+    popup.replaceChildren(...items.map((item, index) =>
+      el('li', {
+        role: 'option', class: index === active ? 'active' : '',
+        'aria-selected': index === active ? 'true' : 'false',
+        // mousedown, not click: click fires after the textarea loses focus
+        // and the popup has already been dismissed by the blur.
+        onmousedown: (event) => { event.preventDefault(); active = index; completionAccept(); },
+      },
+      el('span', { class: 'mono' }, item.label), ' ',
+      el('span', { class: `badge ${item.type}` }, item.type))));
+    // Monospace makes the caret's place arithmetic: column times one glyph.
+    // Clamped to the visible pane, flipped above the caret when the room
+    // below has run out -- an off-screen popup would still be swallowing
+    // Enter and the arrows for completions nobody can see.
+    const before = input.value.slice(0, input.selectionStart);
+    const lineNo = (before.match(/\n/g) || []).length;
+    const column = wordStart - (before.lastIndexOf('\n') + 1);
+    const pad = 12; // .ed-hl padding, kept in step with the stylesheet
+    popup.hidden = false;
+    const caretTop = pad + lineNo * lineHeight - input.scrollTop;
+    let top = caretTop + lineHeight;
+    if (top + popup.offsetHeight > input.clientHeight && caretTop - popup.offsetHeight >= 0) {
+      top = caretTop - popup.offsetHeight;
+    }
+    if (top < 0 || top > input.clientHeight) { completionClose(); return; }
+    const left = Math.min(
+      Math.max(0, pad + column * charWidth - input.scrollLeft),
+      Math.max(0, input.clientWidth - popup.offsetWidth - 4));
+    popup.style.left = `${left}px`;
+    popup.style.top = `${top}px`;
+  }
+
+  function completionMove(delta) {
+    active = (active + delta + items.length) % items.length;
+    [...popup.children].forEach((node, index) => {
+      node.classList.toggle('active', index === active);
+      node.setAttribute('aria-selected', index === active ? 'true' : 'false');
+      if (index === active) node.scrollIntoView({ block: 'nearest' });
+    });
+  }
+
+  function insertText(from, to, piece) {
+    // execCommand keeps the native undo stack; the fallback loses undo
+    // granularity but never the text.
+    input.setSelectionRange(from, to);
+    if (!document.execCommand('insertText', false, piece)) {
+      // The fallback fires no input event, so the bookkeeping is manual.
+      input.setRangeText(piece, from, to, 'end');
+      onEdit();
+    }
+  }
+
+  function completionAccept() {
+    const chosen = items[active];
+    if (!chosen) return;
+    insertText(wordStart, input.selectionStart, chosen.label);
+    completionClose();
+  }
+
+  // ---- wiring ------------------------------------------------------------
+  let tabLeaves = false; // armed by Escape, spent by the next key or click
+  input.addEventListener('input', () => { tabLeaves = false; onEdit(); completionOpen(false); });
+  input.addEventListener('mousedown', () => { tabLeaves = false; });
+  input.addEventListener('scroll', () => { sync(); completionClose(); });
+  input.addEventListener('blur', () => completionClose());
+  input.addEventListener('keydown', (event) => {
+    if (event.key !== 'Tab' && event.key !== 'Escape') tabLeaves = false;
+    if (event.key === 'Enter' && (event.metaKey || event.ctrlKey) && onRun) {
+      event.preventDefault(); completionClose(); onRun(); return;
+    }
+    if (!popup.hidden) {
+      if (event.key === 'ArrowDown') { event.preventDefault(); completionMove(1); return; }
+      if (event.key === 'ArrowUp') { event.preventDefault(); completionMove(-1); return; }
+      if (event.key === 'Enter' || event.key === 'Tab') {
+        event.preventDefault(); completionAccept(); return;
+      }
+      if (event.key === 'Escape') { event.preventDefault(); completionClose(); return; }
+    }
+    if (event.key === ' ' && event.ctrlKey) {
+      event.preventDefault(); completionOpen(true); return;
+    }
+    if (event.key === 's' && (event.metaKey || event.ctrlKey)) {
+      event.preventDefault(); // even with nothing to save: the browser would offer to save the page
+      if (onSave) onSave();
+      return;
+    }
+    if (event.key === 'Escape') {
+      // The way out of the trap: Escape arms one focus-moving Tab, so a
+      // keyboard user is never stuck inside the textarea (Tab otherwise
+      // indents, as every code editor's does).
+      tabLeaves = true;
+      return;
+    }
+    if (event.key === 'Tab' && tabLeaves) return;
+    if (event.key === 'Tab') {
+      event.preventDefault();
+      const from = input.selectionStart;
+      const to = input.selectionEnd;
+      if (from !== to || event.shiftKey) {
+        // Block indent/dedent: a Tab that replaced the selection with four
+        // spaces would be the one editing gesture that deletes work.
+        const blockStart = input.value.lastIndexOf('\n', from - 1) + 1;
+        const block = input.value.slice(blockStart, to);
+        const shifted = block.split('\n')
+          .map((line) => event.shiftKey ? line.replace(/^ {1,4}/, '') : `    ${line}`)
+          .join('\n');
+        if (shifted !== block) {
+          insertText(blockStart, to, shifted);
+          input.setSelectionRange(blockStart, blockStart + shifted.length);
+        }
+      } else {
+        insertText(from, to, '    ');
+      }
+      return;
+    }
+    if (event.key === 'Enter') {
+      event.preventDefault();
+      const caret = input.selectionStart;
+      const lineStart = input.value.lastIndexOf('\n', caret - 1) + 1;
+      const line = input.value.slice(lineStart, caret);
+      const indent = /^\s*/.exec(line)[0];
+      const deeper = line.trimEnd().endsWith(':') ? '    ' : '';
+      insertText(caret, input.selectionEnd, `\n${indent}${deeper}`);
+    }
+  });
+
+  // Metrics are read from the mounted element, not assumed: the stylesheet
+  // owns the font, and a hardcoded width drifts the popup off the caret the
+  // day the font changes.
+  setTimeout(() => {
+    if (!shell.isConnected) return;
+    const style = getComputedStyle(input);
+    lineHeight = parseFloat(style.lineHeight) || lineHeight;
+    const probe = el('span', { class: 'mono' }, '0'.repeat(100));
+    probe.style.position = 'absolute';
+    probe.style.visibility = 'hidden';
+    probe.style.whiteSpace = 'pre';
+    probe.style.font = style.font;
+    document.body.append(probe);
+    charWidth = probe.getBoundingClientRect().width / 100 || charWidth;
+    probe.remove();
+
+  }, 0);
+
+  paint();
+  return {
+    input,
+    shell,
+    close: completionClose,
+    setError(line) { errorAt = line; paint(); },
+    mark(line) { if (line !== markedAt) { markedAt = line; paint(); } },
+    goTo(line, column = 0) { caretTo(lineOffset(line) + column, line); },
+    replace(next) { input.value = next; errorAt = null; markedAt = null; paint(); },
+  };
+}
+
+async function editorView(params) {
+  const answer = await get('source');
+  if (!answer.ok) return [problem(answer, 'Nothing to edit yet:')];
+  const page = answer.body;
+  if (!page.editable) {
+    return [el('h1', {}, 'Editor'),
+      el('div', { class: 'notice' },
+        'This deployment does not grant editing from the UI — the source is ',
+        'readable under Definitions, and the operator can grant editing with ',
+        el('span', { class: 'mono' }, 'URATORI_UI_EDIT=on'), '.')];
+  }
+
+  // What the completion knows. `names` learns from every green check, so a
+  // figure drafted a minute ago completes inside the next one.
+  const vocab = {
+    kinds: page.kinds,
+    names: new Map(page.declarations.map((d) => [d.name, d.kind])),
+  };
+
+  let base = page.fingerprint;
+  let restored = false;
+  let orphan = null;
+  let text = page.source;
+  if (draft && draft.base === base && draft.text !== page.source) {
+    text = draft.text;
+    restored = true;
+  } else if (draft && draft.base !== base) {
+    // Drafted against text that has since been replaced. Dropping it
+    // silently would eat work the beforeunload guard promised to protect;
+    // restoring it silently would hide that the ground moved. So it is
+    // held aside and the choice is stated.
+    orphan = draft;
+    draft = null;
+  }
+
+  const surface = codeSurface({
+    text, vocab, label: 'definitions source', onEdit: () => onEdit(), onSave: () => save(),
+  });
+  const { input, shell } = surface;
+
+  const status = el('span', { class: 'ed-status faint', 'aria-live': 'polite' }, 'checking…');
+  const saveButton = el('button', { class: 'ed-save', onclick: () => save() }, 'Save');
+  const discard = el('button', {
+    hidden: restored ? undefined : '',
+    onclick: () => {
+      draft = null;
+      input.value = page.source;
+      discard.hidden = true;
+      onEdit();
+    },
+  }, 'discard draft');
+  const bar = el('div', { class: 'controls ed-bar' },
+    status, el('span', { class: 'spacer' }), discard, saveButton);
+  const report = el('div', { class: 'ed-report' });
+  const outcome = el('div', {});
+
   // ---- the check loop ----------------------------------------------------
   // Debounced against typing, sequenced against itself: a slow answer about
   // an old draft must never repaint over a fresh one.
   let checkTimer = null;
   let checkSeq = 0;
-  let errorAt = null; // the checked refusal's line, kept on the highlight
-
-  function paint() {
-    highlightInto(hl, input.value, errorAt);
-    renumber();
-    markError(errorAt);
-    sync();
-  }
 
   function scheduleCheck() {
     clearTimeout(checkTimer);
@@ -2267,8 +2488,7 @@ async function editorView(params) {
   function applyCheck(checked, source) {
     if (!checked.ok) {
       const refusal = checked.refusal;
-      errorAt = refusal.line;
-      paint();
+      surface.setError(refusal.line);
       status.textContent = refusal.line == null
         ? 'does not compile'
         : `does not compile — line ${refusal.line}`;
@@ -2279,15 +2499,13 @@ async function editorView(params) {
             class: 'mono', href: '#',
             onclick: (event) => {
               event.preventDefault();
-              const offset = lineOffset(refusal.line) + (refusal.column ?? 0);
-              caretTo(offset, refusal.line);
+              surface.goTo(refusal.line, refusal.column ?? 0);
             },
           }, `line ${refusal.line}`), ' — '],
           refusal.message)));
       return;
     }
-    errorAt = null;
-    paint();
+    surface.setError(null);
     const moves = checked.declarations.filter((d) => d.change !== 'unchanged');
     const untouched = checked.unchanged;
     status.textContent = `compiles — ${checked.declarations.length} declarations`;
@@ -2327,7 +2545,7 @@ async function editorView(params) {
   // ---- saving ------------------------------------------------------------
   async function save() {
     if (saveButton.disabled) return; // Cmd+S while a save is in flight
-    completionClose();
+    surface.close();
     saveButton.disabled = true;
     saveButton.textContent = 'saving…';
     const source = input.value;
@@ -2458,306 +2676,26 @@ async function editorView(params) {
         : null);
   }
 
-  // ---- completion --------------------------------------------------------
-  let items = [];
-  let active = 0;
-  let wordStart = 0;
-
-  function completionClose() {
-    popup.hidden = true;
-    items = [];
-  }
-
-  function enclosingDeclaration(uptoLine) {
-    const lines = input.value.split('\n');
-    for (let i = uptoLine; i >= 0; i -= 1) {
-      const line = lines[i];
-      if (!line || /^\s/.test(line) || line.startsWith('#')) continue;
-      const m = /^([a-z]+)\s+([A-Za-z0-9_.]+)/.exec(line);
-      if (m && FIG_DECLS.includes(m[1])) return { kw: m[1], name: m[2], at: i };
-      return null;
-    }
-    return null;
-  }
-
-  function sectionAbove(uptoLine, declLine) {
-    const lines = input.value.split('\n');
-    for (let i = uptoLine; i > declLine; i -= 1) {
-      const m = /^\s+([a-z]+)\s*:\s*(#.*)?$/.exec(lines[i]);
-      if (m) return m[1];
-    }
-    return null;
-  }
-
-  function fieldsOf(kind) {
-    return (vocab.kinds[kind] || []).map((field) => [field, 'field']);
-  }
-
-  function namesOf(...kinds) {
-    const out = [];
-    for (const [name, kind] of vocab.names) {
-      if (kinds.includes(kind)) out.push([name, kind]);
-    }
-    return out;
-  }
-
-  function kindPaths() {
-    const out = [];
-    for (const [kind, fields] of Object.entries(vocab.kinds)) {
-      for (const field of fields) out.push([`${kind}.${field}`, 'field']);
-    }
-    return out;
-  }
-
-  // What may be written here. Deliberately modest: it reads one line and one
-  // enclosing block, offers the closed lists the parser will accept, and
-  // leaves being *right* to the compiler running underneath.
-  function candidates() {
-    const caret = input.selectionStart;
-    const before = input.value.slice(0, caret);
-    const lineStart = before.lastIndexOf('\n') + 1;
-    const lineNo = (before.match(/\n/g) || []).length;
-    let start = caret;
-    while (start > lineStart && /[A-Za-z0-9_.]/.test(input.value[start - 1])) start -= 1;
-    const prefix = input.value.slice(start, caret);
-    const head = input.value.slice(lineStart, start);
-    const decl = enclosingDeclaration(lineNo);
-    const ownLine = decl && decl.at === lineNo;
-    const kindOf = decl ? decl.name.split('.')[0] : null;
-    const prev = (/([A-Za-z0-9_.]+)\s+$/.exec(head)
-      || /([&|(=])\s*$/.exec(head) || [])[1] || null;
-
-    let list = null;
-    if (head.trim() === '' && !/^\s/.test(head + prefix) ) {
-      list = FIG_DECLS.map((word) => [word, 'kw']);
-    } else if (head.trim() === '' && decl && !ownLine) {
-      list = (FIG_SECTIONS[decl.kw] || []).map((word) => [word, 'kw']);
-      if (decl.kw === 'fact') list.push(...FIG_FACT_TYPES.map((w) => [w, 'kw']));
-    } else if (prev === 'through') {
-      list = kindPaths();
-    } else if (prev === 'where') {
-      list = kindOf ? fieldsOf(kindOf) : [];
-    } else if (prev === 'when') {
-      // Band ladders compare `value`; projection ladders and omits compare
-      // fields and bound names. The compiler is the judge of which.
-      list = [...(kindOf ? fieldsOf(kindOf) : []), ['value', 'kw']];
-    } else if (prev === 'is') {
-      list = [['set', 'kw'], ['not set', 'kw'], ['nothing', 'kw'], ['something', 'kw']];
-    } else if (prev === 'unit') {
-      list = FIG_UNITS.map((word) => [word, 'kw']);
-    } else if (prev === 'as') {
-      list = (decl && decl.kw === 'projection' ? FIG_FIELD_TYPES : FIG_FACT_TYPES)
-        .map((word) => [word, 'kw']);
-    } else if (prev === 'in') {
-      list = FIG_UNITS.map((word) => [word, 'kw']);
-    } else if (prev === 'from' || prev === 'over') {
-      list = ownLine && (decl.kw === 'group' || decl.kw === 'filter')
-        ? fieldsOf(kindOf)
-        : namesOf('group', 'filter');
-      if (prev === 'over') list.push(...namesOf('figure', 'projection'));
-    } else if (prev === '&' || prev === '|' || prev === '(') {
-      list = namesOf('group', 'filter');
-    } else if (prev === '=') {
-      const section = decl && !ownLine ? sectionAbove(lineNo, decl.at) : null;
-      if (decl && decl.kw === 'measure' && ownLine) {
-        list = [...fieldsOf(kindOf), ['moment', 'kw'], ['now', 'kw']];
-      } else if (section === 'combine') {
-        list = namesOf('figure');
-      } else if (section === 'depends') {
-        list = namesOf('group', 'filter');
-      } else {
-        list = [...(kindOf ? fieldsOf(kindOf) : []), ...namesOf('figure', 'measure')];
-      }
-    } else if (prefix.includes('.')) {
-      list = [...[...vocab.names].map(([name, kind]) => [name, kind]),
-              ...kindPaths()];
-    } else if (prefix.length >= 2) {
-      list = [...(kindOf ? fieldsOf(kindOf) : []),
-              ...[...vocab.names].map(([name, kind]) => [name, kind]),
-              ...[...FIG_WORDS].map((word) => [word, 'kw'])];
-    }
-    if (!list) return { start, prefix, found: [] };
-
-    const seen = new Set();
-    const found = [];
-    for (const rank of [0, 1]) {
-      for (const [label, type] of list) {
-        if (seen.has(label) || label === prefix) continue;
-        const hit = rank === 0
-          ? label.startsWith(prefix)
-          : prefix.length >= 2 && label.includes(prefix);
-        if (!hit) continue;
-        seen.add(label);
-        found.push({ label, type });
-        if (found.length >= 12) break;
-      }
-      if (found.length >= 12) break;
-    }
-    return { start, prefix, found };
-  }
-
-  function completionOpen(force) {
-    const { start, prefix, found } = candidates();
-    if (!found.length || (!force && prefix.length === 0)) { completionClose(); return; }
-    items = found;
-    active = 0;
-    wordStart = start;
-    popup.replaceChildren(...items.map((item, index) =>
-      el('li', {
-        role: 'option', class: index === active ? 'active' : '',
-        'aria-selected': index === active ? 'true' : 'false',
-        // mousedown, not click: click fires after the textarea loses focus
-        // and the popup has already been dismissed by the blur.
-        onmousedown: (event) => { event.preventDefault(); active = index; completionAccept(); },
-      },
-      el('span', { class: 'mono' }, item.label), ' ',
-      el('span', { class: `badge ${item.type}` }, item.type))));
-    // Monospace makes the caret's place arithmetic: column times one glyph.
-    // Clamped to the visible pane, flipped above the caret when the room
-    // below has run out -- an off-screen popup would still be swallowing
-    // Enter and the arrows for completions nobody can see.
-    const before = input.value.slice(0, input.selectionStart);
-    const lineNo = (before.match(/\n/g) || []).length;
-    const column = wordStart - (before.lastIndexOf('\n') + 1);
-    const pad = 12; // .ed-hl padding, kept in step with the stylesheet
-    popup.hidden = false;
-    const caretTop = pad + lineNo * lineHeight - input.scrollTop;
-    let top = caretTop + lineHeight;
-    if (top + popup.offsetHeight > input.clientHeight && caretTop - popup.offsetHeight >= 0) {
-      top = caretTop - popup.offsetHeight;
-    }
-    if (top < 0 || top > input.clientHeight) { completionClose(); return; }
-    const left = Math.min(
-      Math.max(0, pad + column * charWidth - input.scrollLeft),
-      Math.max(0, input.clientWidth - popup.offsetWidth - 4));
-    popup.style.left = `${left}px`;
-    popup.style.top = `${top}px`;
-  }
-
-  function completionMove(delta) {
-    active = (active + delta + items.length) % items.length;
-    [...popup.children].forEach((node, index) => {
-      node.classList.toggle('active', index === active);
-      node.setAttribute('aria-selected', index === active ? 'true' : 'false');
-      if (index === active) node.scrollIntoView({ block: 'nearest' });
-    });
-  }
-
-  function insertText(from, to, piece) {
-    // execCommand keeps the native undo stack; the fallback loses undo
-    // granularity but never the text.
-    input.setSelectionRange(from, to);
-    if (!document.execCommand('insertText', false, piece)) {
-      // The fallback fires no input event, so the bookkeeping is manual.
-      input.setRangeText(piece, from, to, 'end');
-      onEdit();
-    }
-  }
-
-  function completionAccept() {
-    const chosen = items[active];
-    if (!chosen) return;
-    insertText(wordStart, input.selectionStart, chosen.label);
-    completionClose();
-  }
-
   // ---- wiring ------------------------------------------------------------
   function onEdit() {
     draft = input.value === page.source && base === page.fingerprint
       ? null
       : { base, text: input.value };
-    errorAt = null; // the old refusal points at lines that may have moved
-    paint();
+    surface.setError(null); // the old refusal points at lines that may have moved
     scheduleCheck();
   }
 
-  let tabLeaves = false; // armed by Escape, spent by the next key or click
-  input.addEventListener('input', () => { tabLeaves = false; onEdit(); completionOpen(false); });
-  input.addEventListener('mousedown', () => { tabLeaves = false; });
-  input.addEventListener('scroll', () => { sync(); completionClose(); });
-  input.addEventListener('blur', () => completionClose());
-  input.addEventListener('keydown', (event) => {
-    if (event.key !== 'Tab' && event.key !== 'Escape') tabLeaves = false;
-    if (!popup.hidden) {
-      if (event.key === 'ArrowDown') { event.preventDefault(); completionMove(1); return; }
-      if (event.key === 'ArrowUp') { event.preventDefault(); completionMove(-1); return; }
-      if (event.key === 'Enter' || event.key === 'Tab') {
-        event.preventDefault(); completionAccept(); return;
-      }
-      if (event.key === 'Escape') { event.preventDefault(); completionClose(); return; }
-    }
-    if (event.key === ' ' && event.ctrlKey) {
-      event.preventDefault(); completionOpen(true); return;
-    }
-    if (event.key === 's' && (event.metaKey || event.ctrlKey)) {
-      event.preventDefault(); save(); return;
-    }
-    if (event.key === 'Escape') {
-      // The way out of the trap: Escape arms one focus-moving Tab, so a
-      // keyboard user is never stuck inside the textarea (Tab otherwise
-      // indents, as every code editor's does).
-      tabLeaves = true;
-      return;
-    }
-    if (event.key === 'Tab' && tabLeaves) return;
-    if (event.key === 'Tab') {
-      event.preventDefault();
-      const from = input.selectionStart;
-      const to = input.selectionEnd;
-      if (from !== to || event.shiftKey) {
-        // Block indent/dedent: a Tab that replaced the selection with four
-        // spaces would be the one editing gesture that deletes work.
-        const blockStart = input.value.lastIndexOf('\n', from - 1) + 1;
-        const block = input.value.slice(blockStart, to);
-        const shifted = block.split('\n')
-          .map((line) => event.shiftKey ? line.replace(/^ {1,4}/, '') : `    ${line}`)
-          .join('\n');
-        if (shifted !== block) {
-          insertText(blockStart, to, shifted);
-          input.setSelectionRange(blockStart, blockStart + shifted.length);
-        }
-      } else {
-        insertText(from, to, '    ');
-      }
-      return;
-    }
-    if (event.key === 'Enter') {
-      event.preventDefault();
-      const caret = input.selectionStart;
-      const lineStart = input.value.lastIndexOf('\n', caret - 1) + 1;
-      const line = input.value.slice(lineStart, caret);
-      const indent = /^\s*/.exec(line)[0];
-      const deeper = line.trimEnd().endsWith(':') ? '    ' : '';
-      insertText(caret, input.selectionEnd, `\n${indent}${deeper}`);
-    }
-  });
-
-  // Metrics are read from the mounted element, not assumed: the stylesheet
-  // owns the font, and a hardcoded width drifts the popup off the caret the
-  // day the font changes.
   setTimeout(() => {
     if (!shell.isConnected) return;
-    const style = getComputedStyle(input);
-    lineHeight = parseFloat(style.lineHeight) || lineHeight;
-    const probe = el('span', { class: 'mono' }, '0'.repeat(100));
-    probe.style.position = 'absolute';
-    probe.style.visibility = 'hidden';
-    probe.style.whiteSpace = 'pre';
-    probe.style.font = style.font;
-    document.body.append(probe);
-    charWidth = probe.getBoundingClientRect().width / 100 || charWidth;
-    probe.remove();
-
     const at = params.get('at');
     if (at) {
       const pattern = new RegExp(
         `^(?:${FIG_DECLS.join('|')})\\s+${at.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\b`);
       const found = input.value.split('\n').findIndex((line) => pattern.test(line));
-      if (found !== -1) caretTo(lineOffset(found + 1), found + 1);
+      if (found !== -1) surface.goTo(found + 1);
     }
   }, 0);
 
-  paint();
   scheduleCheck();
 
   return [

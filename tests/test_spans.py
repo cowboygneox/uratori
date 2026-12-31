@@ -42,6 +42,7 @@ from uratori import (
     compile_source,
 )
 from uratori.lang.ast import Sum
+from uratori.lang.lex import SyntaxError_
 
 WORLD = Schema(kinds=frozenset())
 
@@ -74,73 +75,53 @@ fact ad_impression:
     campaign_id as text
     at as moment
 
-# Impressions per campaign per week.
-group ad_impression.by_week from (campaign_id, at by week in "UTC")
 
-# Every week a campaign is booked to run in, for the account that booked it.
-group ad_campaign.booked_weeks from (account_id, starts_at until ends_at by week in ad_account.timezone)
 
-# Every week a campaign still has left to run.
-group ad_campaign.weeks_left from (account_id, starts_at until ends_at by week excluding weeks gone in ad_account.timezone)
 
-# Overdue campaigns: spans entirely in the past, captured at the current week.
-group ad_campaign.overdue_weeks from (account_id, starts_at until ends_at by week carrying overdue weeks in ad_account.timezone)
 
-# Both clauses together: the weeks a campaign has left, or the current week if it has none left.
-group ad_campaign.folded_weeks from (account_id, starts_at until ends_at by week excluding weeks gone carrying overdue weeks in ad_account.timezone)
 
 # How many campaigns this account has running in each week.
-figure ad_account.running bucketed:
+figure ad_account.running:
     display "{ad_account} campaigns running that week"
-    depends:
-        live = ad_campaign.booked_weeks:{ad_account}
-    calculate:
-        count(live)
+    select count(*)
+    from ad_campaign
+    group by account_id, week(starts_at until ends_at) in ad_account.timezone
 
 # How many impressions this campaign drew in each week.
-figure ad_campaign.shown bucketed:
+figure ad_campaign.shown:
     display "{ad_campaign} impressions that week"
-    depends:
-        seen = ad_impression.by_week:{ad_campaign}
-    calculate:
-        count(seen)
+    select count(*)
+    from ad_impression
+    group by campaign_id, week(at) in "UTC"
 
 # The account's impressions in each week, added up from its campaigns'.
-figure ad_account.shown bucketed:
+figure ad_account.shown:
     display "{ad_account} impressions that week"
-    depends:
-        live = ad_campaign.booked_weeks:{ad_account}
-    calculate:
-        sum(ad_campaign.shown over live)
+    select sum(ad_campaign.shown)
+    from ad_campaign
+    group by account_id, week(starts_at until ends_at) in ad_account.timezone
 
-# A span keyed by nothing but the dates -- one bucket sequence for the whole
-# kind, no subject part. Here because every other group in this file is a
-# composite, and the clip is detected on two code paths.
-group ad_campaign.any_week from starts_at until ends_at by week excluding weeks gone in "UTC"
 
 # The same, counting only weeks that have not gone.
-figure ad_account.still_running bucketed:
+figure ad_account.still_running:
     display "{ad_account} campaigns still to run that week"
-    depends:
-        live = ad_campaign.weeks_left:{ad_account}
-    calculate:
-        count(live)
+    select count(*)
+    from ad_campaign
+    group by account_id, week(starts_at until ends_at) excluding weeks gone in ad_account.timezone
 
 # Overdue campaigns at the current week.
-figure ad_account.overdue bucketed:
+figure ad_account.overdue:
     display "{ad_account} overdue campaigns"
-    depends:
-        late = ad_campaign.overdue_weeks:{ad_account}
-    calculate:
-        count(late)
+    select count(*)
+    from ad_campaign
+    group by account_id, week(starts_at until ends_at) carrying overdue weeks in ad_account.timezone
 
 # The fold: weeks left or current if none left.
-figure ad_account.folded bucketed:
+figure ad_account.folded:
     display "{ad_account} folded view"
-    depends:
-        all = ad_campaign.folded_weeks:{ad_account}
-    calculate:
-        count(all)
+    select count(*)
+    from ad_campaign
+    group by account_id, week(starts_at until ends_at) excluding weeks gone carrying overdue weeks in ad_account.timezone
 '''
 
 # Three weeks apart, chosen so every label below is checkable by eye:
@@ -159,6 +140,18 @@ MID_AUGUST = 1_786_968_000_000.0
 
 def compile_world(extra: str = ""):
     return compile_source(SOURCE + extra, WORLD)
+
+
+def filed(by: str) -> str:
+    """One more figure, over campaigns filed by the one thing under test."""
+    return f'''
+# Campaigns, filed some other way.
+figure ad_account.probe:
+    display "x"
+    select count(*)
+    from ad_campaign
+    group by account_id, {by}
+'''
 
 
 async def board(
@@ -561,27 +554,21 @@ async def test_a_span_works_at_every_grain_a_pass_can_honour() -> None:
     vocabulary a single-instant rule uses, and a span that only worked at one
     of them would be a second calendar system."""
     extra = '''
-# Every day a campaign is booked to run in.
-group ad_campaign.booked_days from (account_id, starts_at until ends_at by day in ad_account.timezone)
 
-# The same span, cut into months.
-group ad_campaign.booked_months from (account_id, starts_at until ends_at by month in ad_account.timezone)
 
 # How many campaigns run on each day.
-figure ad_account.days bucketed:
+figure ad_account.days:
     display "{ad_account} days"
-    depends:
-        live = ad_campaign.booked_days:{ad_account}
-    calculate:
-        count(live)
+    select count(*)
+    from ad_campaign
+    group by account_id, day(starts_at until ends_at) in ad_account.timezone
 
 # How many campaigns run in each month.
-figure ad_account.months bucketed:
+figure ad_account.months:
     display "{ad_account} months"
-    depends:
-        live = ad_campaign.booked_months:{ad_account}
-    calculate:
-        count(live)
+    select count(*)
+    from ad_campaign
+    group by account_id, month(starts_at until ends_at) in ad_account.timezone
 '''
     facts = MemoryFactStore()
     store = MemoryEngineStore()
@@ -616,9 +603,7 @@ def test_a_span_below_day_grain_is_refused() -> None:
     cannot be honoured and the unenforceable version is refused rather than
     left to disappoint."""
     with pytest.raises(CheckError) as caught:
-        compile_world('''
-group ad_campaign.by_hour from (account_id, starts_at until ends_at by hour in ad_account.timezone)
-''')
+        compile_world(filed('hour(starts_at until ends_at) in ad_account.timezone'))
     assert "hour" in str(caught.value)
 
 
@@ -626,11 +611,9 @@ def test_a_span_with_no_grain_is_refused() -> None:
     """Without a grain there is nothing to enumerate between the two ends, and
     the natural misreading -- one bucket per distinct pair of values -- is a
     key nobody could window."""
-    with pytest.raises(CheckError) as caught:
-        compile_world('''
-group ad_campaign.no_grain from (account_id, starts_at until ends_at)
-''')
-    assert "grain" in str(caught.value).lower() or "by" in str(caught.value)
+    with pytest.raises(SyntaxError_) as caught:
+        compile_world(filed('starts_at until ends_at'))
+    assert "week(starts_at until <the end>)" in str(caught.value)
 
 
 def test_a_span_whose_far_end_is_not_a_moment_is_refused() -> None:
@@ -639,44 +622,15 @@ def test_a_span_whose_far_end_is_not_a_moment_is_refused() -> None:
     that silently holds nothing, which is the failure the checker exists to
     turn into a message."""
     with pytest.raises(CheckError) as caught:
-        compile_world('''
-group ad_campaign.to_text from (account_id, starts_at until ref by week in ad_account.timezone)
-''')
+        compile_world(filed('week(starts_at until ref) in ad_account.timezone'))
     assert "ref" in str(caught.value)
-
-
-def test_a_span_may_not_be_read_by_a_projections_population() -> None:
-    """A span is a *bucketed* group, so the rule it falls under is the one
-    every bucketed group falls under: read whole by a `from`, it looks for a
-    bucket keyed by the empty string, finds nothing, and the page is empty
-    while looking complete.
-
-    Asserted on that reason and not on a clock one. The first version of this
-    test claimed the age-filter rationale -- membership as fresh as the last
-    reconcile -- and passed on an error that says nothing of the kind, which
-    is a test agreeing with itself about a rule that was never written.
-    """
-    with pytest.raises(CheckError) as caught:
-        compile_world('''
-# A page of campaigns, which may not take its population from a span.
-projection ad_campaign.sheet:
-    from ad_campaign.weeks_left
-    field:
-        ref = ref as text
-''')
-    assert "weeks_left" in str(caught.value)
-    assert "rather than holding a single bucket" in str(caught.value)
 
 
 def test_carrying_overdue_without_until_is_refused() -> None:
     """The new clause is meaningless without a span -- it operates on the span's
     buckets, so without `until` there are no buckets to carry forward."""
-    from uratori.lang.lex import SyntaxError_
-
     with pytest.raises(SyntaxError_) as caught:
-        compile_world('''
-group ad_campaign.bad from (account_id, starts_at by week carrying overdue weeks in ad_account.timezone)
-''')
+        compile_world(filed('week(starts_at) carrying overdue weeks in ad_account.timezone'))
     assert "carrying overdue" in str(caught.value).lower()
     assert "until" in str(caught.value).lower()
 
@@ -685,12 +639,8 @@ def test_carrying_overdue_with_mismatched_plural_is_refused() -> None:
     """The plural must match the grain, exactly as `excluding ... gone` does.
     It is the only part of the clause a reader can use to tell what is being
     carried."""
-    from uratori.lang.lex import SyntaxError_
-
     with pytest.raises(SyntaxError_) as caught:
-        compile_world('''
-group ad_campaign.bad from (account_id, starts_at until ends_at by week carrying overdue days in ad_account.timezone)
-''')
+        compile_world(filed('week(starts_at until ends_at) carrying overdue days in ad_account.timezone'))
     assert "days" in str(caught.value)
     assert "weeks" in str(caught.value)
 
@@ -699,9 +649,7 @@ def test_carrying_overdue_below_day_grain_is_refused() -> None:
     """Fenced to day grain and coarser, for the same reason `excluding ... gone`
     is: a pass is the only clock membership has."""
     with pytest.raises(CheckError) as caught:
-        compile_world('''
-group ad_campaign.by_hour from (account_id, starts_at until ends_at by hour carrying overdue hours in ad_account.timezone)
-''')
+        compile_world(filed('hour(starts_at until ends_at) carrying overdue hours in ad_account.timezone'))
     assert "hour" in str(caught.value)
 
 
@@ -713,12 +661,12 @@ def test_existing_span_spec_version_is_unchanged() -> None:
 
     lib1 = compile_world()
     # A span with `excluding ... gone` but without the new clause:
-    existing = lib1.indexes.get("ad_campaign.weeks_left")
+    existing = lib1.indexes.get("ad_campaign.by(account_id, week(starts_at until ends_at) excluding weeks gone in ad_account.timezone)")
     assert existing is not None, "weeks_left group not found"
     v1 = _index_version(existing)
     # Recompile and check the version is stable:
     lib2 = compile_world()
-    recompiled = lib2.indexes.get("ad_campaign.weeks_left")
+    recompiled = lib2.indexes.get("ad_campaign.by(account_id, week(starts_at until ends_at) excluding weeks gone in ad_account.timezone)")
     assert recompiled is not None
     v2 = _index_version(recompiled)
     assert v1 == v2, (
@@ -763,7 +711,7 @@ async def test_the_clock_alone_rebuilds_a_clipped_span() -> None:
         at_ms=MID_AUGUST,
     )
     outcome = await _pass(engine, MID_AUGUST + DAY_MS)
-    assert "ad_campaign.weeks_left" in outcome.reindexed
+    assert "ad_campaign.by(account_id, week(starts_at until ends_at) excluding weeks gone in ad_account.timezone)" in outcome.reindexed
 
 
 async def test_the_same_day_twice_rebuilds_nothing() -> None:
@@ -798,13 +746,12 @@ async def test_an_unclipped_span_never_moves_with_the_clock() -> None:
     # Exact, not `not in`: a refresh disabled outright would leave this empty
     # and satisfy the negative on its own, so the clipped groups' presence is
     # what proves the pass did the work it was meant to skip for the other.
-    # The three clipped groups are: any_week (ahead_only), weeks_left
-    # (ahead_only), folded_weeks (both), and overdue_weeks (overdue_to_current).
+    # The three clipped groups are: the weeks left (ahead_only), the folded weeks
+    # (both), and the overdue weeks (overdue_to_current).
     assert set(outcome.reindexed) == {
-        "ad_campaign.any_week",
-        "ad_campaign.weeks_left",
-        "ad_campaign.folded_weeks",
-        "ad_campaign.overdue_weeks",
+        "ad_campaign.by(account_id, week(starts_at until ends_at) excluding weeks gone in ad_account.timezone)",
+        "ad_campaign.by(account_id, week(starts_at until ends_at) excluding weeks gone carrying overdue weeks in ad_account.timezone)",
+        "ad_campaign.by(account_id, week(starts_at until ends_at) carrying overdue weeks in ad_account.timezone)",
     }
 
 
@@ -842,7 +789,7 @@ async def test_carrying_overdue_alone_also_moves_with_the_clock() -> None:
         at_ms=MID_AUGUST,
     )
     outcome = await _pass(engine, MID_AUGUST + DAY_MS)
-    assert "ad_campaign.overdue_weeks" in outcome.reindexed, (
+    assert "ad_campaign.by(account_id, week(starts_at until ends_at) carrying overdue weeks in ad_account.timezone)" in outcome.reindexed, (
         "_clipped() did not return true for carrying overdue, so the group was "
         "not rebuilt on a new day"
     )
@@ -865,24 +812,27 @@ SPREAD = '''
 # What this campaign has left to spend.
 figure ad_campaign.budget:
     display "{ad_campaign} budget"
-    depends:
-        mine = ad_campaign.own:{ad_campaign}
-    calculate:
-        sum(ad_campaign.money over mine)
+    unit count
+    select sum(budget_cents)
+    from ad_campaign
+    group by ref
 
-# The campaign's own weeks, keyed by the campaign rather than the account.
-group ad_campaign.my_weeks from (ref, starts_at until ends_at by week excluding weeks gone in "UTC")
 
-# The campaign itself, so its budget has a set to be summed over.
-group ad_campaign.own from ref
 
 # What this campaign spends in each week it has left.
-figure ad_campaign.weekly_spend bucketed:
+figure ad_campaign.weekly_spend:
     display "{ad_campaign} spend that week"
-    depends:
-        weeks = ad_campaign.my_weeks:{ad_campaign}
-    calculate:
-        spread(ad_campaign.budget over weeks)
+    select spread(ad_campaign.budget)
+    from ad_campaign
+    group by ref, week(starts_at until ends_at) excluding weeks gone in "UTC"
+
+# None of them: no campaign here is ever given a booking date.
+figure ad_campaign.nobody:
+    display "{ad_campaign} nobody"
+    select count(*)
+    from ad_campaign
+    where booked_at is set
+    group by ref
 
 # Deliberately unanswerable: a total over an empty set, divided by a count of
 # nothing. Here because every other figure in this world floors at nought --
@@ -892,62 +842,51 @@ figure ad_campaign.weekly_spend bucketed:
 figure ad_campaign.unknowable:
     display "{ad_campaign} unknowable"
     unit count
-    depends:
-        mine = ad_campaign.own:{ad_campaign}
-        nobody = ad_campaign.own:{ad_campaign} - ad_campaign.own:{ad_campaign}
-    calculate:
-        sum(ad_campaign.money over mine) / count(nobody)
+    select sum(budget_cents) / ad_campaign.nobody
+    from ad_campaign
+    group by ref
 
 # Spreading a value nobody can compute.
-figure ad_campaign.weekly_unknown bucketed:
+figure ad_campaign.weekly_unknown:
     display "{ad_campaign} unknown spend that week"
-    depends:
-        weeks = ad_campaign.my_weeks:{ad_campaign}
-    calculate:
-        spread(ad_campaign.unknowable over weeks)
+    select spread(ad_campaign.unknowable)
+    from ad_campaign
+    group by ref, week(starts_at until ends_at) excluding weeks gone in "UTC"
 
 # What the whole account spends in each week.
-figure ad_account.weekly_spend bucketed:
+figure ad_account.weekly_spend:
     display "{ad_account} spend that week"
-    depends:
-        live = ad_campaign.weeks_left:{ad_account}
-    calculate:
-        sum(ad_campaign.weekly_spend over live)
+    select sum(ad_campaign.weekly_spend)
+    from ad_campaign
+    group by account_id, week(starts_at until ends_at) excluding weeks gone in ad_account.timezone
 '''
 
 MEASURE = '''
-measure ad_campaign.money = budget_cents in count
 '''
 
 EFFORT = '''
-# The same world in a unit that renders, so a lost unit is visible rather than
-# merely wrong in a field nobody reads. An effort prints as "40.0h"; a count
-# prints the seconds.
-measure ad_campaign.work = budget_cents in effort
 
 # What this campaign has left to spend, in working time.
 figure ad_campaign.effort:
     display "{ad_campaign} effort"
-    depends:
-        mine = ad_campaign.own:{ad_campaign}
-    calculate:
-        sum(ad_campaign.work over mine)
+    unit effort
+    select sum(budget_cents)
+    from ad_campaign
+    group by ref
 
 # That effort, shared across the weeks the campaign has left.
-figure ad_campaign.weekly_effort bucketed:
+figure ad_campaign.weekly_effort:
     display "{ad_campaign} effort that week"
-    depends:
-        weeks = ad_campaign.my_weeks:{ad_campaign}
-    calculate:
-        spread(ad_campaign.effort over weeks)
+    select spread(ad_campaign.effort)
+    from ad_campaign
+    group by ref, week(starts_at until ends_at) excluding weeks gone in "UTC"
 
 # Every campaign's share for the week, added up for the account.
-figure ad_account.weekly_effort bucketed:
+figure ad_account.weekly_effort:
     display "{ad_account} effort that week"
-    depends:
-        live = ad_campaign.weeks_left:{ad_account}
-    calculate:
-        sum(ad_campaign.weekly_effort over live)
+    select sum(ad_campaign.weekly_effort)
+    from ad_campaign
+    group by account_id, week(starts_at until ends_at) excluding weeks gone in ad_account.timezone
 '''
 
 
@@ -1141,15 +1080,14 @@ async def test_the_total_reads_each_record_in_its_own_bucket() -> None:
 def test_spreading_something_that_is_not_a_figure_is_refused() -> None:
     with pytest.raises(CheckError) as caught:
         compile_world(MEASURE + SPREAD + '''
-# Nonsense: a measure is a field on a record, not a subject's value.
-figure ad_campaign.wrong bucketed:
+# Nonsense: a field on a record is not a subject's value.
+figure ad_campaign.wrong:
     display "wrong"
-    depends:
-        weeks = ad_campaign.my_weeks:{ad_campaign}
-    calculate:
-        spread(ad_campaign.money over weeks)
+    select spread(ad_campaign.budget_cents)
+    from ad_campaign
+    group by ref, week(starts_at until ends_at) excluding weeks gone in "UTC"
 ''')
-    assert "ad_campaign.money" in str(caught.value)
+    assert "ad_campaign.budget_cents" in str(caught.value)
 
 
 def test_spreading_inside_an_unbucketed_figure_is_refused() -> None:
@@ -1164,74 +1102,17 @@ def test_spreading_inside_an_unbucketed_figure_is_refused() -> None:
     """
     with pytest.raises(CheckError) as caught:
         compile_world(MEASURE + SPREAD + '''
-# No sequence anywhere: neither the figure nor the group it names is bucketed.
+# Nothing here says over which weeks.
 figure ad_campaign.flat:
     display "flat"
-    depends:
-        mine = ad_campaign.own:{ad_campaign}
-    calculate:
-        spread(ad_campaign.budget over mine)
+    select spread(ad_campaign.budget)
+    from ad_campaign
+    group by ref
 ''')
-    assert "no buckets to divide across" in str(caught.value)
+    assert "is not kept by time" in str(caught.value)
 
 
 # ----------------------------------------------------------- on the page --
-
-
-async def test_a_clipped_span_tells_a_reader_its_filing_is_from_the_last_pass(
-    pg_dsn: str,
-) -> None:
-    """The caveat an age filter already carries, for the same reason: a
-    grouping whose membership moves with the calendar shows the filing the last
-    pass drew, and a reader looking at it deserves to be told rather than left
-    to wonder why a week they expected is missing.
-
-    Asserted on the **served response**, not on the helpers behind it. Written
-    against `_membership_note` and `_spec_clipped` directly it passed with the
-    router hardcoded to `clipped=False` -- a test that the helper exists rather
-    than that a reader is told, which is the shape the age filter's own test
-    (`test_ui.py`) already avoids.
-    """
-    from tests.test_ui import serve
-
-    source = (
-        "# Every week a campaign is booked to run in.\n"
-        "group ad_campaign.booked from "
-        "(account_id, starts_at until ends_at by week in \"UTC\")\n"
-        "# Every week it has left.\n"
-        "group ad_campaign.left from "
-        "(account_id, starts_at until ends_at by week excluding weeks gone in \"UTC\")\n"
-    )
-    world = Schema(kinds=frozenset({"ad_campaign"}))
-    async with serve(pg_dsn) as http:
-        assert (await http.put("/schema", json=world.to_document())).status_code == 200
-        put = await http.put("/definitions", json={"source": source})
-        assert put.status_code == 200, put.text
-        await http.post(
-            "/tenants/t1/facts",
-            json={
-                "writes": {
-                    "ad_campaign": {
-                        "c1": {
-                            "account_id": "a1",
-                            "starts_at": AUG_3,
-                            "ends_at": SEP_6,
-                        }
-                    }
-                }
-            },
-        )
-        clipped = (
-            await http.get("/ui/api/tenants/t1/membership/ad_campaign.left")
-        ).json()
-        assert clipped["note"] is not None and "already gone" in clipped["note"], (
-            "a clipped span's filing is as old as the last pass, and a reader "
-            "looking at it must be told so"
-        )
-        plain = (
-            await http.get("/ui/api/tenants/t1/membership/ad_campaign.booked")
-        ).json()
-        assert plain["note"] is None, "an unclipped span carries no such caveat"
 
 
 async def test_a_week_passing_redivides_what_is_left(engine_service: None = None) -> None:
@@ -1277,16 +1158,13 @@ async def test_a_span_at_quarter_grain_walks_quarters_not_every_third_month() ->
     months apart that are not quarters. February to July is Q1, Q2 and Q3.
     """
     extra = '''
-# Every quarter a campaign runs in.
-group ad_campaign.booked_quarters from (account_id, starts_at until ends_at by quarter in ad_account.timezone)
 
 # How many campaigns run in each quarter.
-figure ad_account.quarters bucketed:
+figure ad_account.quarters:
     display "{ad_account} quarters"
-    depends:
-        live = ad_campaign.booked_quarters:{ad_account}
-    calculate:
-        count(live)
+    select count(*)
+    from ad_campaign
+    group by account_id, quarter(starts_at until ends_at) in ad_account.timezone
 '''
     facts = MemoryFactStore()
     store = MemoryEngineStore()
@@ -1326,21 +1204,6 @@ async def test_a_span_ending_at_the_calendars_edge_answers_rather_than_dying() -
     assert "a1@9999-W52" in found
 
 
-async def test_a_span_with_no_subject_part_is_clipped_too() -> None:
-    """The clip is detected on two code paths -- a bare field spec and a
-    composite -- and every other group in this file is a composite, so the
-    first was unexercised in both the engine's copy and the page's.
-    """
-    library = compile_world()
-    from uratori.engine.engine import _clipped
-    from uratori.server.ui import _spec_clipped
-
-    bare = library.indexes["ad_campaign.any_week"]
-    assert _clipped(bare) is True
-    assert _spec_clipped(bare.spec) is True
-    assert _clipped(library.indexes["ad_campaign.booked_weeks"]) is False
-
-
 # ------------------------------------------------------- what a version is --
 
 
@@ -1360,25 +1223,14 @@ def test_the_span_and_the_clip_are_both_in_the_version() -> None:
     clause is the difference between the weeks a campaign was booked for and
     the weeks it has left.
     """
-    base = '''
-# One instant, one bucket.
-group ad_campaign.probe from (account_id, starts_at by week in ad_account.timezone)
-'''
-    span = '''
-# A span, unclipped.
-group ad_campaign.probe from (account_id, starts_at until ends_at by week in ad_account.timezone)
-'''
-    other_end = '''
-# The same span, to a different far end.
-group ad_campaign.probe from (account_id, starts_at until booked_at by week in ad_account.timezone)
-'''
-    clipped = '''
-# The same span, clipped.
-group ad_campaign.probe from (account_id, starts_at until ends_at by week excluding weeks gone in ad_account.timezone)
-'''
+    rules = (
+        "week(starts_at) in ad_account.timezone",
+        "week(starts_at until ends_at) in ad_account.timezone",
+        "week(starts_at until booked_at) in ad_account.timezone",
+        "week(starts_at until ends_at) excluding weeks gone in ad_account.timezone",
+    )
     versions = [
-        _index_version_of(src, "ad_campaign.probe")
-        for src in (base, span, other_end, clipped)
+        _index_version_of(filed(rule), f"ad_campaign.by(account_id, {rule})") for rule in rules
     ]
     assert len(set(versions)) == 4, f"two rules share a version: {versions}"
 
@@ -1409,14 +1261,13 @@ def test_totalling_a_figure_that_is_not_time_keyed_is_refused() -> None:
     with pytest.raises(CheckError) as caught:
         compile_world(MEASURE + SPREAD + '''
 # The campaign's whole budget, totalled per week -- which is not a thing.
-figure ad_account.flat_total bucketed:
+figure ad_account.flat_total:
     display "flat"
-    depends:
-        live = ad_campaign.weeks_left:{ad_account}
-    calculate:
-        sum(ad_campaign.budget over live)
+    select sum(ad_campaign.budget)
+    from ad_campaign
+    group by account_id, week(starts_at until ends_at) excluding weeks gone in ad_account.timezone
 ''')
-    assert "one value per subject" in str(caught.value)
+    assert "which has one value per ad_campaign" in str(caught.value)
     assert "spread(" in str(caught.value), "the message should name the construct meant"
 
 
@@ -1436,22 +1287,18 @@ def test_a_name_that_is_both_a_field_and_a_figure_is_refused() -> None:
 figure ad_campaign.budget_cents:
     display "collision"
     unit count
-    depends:
-        mine = ad_campaign.own_probe:{ad_campaign}
-    calculate:
-        count(mine)
+    select count(*)
+    from ad_campaign
+    group by ref
 
-# The campaign itself.
-group ad_campaign.own_probe from ref
 
 # Totalling the ambiguous name.
 figure ad_account.ambiguous:
     display "ambiguous"
     unit count
-    depends:
-        mine = ad_campaign.booked_weeks:{ad_account}
-    calculate:
-        sum(ad_campaign.budget_cents over mine)
+    select sum(ad_campaign.budget_cents)
+    from ad_campaign
+    group by account_id, week(starts_at until ends_at) in ad_account.timezone
 ''')
     assert "already has as a field" in str(caught.value)
 
@@ -1463,11 +1310,8 @@ def test_a_selective_rule_cannot_be_spanned() -> None:
     monday of month` that they had given no grain.
     """
     with pytest.raises(CheckError) as caught:
-        compile_world('''
-# Nonsense: a partial rule and a stretch.
-group ad_campaign.selective from (account_id, starts_at until ends_at by first monday of month in ad_account.timezone)
-''')
-    assert "selective rule" in str(caught.value)
+        compile_world(filed('first monday of month(starts_at until ends_at) in ad_account.timezone'))
+    assert "every day between its ends" in str(caught.value)
 
 
 def test_the_clip_clause_needs_a_span_and_must_name_the_right_grain() -> None:
@@ -1476,20 +1320,12 @@ def test_the_clip_clause_needs_a_span_and_must_name_the_right_grain() -> None:
     use to tell what is being dropped, and `excluding days gone` on a week rule
     reads as a finer promise than the rule can keep.
     """
-    from uratori.lang.lex import SyntaxError_
-
     with pytest.raises((CheckError, SyntaxError_)) as no_span:
-        compile_world('''
-# A clip with nothing to clip.
-group ad_campaign.clip_alone from (account_id, starts_at by week excluding weeks gone in ad_account.timezone)
-''')
+        compile_world(filed('week(starts_at) excluding weeks gone in ad_account.timezone'))
     assert "only means something for a span" in str(no_span.value)
 
     with pytest.raises((CheckError, SyntaxError_)) as wrong_plural:
-        compile_world('''
-# A week rule promising to drop days.
-group ad_campaign.clip_mismatch from (account_id, starts_at until ends_at by week excluding days gone in ad_account.timezone)
-''')
+        compile_world(filed('week(starts_at until ends_at) excluding days gone in ad_account.timezone'))
     assert "excluding weeks gone" in str(wrong_plural.value)
 
 
@@ -1508,11 +1344,10 @@ async def test_a_derived_figure_retires_the_buckets_its_source_gave_up() -> None
     derived = '''
 # The same spend, in whole units -- keyed by its source's buckets and nothing
 # else, so it has no group of its own to be retired against.
-figure ad_campaign.weekly_units bucketed:
+figure ad_campaign.weekly_units:
     display "{ad_campaign} units that week"
     unit count
-    calculate:
-        ad_campaign.weekly_spend:{bucket} / 100
+    select ad_campaign.weekly_spend / 100
 '''
     facts = MemoryFactStore()
     store = MemoryEngineStore()
@@ -1549,7 +1384,7 @@ def test_both_ends_of_a_span_are_named_where_a_host_reads_its_dependencies() -> 
     from uratori.lang.check import _index_fields
 
     library = compile_world()
-    parts = _index_fields(library.indexes["ad_campaign.weeks_left"].spec)
+    parts = _index_fields(library.indexes["ad_campaign.by(account_id, week(starts_at until ends_at) excluding weeks gone in ad_account.timezone)"].spec)
     named = [
         field
         for part in parts
@@ -1698,26 +1533,23 @@ fact spend_change:
     amount as number
     set_at as moment
 
-group spend_change.by_week from (campaign_id, set_at by week in "UTC")
 
 # What the campaign was last told to spend, held across the weeks nobody
 # changed it.
-figure ad_campaign.held_spend bucketed:
+figure ad_campaign.held_spend:
     display "{ad_campaign} held spend that week"
     unit count
-    depends:
-        sets = spend_change.by_week:{ad_campaign}
-    calculate:
-        latest(spend_change.amount over sets) carried forward
+    select latest(amount) carried forward
+    from spend_change
+    group by campaign_id, week(set_at) in "UTC"
 
 # The account's total of those held weeks -- a cross-scope reader of a
 # carried figure, which is the pairing the last stale bug lived in.
-figure ad_account.held_spend bucketed:
+figure ad_account.held_spend:
     display "{ad_account} held spend that week"
-    depends:
-        live = ad_campaign.weeks_left:{ad_account}
-    calculate:
-        sum(ad_campaign.held_spend over live)
+    select sum(ad_campaign.held_spend)
+    from ad_campaign
+    group by account_id, week(starts_at until ends_at) excluding weeks gone in ad_account.timezone
 '''
 
 

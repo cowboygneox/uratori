@@ -26,21 +26,20 @@ COURIER_WORLD = Schema(
 )
 
 COURIER_SOURCE = '''
-group shop_order.carried_by from courier_id
 filter shop_order.open where status != "delivered"
 
 # How many orders this courier is carrying right now.
 figure shop_courier.carrying:
     display "{value} orders in hand"
-    depends:
-        mine = shop_order.carried_by:{shop_courier} & shop_order.open
-    calculate:
-        count(mine)
+    select count(*)
+    from shop_order
+    where open
+    group by courier_id
 
 # Whether a courier is over the carrying limit.
 figure shop_courier.load_band:
     display "{value}"
-    calculate:
+    select
         when shop_courier.carrying >= 3 then "over"
         otherwise "ok"
 '''
@@ -201,16 +200,15 @@ async def test_a_moved_through_kind_record_escalates_to_full() -> None:
         name_fields={"shop_courier": "name", "shop_order": "ref"},
     )
     source = '''
-group shop_order.carried_by from courier_ref through shop_courier.handles
 filter shop_order.open where status != "delivered"
 
 # How many orders this courier is carrying right now.
 figure shop_courier.carrying:
     display "{value} orders in hand"
-    depends:
-        mine = shop_order.carried_by:{shop_courier} & shop_order.open
-    calculate:
-        count(mine)
+    select count(*)
+    from shop_order
+    where open
+    group by courier_ref through shop_courier.handles
 '''
     library = compile_source(source, world)
     facts = MemoryFactStore()

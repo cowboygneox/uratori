@@ -109,6 +109,11 @@ class PostgresEngineStore:
         )
         return row is not None
 
+    async def drop_pointer(self, tenant: str, name: str) -> None:
+        await self._pool.execute(
+            "delete from figure_pointer where tenant_id = $1 and name = $2", tenant, name
+        )
+
     async def index_stamps(self, tenant: str) -> dict[str, Pointer]:
         rows = await self._pool.fetch(
             "select index_name, version, settings_fingerprint from index_built "
@@ -502,40 +507,6 @@ class PostgresEngineStore:
             label,
         )
 
-    async def save_if_absent(
-        self,
-        tenant: str,
-        name: str,
-        version: str,
-        subject: str,
-        value: Value,
-        members: Iterable[str],
-        label: str,
-    ) -> bool:
-        # `do nothing` rather than `do update`: the caller is filling a gap it
-        # believes exists, and by the time the statement runs another reader
-        # or a pass may have filled it. The rows are identical either way --
-        # the materialiser is one function -- so the conflict is benign, and
-        # the boolean is what stops the loser reporting a movement that never
-        # happened.
-        row = await self._pool.fetchrow(
-            """
-            insert into figure_value
-              (tenant_id, name, version, subject_id, value, members, subject_label, computed_at)
-            values ($1, $2, $3, $4, $5, $6, $7, now())
-            on conflict (tenant_id, name, version, subject_id) do nothing
-            returning 1
-            """,
-            tenant,
-            name,
-            version,
-            subject,
-            json.dumps(value),
-            json.dumps(list(members)),
-            label,
-        )
-        return row is not None
-
     async def remove(self, tenant: str, name: str, version: str, subject: str) -> None:
         await self._pool.execute(
             "delete from figure_value where tenant_id = $1 and name = $2 and version = $3 "
@@ -583,11 +554,21 @@ class PostgresFactStore:
         self._pool = pool
 
     async def of_kind(self, tenant: str, kind: str) -> list[FactRow]:
-        rows = await self._pool.fetch(
+        return self.decoded(await self.raw_of_kind(tenant, kind))
+
+    async def raw_of_kind(self, tenant: str, kind: str) -> list[Any]:
+        """The same rows, still encoded. Decoding a few hundred thousand is
+        seconds of Python, and a caller holding a thread can spend them there
+        rather than on the server's loop."""
+        rows: list[Any] = await self._pool.fetch(
             "select kind, key, value from fact where tenant_id = $1 and kind = $2",
             tenant,
             kind,
         )
+        return rows
+
+    @staticmethod
+    def decoded(rows: Iterable[Any]) -> list[FactRow]:
         return [_fact(r) for r in rows]
 
     async def some(self, tenant: str, kind: str, keys: Sequence[str]) -> list[FactRow]:

@@ -37,7 +37,8 @@ from dataclasses import dataclass
 from typing import Any
 
 from .engine.change import Outcome
-from .engine.engine import Engine
+from .engine.engine import Engine, zone_ref
+from .engine.moves import refiling_kinds
 from .engine.serve import (
     answer_bundle,
     answer_projection,
@@ -169,10 +170,6 @@ class Uratori:
         depend on the caller remembering:
 
         **A pass that observed a deletion runs full, whatever shape it had.**
-        The warm path honours `deleted`, but the cold branch -- the ordinary
-        state between a deploy or a settings save and the next sync -- never
-        reads it, so a stale pointer would drop the list on the floor and the
-        deleted record keeps its index memberships until the next full pass.
         Full is correct in every branch by construction, and a full recompute
         is a fair price on the rare pass that reports something gone.
 
@@ -198,37 +195,11 @@ class Uratori:
         )
 
     def _through_kinds(self) -> frozenset[str]:
-        """Every kind a grouping resolves *through* rather than buckets.
-
-        A record of one of these moving changes where other records land,
+        """Every kind a write to which changes where other records are filed,
         which the incremental path cannot see -- so it escalates to a full
-        pass. An age filter reading its threshold off an owner is the same
-        case one construct along: move a repository's staleness rule and
-        every change in that repository crosses the line or stops crossing
-        it, with nothing about the changes themselves having moved.
-        """
-        from .lang.ast import ByAge
-        from .lang.check import _index_fields
-
-        specs = [index.spec for index in self._library.indexes.values()]
-        parts = [part for spec in specs for part in _index_fields(spec)]
-        return frozenset(
-            [part.through.kind for part in parts if part.through is not None]
-            # A calendar is a field on the subject's record, so moving it
-            # refiles every one of that subject's buckets while the records
-            # themselves sit still -- the same blindness the identity hop has,
-            # and it needs the same escalation.
-            + [
-                part.zone.kind
-                for part in parts
-                if part.zone is not None and part.zone.kind is not None
-            ]
-            + [
-                spec.through.kind
-                for spec in specs
-                if isinstance(spec, ByAge) and spec.through is not None
-            ]
-        )
+        pass. Shared with what the notebook says recalculates a figure, so the
+        two cannot disagree about it."""
+        return refiling_kinds(self._library)
 
     async def run(
         self,
@@ -241,6 +212,7 @@ class Uratori:
         at_ms: float | None = None,
         trailing: Sequence[int | str | WindowSpec] = DEFAULT_TRAILING,
         serve: bool = True,
+        owed: bool = False,
     ) -> RunReport:
         """A pass, its re-served answers, and delivery, in that order.
 
@@ -255,11 +227,18 @@ class Uratori:
         evaluate exactly that, by name, at each watcher's own arguments. The
         stamps still settle, because the movement *was* reported; leaving them
         would re-report the same dial move on every pass for ever.
+
+        `owed` says an earlier pass may not have finished. It may have moved
+        rows and died before telling anybody, and this one finds them already
+        right, so what it moved itself is not the whole of what is new to a
+        screen: it runs full, and names everything.
         """
         outcome = await self.execute(
-            tenant, written=written, deleted=deleted, full=full, at_ms=at_ms
+            tenant, written=written, deleted=deleted, full=full or owed, at_ms=at_ms
         )
-        touched = {change.figure for change in outcome.changes}
+        lib = self._library
+        full = full or owed
+        touched = {plan.name for plan in lib.figures} if owed else set(outcome.touched)
         # A pass through the facts door (or `full`, or deleting) is the
         # host's sync moment: every projection re-serves on it, clock
         # refresh included -- and `is not None`, not truthiness, because a
@@ -272,7 +251,11 @@ class Uratori:
         sync = full or written is not None or deleted is not None
         stamps = self._serve_stamps()
         held = await self._store.pointers(tenant)
-        refreshed = self._refreshed(stamps, held)
+        refreshed = self._refreshed(stamps, held) | self._reworded(
+            frozenset(written or ()) | frozenset(deleted or ())
+        )
+        if owed:
+            refreshed |= {r.name for r in lib.readings} | {b.name for b in lib.bundles}
         projections = (
             None if sync else self._reached(outcome.reindexed, touched, stamps, held)
         )
@@ -285,7 +268,6 @@ class Uratori:
                 projections=projections,
                 trailing=trailing,
                 at_ms=at_ms,
-                wrote=frozenset(written or ()) | frozenset(deleted or ()),
             )
         else:
             results = ()
@@ -385,6 +367,28 @@ class Uratori:
         for bundle in self._library.bundles:
             if held.get(_serve_key(bundle.name)) != stamps[_serve_key(bundle.name)]:
                 out.add(bundle.name)
+        return frozenset(out)
+
+    def _reworded(self, wrote: frozenset[str]) -> frozenset[str]:
+        """The figures and readings whose answer reads a record that was just written for
+        something other than a number.
+
+        Two things on the wire come off a record at the moment of serving: the
+        word a value is judged to be, against an allowance on the subject's
+        own record, and the calendar a window was cut in. Writing either may
+        move no stored value, so no change says so. Counted with the
+        refreshed, so that what this pass serves, what it tells a host to
+        re-ask and which tiles go with them are one answer: only the first of
+        those used to know, and a server deciding by the second left the old
+        word on every open screen.
+        """
+        lib = self._library
+        out = {p.name for p in lib.figures if p.band_fields and p.scope in wrote}
+        for reading in lib.readings:
+            source = lib.figure(reading.source) if reading.source is not None else None
+            zone = zone_ref(lib, source) if source is not None else None
+            if zone is not None and zone.kind in wrote:
+                out.add(reading.name)
         return frozenset(out)
 
     def _moved(
@@ -649,7 +653,6 @@ class Uratori:
         trailing: Sequence[int | str | WindowSpec] = DEFAULT_TRAILING,
         at: str | None = None,
         at_ms: float | None = None,
-        wrote: frozenset[str] = frozenset(),
     ) -> tuple[Result | BundleResult, ...]:
         lib = self._library
         out: list[Result | BundleResult] = []
@@ -675,12 +678,6 @@ class Uratori:
                 # the band dials' serve stamps were introduced to close, now
                 # that the threshold is a fact rather than a dial.
                 and not (set(plan.band_reads) & touched)
-                # The same edge for the record-shaped threshold, which needs
-                # its own arm because it moves nothing a change stream carries:
-                # writing a courier's allowance changes no figure's value, so
-                # `touched` is empty and the band that judges by it would keep
-                # the old word on every connected board.
-                and not (plan.band_fields and plan.scope in wrote)
             ):
                 continue
             out.append(

@@ -27,16 +27,15 @@ from .world import WORLD, compile_source
 TENANT = "t1"
 
 BASE = """
-group work_issue.assigned_to from assignee_account_id through team_person.accounts.account_id
 filter work_issue.active where active == true
 
 # In progress.
 figure team_person.wip:
     display "{value}"
-    depends:
-        mine = work_issue.assigned_to:{team_person} & work_issue.active
-    calculate:
-        count(mine)
+    select count(*)
+    from work_issue
+    where active
+    group by assignee_account_id through team_person.accounts.account_id
 """
 
 PARKED = 'filter work_issue.parked where active == false label "parked"\n'
@@ -73,7 +72,7 @@ async def test_an_arrived_filter_rebuilds_itself_and_nothing_else() -> None:
     store, facts = Ledger(), MemoryFactStore()
     _seed(facts)
     await Engine(store, facts, compile_source(BASE), WORLD).run(TENANT, full=True)
-    assert set(store.rebuilt) == {"work_issue.assigned_to", "work_issue.active"}
+    assert set(store.rebuilt) == {"work_issue.by(assignee_account_id through team_person.accounts.account_id)", "work_issue.active"}
 
     store.rebuilt.clear()
     grown = Engine(store, facts, compile_source(BASE + PARKED), WORLD)
@@ -137,7 +136,7 @@ async def test_a_removed_filter_is_dropped_not_orphaned() -> None:
     assert store.rebuilt == []
     assert set(await store.members(TENANT, "work_issue.parked", "")) == set()
     assert (await store.index_stamps(TENANT)).keys() == {
-        "work_issue.assigned_to",
+        "work_issue.by(assignee_account_id through team_person.accounts.account_id)",
         "work_issue.active",
     }
 
@@ -153,66 +152,30 @@ async def test_a_full_pass_still_rebuilds_everything() -> None:
     store.rebuilt.clear()
     await Engine(store, facts, library, WORLD).run(TENANT, full=True)
     assert set(store.rebuilt) == {
-        "work_issue.assigned_to",
+        "work_issue.by(assignee_account_id through team_person.accounts.account_id)",
         "work_issue.active",
         "work_issue.parked",
     }
 
 
-async def test_the_legacy_stamp_seeds_an_up_to_date_tenant() -> None:
-    """The pre-0.7 store held one whole-set stamp. A tenant whose stamp
-    matches the current library was fully built the day before the upgrade,
-    and its first pass after must not pay for a rebuild it does not owe --
-    the stamp converts to per-index versions and retires."""
+async def test_a_store_from_before_per_grouping_stamps_is_filed_afresh() -> None:
+    """The pre-0.7 store held one whole-set stamp. It can say which definitions
+    the groupings were cut by, and not that the engine which cut them filed
+    every record, so even a matching one is no reason to skip the rebuild."""
     from uratori.engine.engine import _index_set_version
 
     store, facts = Ledger(), MemoryFactStore()
     _seed(facts)
     library = compile_source(BASE)
     await Engine(store, facts, library, WORLD).run(TENANT, full=True)
-
-    # What an upgrade finds: membership rows present, per-index versions
-    # absent, the old stamp still standing. Planted through the memory
-    # store's own legacy fields, which exist exactly to model this state.
     store._index_stamps.clear()
     store._index_sets[TENANT] = _index_set_version(library)
 
     store.rebuilt.clear()
     await Engine(store, facts, library, WORLD).run(TENANT)
-    assert store.rebuilt == [], (
-        "the stamp said every grouping was current; rebuilding anyway taxes "
-        "every tenant once per upgrade for nothing"
-    )
-    assert (await store.index_stamps(TENANT)).keys() == {
-        "work_issue.assigned_to",
-        "work_issue.active",
-    }
-    assert await store.legacy_index_set(TENANT) is None, (
-        "the stamp must retire once converted, or it shadows every later save"
-    )
-
-
-async def test_a_stale_legacy_stamp_forces_the_rebuild_it_names() -> None:
-    """The other side of the seed rule: a stamp naming a different set means
-    the buckets were built under other definitions, and trusting them would
-    serve memberships nobody defined."""
-    from uratori.engine.engine import _index_set_version
-
-    store, facts = Ledger(), MemoryFactStore()
-    _seed(facts)
-    old = compile_source(BASE)
-    await Engine(store, facts, old, WORLD).run(TENANT, full=True)
-    store._index_stamps.clear()
-    store._index_sets[TENANT] = _index_set_version(old)
-
-    store.rebuilt.clear()
-    grown = compile_source(BASE + PARKED)
-    await Engine(store, facts, grown, WORLD).run(TENANT)
-    assert set(store.rebuilt) == {
-        "work_issue.assigned_to",
-        "work_issue.active",
-        "work_issue.parked",
-    }
+    everything = {"work_issue.by(assignee_account_id through team_person.accounts.account_id)", "work_issue.active"}
+    assert set(store.rebuilt) == everything
+    assert (await store.index_stamps(TENANT)).keys() == everything
     assert await store.legacy_index_set(TENANT) is None
 
 
@@ -239,8 +202,9 @@ async def test_a_reinstated_filter_cannot_narrow_the_figures_it_feeds() -> None:
 
     # Retired: the figure and the filter leave; the grouping's rows go with it.
     bare = compile_source(
-        "group work_issue.assigned_to from assignee_account_id "
-        "through team_person.accounts.account_id\n"
+        BASE.replace("    where active\n", "").replace(
+            "filter work_issue.active where active == true\n", ""
+        ).replace("team_person.wip", "team_person.all")
     )
     await Engine(store, facts, bare, WORLD).run(TENANT)
     assert "work_issue.active" in store.dropped
@@ -294,14 +258,13 @@ async def test_a_pass_dying_mid_rebuild_pays_only_the_remaining_debt() -> None:
 
 
 async def test_the_stamp_still_notices_a_grouping_whose_definition_moved() -> None:
-    """A grouping nobody's figure reads -- a filter kept for a projection, a
-    calendar group kept for browsing -- has no figure pointer to notice
+    """A filter nobody's figure reads has no figure pointer to notice
     anything on its behalf. Its own stamp is what notices, and it still has
     to. The trigger used to be a settings save -- a grouping read a dial and
     a tenant turned it. A grouping reads no dial now, so what is left is a
     definition edit, and a grouping left stale because nothing above it was
     pending is the same silent staleness either way."""
-    unread = BASE + "group work_issue.by_day from updated_at by day\n"
+    unread = BASE + "filter work_issue.quiet where updated_at older than 3 days\n"
     store, facts = Ledger(), MemoryFactStore()
     _seed(facts)
     facts.put(TENANT, "work_issue", "i3",
@@ -322,10 +285,10 @@ async def test_the_stamp_still_notices_a_grouping_whose_definition_moved() -> No
     # would be a page quietly describing a world that has changed.
     store.rebuilt.clear()
     edited = compile_source(
-        BASE + "group work_issue.by_day from updated_at by month\n"
+        BASE + "filter work_issue.quiet where updated_at older than 9 days\n"
     )
     await Engine(store, facts, edited, WORLD).run(TENANT)
-    assert store.rebuilt == ["work_issue.by_day"], (
+    assert store.rebuilt == ["work_issue.quiet"], (
         "the grouping's own rule moved and it was not re-bucketed"
     )
 
@@ -335,7 +298,8 @@ filter code_change.open where state == "open"
 
 # Open changes.
 projection code_change.card:
-    from code_change.open
+    from code_change
+    where open
 
     field:
         key = title as text

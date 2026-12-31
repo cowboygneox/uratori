@@ -19,7 +19,7 @@ import asyncpg
 import httpx
 import pytest
 
-from uratori import compile_source
+from uratori import Uratori, compile_source
 from uratori.server import create_app
 
 from .test_schema import COURIER_SOURCE, COURIER_WORLD
@@ -238,14 +238,12 @@ async def test_a_deferred_batch_is_still_verified_whole(server: Server) -> None:
         "fact shop_courier:\n"
         "    name display_name\n"
         "    display_name as text\n"
-        "group shop_order.carried_by from courier_id\n"
         "# Orders in this courier's hands.\n"
         "figure shop_courier.carrying:\n"
         '    display "{value} orders in hand"\n'
-        "    depends:\n"
-        "        mine = shop_order.carried_by:{shop_courier}\n"
-        "    calculate:\n"
-        "        count(mine)\n"
+        "    select count(*)\n"
+        "    from shop_order\n"
+        "    group by courier_id\n"
     )
     assert (await server.http.put("/schema", json=schema)).status_code == 200
     assert (
@@ -691,7 +689,8 @@ BOARD_EXTRA = """
 
 # Orders still on the road.
 projection shop_order.board:
-    from shop_order.open
+    from shop_order
+    where open
 
     field:
         ref = ref as text
@@ -833,7 +832,8 @@ filter shop_order.underway where status == "riding"
 
 # Orders being ridden right now.
 projection shop_order.live_board:
-    from shop_order.underway
+    from shop_order
+    where underway
 
     field:
         ref = ref as text
@@ -890,14 +890,14 @@ async def test_the_definitions_route_serves_the_library_described(server: Server
     assert carrying["declaration"] == "figure"
     assert carrying["version"], "a figure without a version is not citable"
     assert carrying["prose"] == "How many orders this courier is carrying right now."
-    assert "count(mine)" in carrying["source"]
+    assert "select count(*)" in carrying["source"]
     assert carrying["prose"] not in carrying["source"], "prose and formula must be told apart"
     assert "display" not in carrying["source"], "the display template is presentation, not formula"
     assert carrying["kind"] == "shop_courier"
     assert carrying["unit"] == "count"
     assert carrying["display"] == "{value} orders in hand"
     assert carrying["grain"] is None and carrying["across"] is None
-    assert carrying["indexes"] == ["shop_order.carried_by", "shop_order.open"]
+    assert carrying["indexes"] == ["shop_order.by(courier_id)", "shop_order.open"]
     assert carrying["reads"] == []
     assert carrying["banded"] is False
 
@@ -919,14 +919,14 @@ async def test_the_definitions_route_serves_the_library_described(server: Server
     )
 
     indexes = {d["name"]: d for d in body["indexes"]}
-    carried = indexes["shop_order.carried_by"]
+    carried = indexes["shop_order.by(courier_id)"]
     assert carried["declaration"] == "group", "a fan-out is a group, and the word carries it"
     assert carried["version"] is None, (
         "groups and filters are hashed into their readers, not versioned alone"
     )
     assert carried["kind"] == "shop_order"
     assert carried["id_space"] == "shop_order"
-    assert "from courier_id" in carried["source"]
+    assert carried["source"] == "group by courier_id"
     assert indexes["shop_order.open"]["declaration"] == "filter"
 
     # The versions are the same ones the compile reports -- one review
@@ -949,42 +949,42 @@ async def test_the_described_library_covers_reading_projection_and_summary(
     grown = (
         COURIER_SOURCE
         + """
-group shop_order.delivered_by_day from (courier_id, delivered_at by day in shop_courier.timezone)
-group shop_order.delivered_by_week from (courier_id, delivered_at by week in "UTC")
 filter shop_order.stale where picked_up_at older than 5 days
 filter shop_review.signed_off keyed as shop_order where approved == true
 
-measure shop_order.riding_seconds = delivered_at - picked_up_at
-measure shop_order.waiting_seconds = now - requested_at
 
 # Every delivery's ride time, day by day.
-figure shop_courier.ride_times bucketed:
+figure shop_courier.ride_times:
     display "{shop_courier} rides"
-    depends:
-        done = shop_order.delivered_by_day:{shop_courier}
-    calculate:
-        list(shop_order.riding_seconds over done)
+    select list(delivered_at - picked_up_at)
+    from shop_order
+    group by courier_id, day(delivered_at) in shop_courier.timezone
 
 # The typical ride, over a window.
 reading shop_courier.typical_ride(range):
     display "{value}"
-    depends:
-        rides = shop_courier.ride_times in range
-    calculate:
-        mean(rides)
-        series(rides)
+    select mean, series
+    from shop_courier.ride_times
+
+# Deliveries week by week, on everybody's one calendar.
+figure shop_courier.weekly:
+    display "{value}"
+    select count(*)
+    from shop_order
+    group by courier_id, week(delivered_at) in "UTC"
 
 # What is waiting right now.
 reading shop_courier.queue():
     display "{value}"
-    depends:
-        waits = shop_order.waiting_seconds over (shop_order.carried_by:{shop_courier} & shop_order.open)
-    calculate:
-        count(waits)
+    select count(*), worst(now - picked_up_at)
+    from shop_order
+    where open
+    group by courier_id
 
 # Orders still on the road, named for their queue.
 projection shop_order.board:
-    from shop_order.open
+    from shop_order
+    where open
 
     field:
         ref = ref as text
@@ -1019,30 +1019,30 @@ summarise shop_order.flow over shop_order.board:
     assert projection["indexes"] == ["shop_order.open"], (
         "the population's indexes are what the page is drawn from"
     )
-    assert "from shop_order.open" in projection["source"]
+    assert "from shop_order\n    where open" in projection["source"]
 
     summary = {d["name"]: d for d in body["summaries"]}["shop_order.flow"]
     assert summary["over"] == "shop_order.board", (
         "a summary means nothing without the projection it counts"
     )
 
-    measure = {d["name"]: d for d in body["measures"]}["shop_order.riding_seconds"]
+    measure = {d["name"]: d for d in body["measures"]}["shop_order.(delivered_at - picked_up_at)"]
     assert measure["declaration"] == "measure"
     assert measure["kind"] == "shop_order"
     assert measure["version"] is None
     assert measure["unit"] == "duration", "a span between two moments is a duration"
     assert measure["fields"] == ["delivered_at", "picked_up_at"]
 
-    clock = {d["name"]: d for d in body["measures"]}["shop_order.waiting_seconds"]
-    assert clock["fields"] == ["requested_at"], (
+    clock = {d["name"]: d for d in body["measures"]}["shop_order.(now - picked_up_at)"]
+    assert clock["fields"] == ["picked_up_at"], (
         "`now` is the clock, not a record field -- a drift guard told to look "
         "for a field called now alarms for ever"
     )
 
     live = {d["name"]: d for d in body["readings"]}["shop_courier.queue"]
     assert live["mode"] == "live"
-    assert live["measures"] == ["shop_order.waiting_seconds"]
-    assert live["statistics"] == ["count"]
+    assert live["measures"] == ["shop_order.(now - picked_up_at)"]
+    assert live["statistics"] == ["count", "worst"]
 
     window = {d["name"]: d for d in body["readings"]}["shop_courier.typical_ride"]
     assert window["statistics"] == ["mean", "series"], (
@@ -1064,7 +1064,7 @@ summarise shop_order.flow over shop_order.board:
         "the wire should not be carrying an empty list saying so"
     )
 
-    by_day = {d["name"]: d for d in body["indexes"]}["shop_order.delivered_by_day"]
+    by_day = {d["name"]: d for d in body["indexes"]}["shop_order.by(courier_id, day(delivered_at) in shop_courier.timezone)"]
     assert "settings" not in by_day, (
         "a grouping reads no dial now -- its calendar is a field on the "
         "subject's record, reported as `through` where a host will find it"
@@ -1082,7 +1082,7 @@ summarise shop_order.flow over shop_order.board:
     # called "None". A guard cannot tell that from a definition naming a kind
     # the host has retired, so the wire alarmed about a record nobody could
     # ever collect.
-    by_week = {d["name"]: d for d in body["indexes"]}["shop_order.delivered_by_week"]
+    by_week = {d["name"]: d for d in body["indexes"]}['shop_order.by(courier_id, week(delivered_at) in "UTC")']
     assert by_week["grain"] == "week"
     assert by_week["through"] == [], (
         "a written calendar is not a record to resolve through; the reader can "
@@ -1116,7 +1116,7 @@ async def test_the_described_library_names_the_fields_a_declaration_reads(
     await _teach(server.http)
     body = (await server.http.get("/definitions")).json()
 
-    carried = {d["name"]: d for d in body["indexes"]}["shop_order.carried_by"]
+    carried = {d["name"]: d for d in body["indexes"]}["shop_order.by(courier_id)"]
     assert carried["fields"] == ["courier_id"]
     assert carried["through"] == []
 
@@ -1126,25 +1126,20 @@ async def test_the_described_library_names_the_fields_a_declaration_reads(
 RIDES_SOURCE = (
     COURIER_SOURCE
     + """
-group shop_order.delivered_by_day from (courier_id, delivered_at by day in shop_courier.timezone)
 
-measure shop_order.riding_seconds = delivered_at - picked_up_at
 
 # Every delivery's ride time, day by day.
-figure shop_courier.ride_times bucketed:
+figure shop_courier.ride_times:
     display "{shop_courier} rides"
-    depends:
-        done = shop_order.delivered_by_day:{shop_courier}
-    calculate:
-        list(shop_order.riding_seconds over done)
+    select list(delivered_at - picked_up_at)
+    from shop_order
+    group by courier_id, day(delivered_at) in shop_courier.timezone
 
 # The typical ride, over a window.
 reading shop_courier.typical_ride(range):
     display "{value}"
-    depends:
-        rides = shop_courier.ride_times in range
-    calculate:
-        mean(rides)
+    select mean
+    from shop_courier.ride_times
 """
 )
 
@@ -1533,23 +1528,19 @@ async def test_a_duplicate_span_in_one_request_is_a_422(server: Server) -> None:
 QUARTER_RIDES_SOURCE = (
     RIDES_SOURCE
     + """
-group shop_order.delivered_by_hour from (courier_id, delivered_at by hour in shop_courier.timezone)
 
 # Every delivery's ride time, hour by hour.
-figure shop_courier.ride_hours bucketed:
+figure shop_courier.ride_hours:
     display "{shop_courier} ride hours"
-    depends:
-        done = shop_order.delivered_by_hour:{shop_courier}
-    calculate:
-        list(shop_order.riding_seconds over done)
+    select list(delivered_at - picked_up_at)
+    from shop_order
+    group by courier_id, hour(delivered_at) in shop_courier.timezone
 
 # The typical ride over recent hours.
 reading shop_courier.recent_ride(range):
     display "{value}"
-    depends:
-        rides = shop_courier.ride_hours in range
-    calculate:
-        mean(rides)
+    select mean
+    from shop_courier.ride_hours
 """
 )
 
@@ -1753,14 +1744,13 @@ async def test_a_bundle_over_a_live_reading_is_a_501_like_the_reading_itself(
     from .test_bundle import SERVE_SOURCE, SERVE_WORLD
 
     live = SERVE_SOURCE + (
-        "\nmeasure shop_order.waiting_seconds = now - picked_up_at\n"
         "\n# Orders waiting right now.\n"
         "reading shop_courier.waiting():\n"
         '    display "{value}"\n'
-        "    depends:\n"
-        "        waiting = shop_order.waiting_seconds over (shop_order.carried_by:{shop_courier} & shop_order.open)\n"
-        "    calculate:\n"
-        "        count(waiting)\n"
+        "    select count(*), worst(now - picked_up_at)\n"
+        "    from shop_order\n"
+        "    where open\n"
+        "    group by courier_id\n"
         "\n# A tile over the live queue.\n"
         "bundle shop_courier.live_card:\n"
         "    waiting = reading shop_courier.waiting\n"
@@ -1777,16 +1767,16 @@ async def test_a_bundle_over_a_live_reading_is_a_501_like_the_reading_itself(
 # ------------------------------------------------------------- scoped by --
 
 SCOPED_EXTRA = """
-group shop_order.by_courier_month from (courier_id, started_at by month)
 filter shop_order.every where courier_id != ""
 
 # The three oldest orders, for one courier and one calendar month.
-projection shop_order.oldest_by_courier_month scoped by shop_order.by_courier_month:
-    from shop_order.every
+projection shop_order.oldest_by_courier_month scoped by courier_id, month(started_at):
+    from shop_order
+    where every
     field:
         key = ref as text
         started = started_at as date
-    sort by key ascending
+    order by key
     limit 3
 """
 
@@ -1910,3 +1900,106 @@ async def test_an_unscoped_projection_still_refuses_subject_over_http(
     )
     assert got.status_code == 422, got.text
     assert "pooling is a reading's operation" in got.text
+
+
+async def test_a_pass_that_dies_is_made_good_by_the_next_one(
+    server: Server, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The facts are kept before the pass runs. One that dies there leaves
+    records no figure has heard of, and sending them again finds nothing
+    changed -- so the numbers were wrong until somebody forced a rebuild."""
+    from uratori.engine.engine import Engine
+
+    http = server.http
+    await _teach(http)
+    order = {"courier_id": "c1", "status": "open", "placed_at": "2026-08-20T09:00:00Z"}
+    first = {
+        "shop_courier": {"c1": {"name": "Aki"}},
+        "shop_order": {"o1": {"ref": "O1", **order}},
+    }
+    assert (await http.post("/tenants/t1/facts", json={"writes": first})).status_code == 200
+
+    async def dies(*_: object, **__: object) -> None:
+        raise ConnectionError("the database went away")
+
+    second = {"writes": {"shop_order": {"o2": {"ref": "O2", **order}}}}
+    with monkeypatch.context() as broken:
+        broken.setattr(Engine, "_recalculate", dies)
+        with pytest.raises(ConnectionError):
+            await http.post("/tenants/t1/facts", json=second)
+
+    again = await http.post("/tenants/t1/facts", json=second)
+    assert again.json()["written"] == 0, "the control: nothing is new to it the second time"
+    assert again.json()["changed"] > 0, "the order was kept and never counted"
+    settled = await http.post("/tenants/t1/facts", json=second)
+    assert settled.json()["changed"] == 0
+    assert settled.json()["rebuilt"] == [], "the debt is paid once"
+
+
+async def test_a_pass_over_nothing_new_is_owed_too_if_it_dies(
+    server: Server, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from uratori.engine.engine import Engine
+
+    http = server.http
+    await _teach(http)
+    batch = {"writes": {"shop_courier": {"c1": {"name": "Aki"}}}}
+    assert (await http.post("/tenants/t1/facts", json=batch)).status_code == 200
+
+    async def dies(*_: object, **__: object) -> None:
+        raise ConnectionError("the database went away")
+
+    owed = "select count(*) from import_debt where tenant_id = 't1'"
+    pool = server.app.state.uratori.pool
+    assert await pool.fetchval(owed) == 0
+    with monkeypatch.context() as broken:
+        broken.setattr(Engine, "_recalculate", dies)
+        with pytest.raises(ConnectionError):
+            await http.post("/tenants/t1/facts", json=batch)
+    assert await pool.fetchval(owed) == 1
+    assert (await http.post("/tenants/t1/facts", json=batch)).status_code == 200
+    assert await pool.fetchval(owed) == 0
+
+
+@pytest.mark.parametrize("door", ["/tenants/t1/runs", "/ui/api/tenants/t1/runs"])
+async def test_a_run_that_dies_is_owed_and_the_next_pass_tells_everybody(
+    server: Server, monkeypatch: pytest.MonkeyPatch, door: str
+) -> None:
+    from uratori.engine.engine import Engine
+
+    http = server.http
+    await _teach(http)
+    batch = {"writes": {"shop_courier": {"c1": {"name": "Aki"}}}}
+    first = await http.post("/tenants/t1/facts", json=batch)
+    assert first.status_code == 200
+    quiet = await http.post("/tenants/t1/facts", json=batch)
+
+    async def dies(*_: object, **__: object) -> None:
+        raise ConnectionError("the database went away")
+
+    async def broken_run() -> None:
+        with monkeypatch.context() as broken:
+            broken.setattr(Engine, "run", dies)
+            with pytest.raises(ConnectionError):
+                await http.post(door, json={})
+
+    # It cannot know what the one before it moved, so it names every figure,
+    # whichever door it comes through itself.
+    await broken_run()
+    told = (await http.post("/tenants/t1/facts", json=batch)).json()["moved"]
+    figures = {row["figure"] for row in first.json()["shown"]}
+    assert figures and not figures & set(quiet.json()["moved"])
+    assert figures <= set(told)
+
+    named: list[set[str]] = []
+    run = Uratori.run
+
+    async def listening(*args: Any, **kwargs: Any) -> Any:
+        report = await run(*args, **kwargs)
+        named.append(set(report.moved))
+        return report
+
+    await broken_run()
+    monkeypatch.setattr(Uratori, "run", listening)
+    assert (await http.post(door, json={})).status_code == 200
+    assert figures <= named[0]

@@ -35,7 +35,7 @@ relates to a courier: `"o1"` and `"o2"` carry `"c1"`, so they are Aki's, and
 `"o3"` is Bo's. `status` says which orders are still in hand -- two riding,
 one delivered. Nothing in the records marks those fields as special.
 *Declaring* that `courier_id` correlates orders to couriers, and that
-undelivered means open, is exactly what a group and a filter do
+undelivered means open, is exactly what a `group by` and a `where` do
 ([Definitions](#definitions-and-the-compile), below); read that way, these
 five records already hold the page's number: Aki is carrying two orders, Bo
 none.
@@ -81,8 +81,8 @@ Three things live here, and each is a decision the host owns:
 - **Kinds** are the closed set of record kinds a definition may name. Closed
   because kinds are compile-time: they are written into definitions and
   hashed into versions. A kind must lex as one identifier in the definition
-  language -- `code_review-request` is refused outright, because `-` is the
-  set-difference operator and such a kind could never be written at all.
+  language -- `code_review-request` is refused outright, because `-` is
+  subtraction and such a kind could never be written at all.
 - **Name fields** say which field of a record carries its human-facing name,
   per kind. A kind with no name field renders as its raw id: honest, and ugly
   enough that the checker refuses to split a figure across such a kind.
@@ -132,30 +132,24 @@ describes.
 ## Definitions and the compile
 
 Definitions are written in a small language (`.fig` files, by convention) and
-compiled against the schema into a `Library`. Eight kinds of declaration
-exist; the courier world uses four:
+compiled against the schema into a `Library`. Seven kinds of declaration
+exist; the courier world uses two:
 
 ```
-group shop_order.carried_by from courier_id
 filter shop_order.open where status != "delivered"
-
-measure shop_order.effort = handling_seconds in effort
 
 # How many orders this courier is carrying right now.
 figure shop_courier.carrying:
     display "{value} orders in hand"
-
-    depends:
-        mine = shop_order.carried_by:{shop_courier} & shop_order.open
-
-    calculate:
-        count(mine)
+    select count(*)
+    from shop_order
+    where open
+    group by courier_id
 
 # Whether a courier is over the carrying limit.
 figure shop_courier.load_band:
     display "{value}"
-
-    calculate:
+    select
         when shop_courier.carrying >= 3 then "over"
         otherwise "ok"
 ```
@@ -164,28 +158,22 @@ The `#` lines above each figure are its *explanation*. The compile attaches
 that comment run as the declaration's customer-facing doc, served wherever
 the number is cited, and refuses a figure, reading, projection or summary
 that arrives without one -- a number nobody explained is a number nobody can
-defend. Groups, filters and measures may carry one but are not required to:
-they are plumbing, not numbers a reader meets.
+defend. A filter may carry one but is not required to.
 
-- **Groups** bucket records by a field, one bucket per value: `carried_by`
-  files each order under its courier. **Filters** hold the records matching a
-  test: `open` holds the undelivered ones. Together they are the only way a
-  definition reaches a population.
-- **Measures** name a quantity a record does not already carry -- a duration
-  between two moments, an instant, a wait against the clock -- with a declared
-  unit, so a computed number is never a bare float of unknown meaning. A field
-  the record already holds needs no measure: a calculation reads it directly.
 - **Figures** are stored, per-subject values, recomputed incrementally as
-  facts move. `carrying` counts each courier's open orders; `load_band` is a
+  facts move. `carrying` reads orders: `where` says which ones, `group by`
+  says whose each one is, and `select` says what to work out. `load_band` is a
   figure built *on* a figure -- it names `shop_courier.carrying` and turns the
-  count into a word, so it needs no group of its own.
+  count into a word, so it reads no records of its own.
+- **Filters** give a condition a name, so several figures can share it: `open`
+  holds the undelivered orders.
 - **Readings** summarise a time-keyed figure over windows -- spans of
   integer positions in the figure's own bucket sequence, counted back from
   the anchor: "orders delivered over the last 30 days" (`30` on a
   day-grained figure), the thirty before them (`31-60`), or a year of
   month windows (`each:1-12` on a month-grained one), each span
   independently statisticked, floored and banded. What one bucket is lives
-  in the figure's group clause, never in the argument.
+  in the figure's `group by`, never in the argument.
 - **Projections** assemble live rows at the instant they are asked -- a
   worklist, with per-row values, sentences and a server-decided order.
 - **Summaries** (`summarise ... over ...`) put a projection's population into
@@ -261,7 +249,7 @@ both deliberate and both tested:
   a *cache miss*, never an invalidation: the new version simply has no rows
   yet, and recomputing is a fresh write. The old version's values stay
   intact, which is what lets any history that cites `shop_courier.carrying @
-  7a65feeb434b` show exactly the formula that computed it, even after the
+  be33eb367297` show exactly the formula that computed it, even after the
   definition has moved on.
 
 The version travels on every answer. It is the citation: a screen showing a
@@ -305,19 +293,19 @@ Some situations rebuild a figure from all facts rather than incrementally:
   pointer no longer matches, and the next pass rebuilds that figure -- and
   only that figure -- from scratch.
 - **A pass that observed a deletion runs full, whatever shape it had.** The
-  warm path honours a deletion list, but the cold branch -- the ordinary
-  state between a deploy and the next sync -- never reads it. A deletion
-  arriving while any pointer is stale would be dropped on the floor, and the
-  departed record would keep its index memberships until the next full pass.
-  Rather than depend on the caller noticing that window, the engine escalates
-  every deleting pass to full: correct in every branch by construction, and a
-  full recompute is a fair price on the rare pass that reports something
-  gone.
-- **A moved record of a kind groups only resolve *through* runs full**, for
+  warm path honours a deletion list, but escalating every deleting pass is
+  correct by construction, and a full recompute is a fair price on the rare
+  pass that reports something gone.
+- **A pass that never finished.** Facts are kept before the pass over them
+  runs, so one that dies part way (the database going away, a deploy) leaves
+  records no figure has heard of. The service marks the tenant as owing a full
+  pass in the same transaction that keeps the facts, and only a finished pass
+  clears it.
+- **A moved record of a kind that figures only resolve *through* runs full**, for
   the same reason from the other direction. Consider
-  `group shop_order.carried_by from courier_ref through shop_courier.handles`:
+  `group by courier_ref through shop_courier.handles`:
   orders name a courier by handle, and the courier record is how handles map
-  to couriers. No group or filter is over `shop_courier` itself, so when a courier's
+  to couriers. No figure reads `from shop_courier`, so when a courier's
   handle changes, the warm path sees the write and rebuilds nothing -- and
   every order that resolved through the old handle stays filed under the old
   answer. The origin project shipped exactly this bug. These moves are rare
@@ -346,8 +334,8 @@ Every number a definition needs is a **fact** -- another figure, computed
 from the records that set it -- or is written in the definition, where a
 reader can see it and where moving it forks the version like any other change
 to what the definition says. A band's threshold, a calculation's, a row
-value's, a flag's; the calendar a group cuts its buckets on; the line an age
-filter draws. All of them.
+value's, a flag's; the calendar a figure's days are cut on; the line an age
+condition draws. All of them.
 
 There used to be four lists of dials, split by what turning one cost, and a
 defaults document to complete a tenant's sparse overrides against. The

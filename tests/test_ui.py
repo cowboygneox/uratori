@@ -102,22 +102,21 @@ async def test_the_world_payload_lists_every_declaration_with_its_dependencies(
 
         by_name = {d["name"]: d for d in world["declarations"]}
         assert set(by_name) == {
-            "shop_order.carried_by",
             "shop_order.open",
             "shop_courier.carrying",
             "shop_courier.load_band",
         }
         assert sorted(world["kinds"]) == ["shop_courier", "shop_order"]
 
-        carried_by = by_name["shop_order.carried_by"]
-        assert carried_by["kind"] == "group"
-        assert carried_by["version"] is None, (
-            "a group has no version of its own -- its text is hashed into "
+        kept = by_name["shop_order.open"]
+        assert kept["kind"] == "filter"
+        assert kept["version"] is None, (
+            "a filter has no version of its own -- its text is hashed into "
             "every figure that reads it, and the payload must say so rather "
             "than invent one"
         )
-        assert {"type": "fact", "name": "shop_order"} in carried_by["rests_on"]
-        assert "from courier_id" in carried_by["source"]
+        assert {"type": "fact", "name": "shop_order"} in kept["rests_on"]
+        assert "where status" in kept["source"]
 
         carrying = by_name["shop_courier.carrying"]
         local = compile_source(COURIER_SOURCE, COURIER_WORLD)
@@ -128,14 +127,14 @@ async def test_the_world_payload_lists_every_declaration_with_its_dependencies(
             "hash that drifted from the compiler's would break verification"
         )
         rests = {(d["type"], d["name"]) for d in carrying["rests_on"]}
-        assert ("group", "shop_order.carried_by") in rests
+        assert ("fact", "shop_order") in rests, "what its `group by` reads"
         assert ("filter", "shop_order.open") in rests
         assert ("fact", "shop_courier") in rests, (
             "the scope kind is a dependency too: the subjects, the roster the "
             "backfill writes noughts over, and the labels all come from its "
             "records"
         )
-        assert "count(mine)" in carrying["source"]
+        assert "select count(*)" in carrying["source"]
         assert carrying["doc"], "the prose above the declaration travels with it"
 
         load_band = by_name["shop_courier.load_band"]
@@ -493,25 +492,20 @@ async def test_the_ui_results_route_speaks_the_same_window_spans_as_the_api(
     ceiling's refusal as a 400 -- the UI showing a number, or an error, the
     API would not."""
     windowed = COURIER_SOURCE + """
-group shop_order.delivered_by_day from (courier_id, delivered_at by day)
 
-measure shop_order.riding_seconds = delivered_at - picked_up_at
 
 # Every delivery's ride time, day by day.
-figure shop_courier.ride_times bucketed:
+figure shop_courier.ride_times:
     display "{shop_courier} rides"
-    depends:
-        done = shop_order.delivered_by_day:{shop_courier}
-    calculate:
-        list(shop_order.riding_seconds over done)
+    select list(delivered_at - picked_up_at)
+    from shop_order
+    group by courier_id, day(delivered_at)
 
 # The typical ride, over a window.
 reading shop_courier.typical_ride(range):
     display "{value}"
-    depends:
-        rides = shop_courier.ride_times in range
-    calculate:
-        mean(rides)
+    select mean
+    from shop_courier.ride_times
 """
     world = COURIER_WORLD.to_document()
     world["bucket_settings"] = ["tenant.timezone"]
@@ -542,8 +536,8 @@ async def test_the_world_payload_carries_each_declarations_bucket_rule(
 ) -> None:
     """A window argument is bare integers, so the page cannot say what
     `over 1-6` asked for unless the declaration says what one bucket is.
-    The rule travels for the group that declares it, the figure whose values
-    sit in that sequence, and the reading whose ranges walk it -- and is
+    The rule travels for the figure whose values
+    sit in that sequence and the reading whose ranges walk it -- and is
     absent, not guessed, for a declaration with no sequence at all.
 
     Without this the page would render the same badge-less pane for a
@@ -552,33 +546,27 @@ async def test_the_world_payload_carries_each_declarations_bucket_rule(
     thirty days.
     """
     monthly = COURIER_SOURCE + """
-group shop_order.dropped_by_month from (courier_id, delivered_at by month)
 
-group shop_order.dropped_first_monday from (courier_id, delivered_at by first monday of month)
 
 # Deliveries per courier per calendar month.
-figure shop_courier.monthly_drops bucketed:
+figure shop_courier.monthly_drops:
     display "{shop_courier} deliveries that month"
-    depends:
-        done = shop_order.dropped_by_month:{shop_courier}
-    calculate:
-        count(done)
+    select count(*)
+    from shop_order
+    group by courier_id, month(delivered_at)
 
 # Deliveries per courier on each month's first Monday.
-figure shop_courier.first_monday_drops bucketed:
+figure shop_courier.first_monday_drops:
     display "{shop_courier} deliveries that first Monday"
-    depends:
-        done = shop_order.dropped_first_monday:{shop_courier}
-    calculate:
-        count(done)
+    select count(*)
+    from shop_order
+    group by courier_id, first monday of month(delivered_at)
 
 # The month-by-month picture, read over a range of months.
 reading shop_courier.drops_by_month(range):
     display "{value}"
-    depends:
-        months = shop_courier.monthly_drops in range
-    calculate:
-        sum(months)
+    select sum
+    from shop_courier.monthly_drops
 """
     world = COURIER_WORLD.to_document()
     world["bucket_settings"] = ["tenant.timezone"]
@@ -590,9 +578,6 @@ reading shop_courier.drops_by_month(range):
         payload = (await http.get("/ui/api/world")).json()
         grain = {d["name"]: d["grain"] for d in payload["declarations"]}
 
-        assert grain["shop_order.dropped_by_month"] == "month", (
-            "the group is where the rule is declared and hashed"
-        )
         assert grain["shop_courier.monthly_drops"] == "month", (
             "the figure's values sit one per month, and its pane must say so"
         )
@@ -601,16 +586,10 @@ reading shop_courier.drops_by_month(range):
             "months here -- so the reading's own pane must carry it too, "
             "rather than sending the reader to the figure to find out"
         )
-        assert grain["shop_order.dropped_first_monday"] == "first monday of month", (
+        assert grain["shop_courier.first_monday_drops"] == "first monday of month", (
             "a selective rule travels as its own canonical text, not reduced "
             "to the day its sparse buckets are labelled with -- `over 1-6` "
             "over it is six first-Mondays, not six days"
-        )
-        assert grain["shop_courier.first_monday_drops"] == "first monday of month"
-
-        assert grain["shop_order.carried_by"] is None, (
-            "a group filing by courier files by no calendar, and an invented "
-            "grain here would badge a roster as a sequence"
         )
         assert grain["shop_courier.load_band"] is None, (
             "a figure with one value per subject has no sequence to walk"
@@ -709,51 +688,38 @@ async def test_the_ui_serves_its_page_with_the_frame_ancestors_it_was_given(
 # do this -- it holds two groupings and two figures, and a payload whose
 # contract is "every declaration of every kind" needs a corpus that has them.
 FULL_SOURCE = """
-group code_change.merged_by_day from (author_account_id through team_person.accounts.account_id, merged_at by day in team_person.timezone)
-group code_review_request.asked_of from reviewer_account_id through team_person.accounts.account_id
 filter code_review_request.pending where pending == true
 filter code_change.stale where updated_at older than 3 days
 
-measure code_change.open_seconds = merged_at - created_at
-measure code_review_request.waiting_seconds = now - requested_at
 
 # Every merge's duration.
-figure team_person.time_to_merge bucketed:
+figure team_person.time_to_merge:
     display "{team_person} time to merge"
-    depends:
-        merged = code_change.merged_by_day:{team_person}
-    calculate:
-        list(code_change.open_seconds over merged)
+    select list(merged_at - created_at)
+    from code_change
+    group by author_account_id through team_person.accounts.account_id, day(merged_at) in team_person.timezone
 
 # The typical merge, over a window.
 reading team_person.lead_time(range):
     display "{value}"
-    depends:
-        m = team_person.time_to_merge in range
-    calculate:
-        mean(m)
+    select mean
+    from team_person.time_to_merge
 
 # What is waiting right now.
 reading team_person.queue():
     display "{value}"
-    depends:
-        w = code_review_request.waiting_seconds over (code_review_request.asked_of:{team_person} & code_review_request.pending)
-    calculate:
-        count(w)
+    select count(*), worst(now - requested_at)
+    from code_review_request
+    where pending
+    group by reviewer_account_id through team_person.accounts.account_id
 
-# Issues by person and day, cut on that person's own calendar and reached
-# by a plain key -- so the calendar is the *only* edge to the record that
-# decides the labels. With a `through` hop the two edges land on the same
-# kind and the zone one proves nothing.
-group work_issue.done_by_day from (assignee_account_id, completed_at by day in team_person.timezone)
 
 # Issues finished that day.
-figure team_person.done_that_day bucketed:
+figure team_person.done_that_day:
     display "{team_person} finished that day"
-    depends:
-        done = work_issue.done_by_day:{team_person}
-    calculate:
-        count(done)
+    select count(*)
+    from work_issue
+    group by assignee_account_id, day(completed_at) in team_person.timezone
 
 # One row per issue.
 projection work_issue.card:
@@ -779,13 +745,8 @@ async def test_every_declaration_kind_travels_with_its_own_edges(pg_dsn: str) ->
         by_name = {d["name"]: d for d in world["declarations"]}
         kinds = {d["name"]: d["kind"] for d in world["declarations"]}
         assert kinds == {
-            "code_change.merged_by_day": "group",
-            "work_issue.done_by_day": "group",
-            "code_review_request.asked_of": "group",
             "code_review_request.pending": "filter",
             "code_change.stale": "filter",
-            "code_change.open_seconds": "measure",
-            "code_review_request.waiting_seconds": "measure",
             "team_person.time_to_merge": "figure",
             "team_person.done_that_day": "figure",
             "team_person.lead_time": "reading",
@@ -797,27 +758,16 @@ async def test_every_declaration_kind_travels_with_its_own_edges(pg_dsn: str) ->
         def rests(name: str) -> set[tuple[str, str]]:
             return {(d["type"], d["name"]) for d in by_name[name]["rests_on"]}
 
-        # A composite group: its own kind, and the kind it hops through --
-        # which is also where the calendar deciding which day a bucket is
-        # lives, now that a calendar is a field on the subject's record.
-        assert rests("code_change.merged_by_day") == {
-            ("fact", "code_change"),
-            ("fact", "team_person"),
-        }
         # An age filter against a written threshold reads nothing but its
         # own kind's records; one reading a threshold off an owner would
         # carry that owner's kind as an edge.
         assert rests("code_change.stale") == {("fact", "code_change")}
-        # A group fanned out by a plain key: the calendar is the only thing
-        # naming the other kind, so this is where the zone edge does work the
-        # identity hop is not already doing.
-        assert rests("work_issue.done_by_day") == {
+        # A figure with no filter of its own: the subject, the records its
+        # `group by` files, and the kind that says whose day a day is.
+        assert rests("team_person.done_that_day") == {
             ("fact", "work_issue"),
             ("fact", "team_person"),
         }
-        # A measure rests on the records it measures, and nothing else.
-        assert rests("code_change.open_seconds") == {("fact", "code_change")}
-        assert by_name["code_change.open_seconds"]["version"] is None
 
         # A windowed reading: its scope kind, and the figure whose days it
         # summarises.
@@ -825,12 +775,13 @@ async def test_every_declaration_kind_travels_with_its_own_edges(pg_dsn: str) ->
         assert ("fact", "team_person") in rests("team_person.lead_time")
         assert by_name["team_person.lead_time"]["mode"] == "window"
 
-        # A live reading: the measure it reads, and the group and filter
-        # that scope it -- each edge typed by its own declaration keyword.
-        live = rests("team_person.queue")
-        assert ("measure", "code_review_request.waiting_seconds") in live
-        assert ("group", "code_review_request.asked_of") in live
-        assert ("filter", "code_review_request.pending") in live
+        # A live reading: the records it counts, whoever they are asked of, and
+        # the filter it names.
+        assert rests("team_person.queue") == {
+            ("fact", "team_person"),
+            ("fact", "code_review_request"),
+            ("filter", "code_review_request.pending"),
+        }
         assert by_name["team_person.queue"]["mode"] == "live"
 
         # A projection rests on the kind whose records are its rows; its
@@ -884,7 +835,7 @@ async def test_moved_by_is_the_closure_to_leaves(pg_dsn: str) -> None:
             ("fact", "shop_order"),
             ("fact", "shop_courier"),
         }
-        assert moved("shop_order.carried_by") == {("fact", "shop_order")}
+        assert moved("shop_order.open") == {("fact", "shop_order")}
 
         for declaration in world["declarations"]:
             assert all(
@@ -969,7 +920,6 @@ async def test_a_filter_shows_the_records_it_matches(pg_dsn: str) -> None:
         await _feed_couriers(http)
 
         held = (await http.get("/ui/api/tenants/t1/membership/shop_order.open")).json()
-        assert held["kind"] == "filter"
         assert held["fact_kind"] == "shop_order"
         assert held["state"]["ok"] is True
         assert held["members"] == 2, "the delivered order must not be in"
@@ -980,7 +930,7 @@ async def test_a_filter_shows_the_records_it_matches(pg_dsn: str) -> None:
 
         page = (
             await http.get(
-                "/ui/api/tenants/t1/membership/shop_order.open/members?bucket="
+                "/ui/api/tenants/t1/membership/shop_order.open/members"
             )
         ).json()
         assert {(r["key"], r["name"]) for r in page["records"]} == {
@@ -992,7 +942,7 @@ async def test_a_filter_shows_the_records_it_matches(pg_dsn: str) -> None:
 
         first = (
             await http.get(
-                "/ui/api/tenants/t1/membership/shop_order.open/members?bucket=&limit=1"
+                "/ui/api/tenants/t1/membership/shop_order.open/members?limit=1"
             )
         ).json()
         assert len(first["records"]) == 1
@@ -1002,213 +952,11 @@ async def test_a_filter_shows_the_records_it_matches(pg_dsn: str) -> None:
         rest = (
             await http.get(
                 "/ui/api/tenants/t1/membership/shop_order.open/members"
-                f"?bucket=&limit=1&after={first['records'][0]['key']}"
+                f"?limit=1&after={first['records'][0]['key']}"
             )
         ).json()
         assert len(rest["records"]) == 1
         assert rest["records"][0]["key"] != first["records"][0]["key"]
-
-
-async def test_a_group_shows_its_buckets_with_counts(pg_dsn: str) -> None:
-    async with serve(pg_dsn) as http:
-        await _teach(http)
-        await _feed_couriers(http)
-        await http.post(
-            "/tenants/t1/facts",
-            json={
-                "writes": {
-                    "shop_order": {
-                        "o3": {"ref": "B-0", "courier_id": "c2", "status": "riding"}
-                    }
-                }
-            },
-        )
-
-        held = (
-            await http.get("/ui/api/tenants/t1/membership/shop_order.carried_by")
-        ).json()
-        assert held["kind"] == "group"
-        assert held["state"]["ok"] is True
-        assert {(b["bucket"], b["members"]) for b in held["buckets"]} == {
-            ("c1", 3),
-            ("c2", 1),
-        }
-        assert held["members"] == 4
-        assert held["buckets_total"] == 2
-
-        c1 = (
-            await http.get(
-                "/ui/api/tenants/t1/membership/shop_order.carried_by/members?bucket=c1"
-            )
-        ).json()
-        assert {r["key"] for r in c1["records"]} == {"o0", "o1", "o2"}
-
-        held_by_bucket = {b["bucket"]: b for b in held["buckets"]}
-        # `shop_order.carried_by` is a bare `from courier_id`: nothing in the
-        # grouping's own spec says whose id that is. `shop_courier.carrying`
-        # is the only thing that does, by scoping itself over this index --
-        # so its scope is where the label and the kind must come from.
-        assert held_by_bucket["c1"]["subject_kind"] == "shop_courier"
-        assert held_by_bucket["c1"]["subject"] == "c1"
-        assert held_by_bucket["c1"]["coordinate"] is None
-        assert held_by_bucket["c1"]["label"] == "Aki", (
-            "the schema's shop_courier name field (name), read off the live "
-            "record, not composed by a client"
-        )
-        # c2 has orders but no shop_courier record was ever fed for it: the
-        # kind is still known (the figure's scope says so), and the label is
-        # None rather than a guessed name for a record that is not there.
-        assert held_by_bucket["c2"]["subject_kind"] == "shop_courier"
-        assert held_by_bucket["c2"]["label"] is None
-
-        # The members page for a bucket carries the same four fields, so a
-        # worksheet linking straight to `?bucket=c1` names it without the
-        # ledger row being on screen.
-        assert c1["subject_kind"] == "shop_courier"
-        assert c1["subject"] == "c1"
-        assert c1["coordinate"] is None
-        assert c1["label"] == "Aki"
-
-
-async def test_a_through_hop_labels_buckets_with_the_target_kind(pg_dsn: str) -> None:
-    """`from reviewer_account_id through team_person.accounts.account_id` --
-    the grouping's own spec names the target kind directly, so a bucket's
-    subject_kind and label come off the through hop with no figure needed to
-    say whose ids they are."""
-    from .world import WORLD
-
-    async with serve(pg_dsn) as http:
-        assert (await http.put("/schema", json=WORLD.to_document())).status_code == 200
-        assert (
-            await http.put("/definitions", json={"source": FULL_SOURCE})
-        ).status_code == 200
-        pushed = await http.post(
-            "/tenants/t1/facts",
-            json={
-                "writes": {
-                    "team_person": {
-                        "p1": {"display_name": "Aki", "accounts": [{"account_id": "acc1"}]}
-                    },
-                    "code_review_request": {
-                        "r1": {
-                            "title": "Review the thing",
-                            "reviewer_account_id": "acc1",
-                            "pending": True,
-                            "requested_at": "2026-01-01T00:00:00Z",
-                        }
-                    },
-                }
-            },
-        )
-        assert pushed.status_code == 200, pushed.text
-
-        held = (
-            await http.get("/ui/api/tenants/t1/membership/code_review_request.asked_of")
-        ).json()
-        assert held["state"]["ok"] is True
-        by_bucket = {b["bucket"]: b for b in held["buckets"]}
-        # The through hop resolves to the owner's own id (p1), not the raw
-        # account id it was matched on -- the bucket key already names the
-        # team_person record, and the label comes off that record directly.
-        assert by_bucket["p1"]["subject_kind"] == "team_person"
-        assert by_bucket["p1"]["subject"] == "p1"
-        assert by_bucket["p1"]["coordinate"] is None
-        assert by_bucket["p1"]["label"] == "Aki"
-
-
-async def test_a_bare_grouping_read_by_two_scopes_names_nobody(pg_dsn: str) -> None:
-    """`from courier_id` declares no kind, and nothing refuses a second figure
-    of another scope over the same grouping. Two scopes are two claims about
-    whose ids the buckets are; the page prints the key rather than the first
-    figure's answer, because declaration order is not evidence."""
-    two_scopes = COURIER_SOURCE + """
-# The same buckets, claimed by another kind.
-figure shop_order.siblings:
-    display "{shop_order} siblings"
-    depends:
-        mine = shop_order.carried_by:{shop_order}
-    calculate:
-        count(mine)
-"""
-    async with serve(pg_dsn) as http:
-        assert (await http.put("/schema", json=COURIER_WORLD.to_document())).status_code == 200
-        put = await http.put("/definitions", json={"source": two_scopes})
-        assert put.status_code == 200, put.text
-        await _feed_couriers(http)
-        held = (
-            await http.get("/ui/api/tenants/t1/membership/shop_order.carried_by")
-        ).json()
-        assert held["state"]["ok"] is True
-        by_bucket = {b["bucket"]: b for b in held["buckets"]}
-        assert by_bucket["c1"]["subject_kind"] is None
-        assert by_bucket["c1"]["label"] is None
-        assert by_bucket["c1"]["subject"] == "c1"
-
-
-async def test_a_composite_grouping_splits_subject_from_coordinate(pg_dsn: str) -> None:
-    """`from (author_account_id through team_person.accounts.account_id,
-    merged_at by day)` -- a composite key's subject is the through-resolved
-    part, and its coordinate is everything past the separator, kept apart on
-    the wire rather than left for the client to split a raw key on `@`."""
-    from .world import WORLD
-
-    async with serve(pg_dsn) as http:
-        assert (await http.put("/schema", json=WORLD.to_document())).status_code == 200
-        assert (
-            await http.put("/definitions", json={"source": FULL_SOURCE})
-        ).status_code == 200
-        pushed = await http.post(
-            "/tenants/t1/facts",
-            json={
-                "writes": {
-                    "team_person": {
-                        "p1": {
-                            "display_name": "Aki",
-                            "accounts": [{"account_id": "acc1"}],
-                            "timezone": "UTC",
-                        }
-                    },
-                    "code_change": {
-                        "mr1": {
-                            "title": "Fix the thing",
-                            "author_account_id": "acc1",
-                            "created_at": "2026-01-01T00:00:00Z",
-                            "merged_at": "2026-01-01T02:00:00Z",
-                            "updated_at": "2026-01-01T02:00:00Z",
-                        }
-                    },
-                }
-            },
-        )
-        assert pushed.status_code == 200, pushed.text
-
-        held = (
-            await http.get("/ui/api/tenants/t1/membership/code_change.merged_by_day")
-        ).json()
-        assert held["state"]["ok"] is True
-        assert len(held["buckets"]) == 1
-        bucket = held["buckets"][0]
-        # The through hop resolves to the owner's own id (p1), same as the
-        # pure-through case above; the coordinate rides along past the
-        # separator untouched.
-        assert bucket["bucket"] == "p1@2026-01-01"
-        assert bucket["subject"] == "p1"
-        assert bucket["coordinate"] == "2026-01-01"
-        assert bucket["subject_kind"] == "team_person"
-        assert bucket["label"] == "Aki"
-
-        # The members page for this bucket carries the same split, reachable
-        # even though the ledger above is not paged past it.
-        members = (
-            await http.get(
-                "/ui/api/tenants/t1/membership/code_change.merged_by_day/members"
-                f"?bucket={bucket['bucket']}"
-            )
-        ).json()
-        assert members["subject"] == "p1"
-        assert members["coordinate"] == "2026-01-01"
-        assert members["subject_kind"] == "team_person"
-        assert members["label"] == "Aki"
 
 
 async def test_a_grouping_over_an_uncollected_kind_states_the_absence_itself(
@@ -1253,7 +1001,7 @@ async def test_membership_before_any_run_is_an_absence_not_a_zero(
         ).json()
         assert never["state"]["ok"] is False
         assert never["state"]["because"] == "never-computed"
-        assert never["members"] == 0 and never["buckets"] == [], (
+        assert never["members"] == 0, (
             "counts under a not-ok state must not carry numbers a reader "
             "could mistake for an answer"
         )
@@ -1291,80 +1039,13 @@ async def test_membership_of_a_non_grouping_is_a_404_with_a_forwarding_address(
 # ------------------------------------------------------------- measured --
 
 
-async def test_a_measure_shows_each_records_measurement(pg_dsn: str) -> None:
-    """Clicking a measure must answer "what does this read off my records?"
-    record by record, rendered by the server -- and a record the measure has
-    nothing for shows an absence, never a nought."""
-    from .world import WORLD
-
-    async with serve(pg_dsn) as http:
-        assert (await http.put("/schema", json=WORLD.to_document())).status_code == 200
-        assert (
-            await http.put("/definitions", json={"source": FULL_SOURCE})
-        ).status_code == 200
-        pushed = await http.post(
-            "/tenants/t1/facts",
-            json={
-                "writes": {
-                    "code_change": {
-                        "mr1": {
-                            "title": "Fix the thing",
-                            "created_at": "2026-01-01T00:00:00Z",
-                            "merged_at": "2026-01-01T02:00:00Z",
-                            "author_account_id": "acc1",
-                            "updated_at": "2026-01-01T02:00:00Z",
-                        },
-                        "mr2": {
-                            "title": "Still open",
-                            "created_at": "2026-01-01T00:00:00Z",
-                            "author_account_id": "acc1",
-                            "updated_at": "2026-01-01T00:00:00Z",
-                        },
-                    }
-                }
-            },
-        )
-        assert pushed.status_code == 200, pushed.text
-
-        page = (
-            await http.get("/ui/api/tenants/t1/measured/code_change.open_seconds")
-        ).json()
-        assert page["fact_kind"] == "code_change"
-        by_key = {r["key"]: r for r in page["records"]}
-        assert by_key["mr1"]["display"] == "2.0h", (
-            "the measurement arrives rendered -- a raw 7200 would invite the "
-            "browser to divide"
-        )
-        assert by_key["mr1"]["name"] == "Fix the thing"
-        assert by_key["mr2"]["display"] is None, (
-            "an unmerged change has no open-duration; a rendered '0s' here "
-            "would be a fabricated measurement"
-        )
-        assert page["total"] == 2
-
-        clock = (
-            await http.get(
-                "/ui/api/tenants/t1/measured/code_review_request.waiting_seconds"
-            )
-        ).json()
-        assert clock["records"] == [] and clock["total"] == 0, (
-            "a clock measure over an empty kind lists nothing, but must not 500 "
-            "on the missing instant"
-        )
-
-        not_a_measure = await http.get(
-            "/ui/api/tenants/t1/measured/team_person.time_to_merge"
-        )
-        assert not_a_measure.status_code == 404
-
-
 # ------------------------------------------------------------ the record --
 
 
 async def test_a_record_page_states_its_classification(pg_dsn: str) -> None:
     """The leaf of every trace: one record, everything stored about it, and
-    where every grouping over its kind filed it -- including the ones that
-    did NOT take it, because "not a member" is a finding a verification
+    which filters over its kind kept it -- including the ones that
+    did NOT, because "not a member" is a finding a verification
     surface must state rather than leave to inference."""
     async with serve(pg_dsn) as http:
         await _teach(http)
@@ -1374,19 +1055,15 @@ async def test_a_record_page_states_its_classification(pg_dsn: str) -> None:
         assert riding["kind"] == "shop_order" and riding["key"] == "o0"
         assert riding["name"] == "A-0"
         assert riding["value"]["status"] == "riding"
-        filed = {f["index"]: f for f in riding["filed"]}
+        filed = {f["filter"]: f for f in riding["filed"]}
         assert filed["shop_order.open"]["member"] is True
-        assert filed["shop_order.carried_by"]["member"] is True
-        assert filed["shop_order.carried_by"]["buckets"] == ["c1"]
         assert riding["filed_state"]["ok"] is True
 
         delivered = (await http.get("/ui/api/tenants/t1/facts/shop_order/o2")).json()
-        filed = {f["index"]: f for f in delivered["filed"]}
+        filed = {f["filter"]: f for f in delivered["filed"]}
         assert filed["shop_order.open"]["member"] is False, (
             "the filter that rejected this record must say so"
         )
-        assert filed["shop_order.open"]["buckets"] == []
-        assert filed["shop_order.carried_by"]["member"] is True
 
         courier = (await http.get("/ui/api/tenants/t1/facts/shop_courier/c1")).json()
         assert courier["filed"] == [], (
@@ -1429,7 +1106,7 @@ async def test_a_record_page_carries_its_measurements(pg_dsn: str) -> None:
             "does: the browser must not guess which field is the link"
         )
         measured = {m["measure"]: m["display"] for m in record["measured"]}
-        assert measured == {"code_change.open_seconds": "2.0h"}, (
+        assert measured == {"merged_at - created_at": "2.0h"}, (
             "every measure over this record's kind reports, and only those -- "
             "a review-request measure has nothing to say about a change"
         )
@@ -1448,10 +1125,7 @@ async def test_the_drill_reads_the_taught_schema_not_the_stored_one(
         assert (await http.put("/schema", json=TAUGHT.to_document())).status_code == 200
         put = await http.put(
             "/definitions",
-            json={
-                "source": SOURCE
-                + "\nmeasure shop_order.wait_seconds = delivered_at - placed_at\n"
-            },
+            json={"source": SOURCE},
         )
         assert put.status_code == 200, put.text
         pushed = await http.post(
@@ -1478,16 +1152,10 @@ async def test_the_drill_reads_the_taught_schema_not_the_stored_one(
 
         members = (
             await http.get(
-                "/ui/api/tenants/t1/membership/shop_order.open/members?bucket="
+                "/ui/api/tenants/t1/membership/shop_order.open/members"
             )
         ).json()
         assert [r["name"] for r in members["records"]] == ["A-0"]
-
-        # The measured page reads the same taught completion.
-        measured = (
-            await http.get("/ui/api/tenants/t1/measured/shop_order.wait_seconds")
-        ).json()
-        assert [r["name"] for r in measured["records"]] == ["A-0"]
 
         # A fact declaration IS a leaf: its impact answer is deliberately
         # empty, and the page words that differently rather than printing
@@ -1542,7 +1210,7 @@ async def test_keyed_as_membership_resolves_in_the_id_space(pg_dsn: str) -> None
 
         page = (
             await http.get(
-                "/ui/api/tenants/t1/membership/shop_review.signed_off/members?bucket="
+                "/ui/api/tenants/t1/membership/shop_review.signed_off/members"
             )
         ).json()
         rows = {r["key"]: r for r in page["records"]}
@@ -1555,7 +1223,7 @@ async def test_keyed_as_membership_resolves_in_the_id_space(pg_dsn: str) -> None
         assert page["total"] == 2, "the ghost stays counted as well as listed"
 
         order = (await http.get("/ui/api/tenants/t1/facts/shop_order/o0")).json()
-        filed = {f["index"]: f for f in order["filed"]}
+        filed = {f["filter"]: f for f in order["filed"]}
         assert filed["shop_review.signed_off"]["member"] is True, (
             "the id-space record is what the membership is keyed by"
         )
@@ -1577,7 +1245,7 @@ async def test_member_pages_and_the_record_page_refuse_a_stale_filing(
     async with serve(pg_dsn) as http:
         await _teach(http)
         never = await http.get(
-            "/ui/api/tenants/nobody/membership/shop_order.open/members?bucket="
+            "/ui/api/tenants/nobody/membership/shop_order.open/members"
         )
         assert never.status_code == 409
         assert "bucketed" in never.json()["detail"]
@@ -1589,7 +1257,7 @@ async def test_member_pages_and_the_record_page_refuse_a_stale_filing(
         ).status_code == 200
 
         stale = await http.get(
-            "/ui/api/tenants/t1/membership/shop_order.open/members?bucket="
+            "/ui/api/tenants/t1/membership/shop_order.open/members"
         )
         assert stale.status_code == 409
         assert "moved" in stale.json()["detail"]
@@ -1601,143 +1269,6 @@ async def test_member_pages_and_the_record_page_refuse_a_stale_filing(
             "a classification served beside a not-ok state would be read "
             "instead of it"
         )
-
-
-async def test_a_clock_measure_renders_and_shares_one_instant(pg_dsn: str) -> None:
-    """`now - x` must actually render (the earlier empty-kind assertion never
-    reached measure_of), and two identical records must render identically --
-    the cheap purchase on the one-instant-per-page claim."""
-    from datetime import UTC, datetime, timedelta
-
-    from .world import WORLD
-
-    async with serve(pg_dsn) as http:
-        assert (await http.put("/schema", json=WORLD.to_document())).status_code == 200
-        assert (
-            await http.put("/definitions", json={"source": FULL_SOURCE})
-        ).status_code == 200
-        asked = (datetime.now(UTC) - timedelta(hours=2)).isoformat()
-        await http.post(
-            "/tenants/t1/facts",
-            json={
-                "writes": {
-                    "code_review_request": {
-                        "r1": {"title": "first", "requested_at": asked},
-                        "r2": {"title": "second", "requested_at": asked},
-                    }
-                }
-            },
-        )
-        page = (
-            await http.get(
-                "/ui/api/tenants/t1/measured/code_review_request.waiting_seconds"
-            )
-        ).json()
-        displays = [r["display"] for r in page["records"]]
-        assert displays == ["2.0h", "2.0h"], (
-            "a clock measurement must render, and identically for identical "
-            "records -- a per-record clock would let the two waits disagree"
-        )
-
-
-async def test_measured_pages_honestly(pg_dsn: str) -> None:
-    from .world import WORLD
-
-    async with serve(pg_dsn) as http:
-        assert (await http.put("/schema", json=WORLD.to_document())).status_code == 200
-        assert (
-            await http.put("/definitions", json={"source": FULL_SOURCE})
-        ).status_code == 200
-        await http.post(
-            "/tenants/t1/facts",
-            json={
-                "writes": {
-                    "code_change": {
-                        f"mr{i}": {
-                            "title": f"change {i}",
-                            "created_at": "2026-01-01T00:00:00Z",
-                            "merged_at": "2026-01-01T01:00:00Z",
-                            "author_account_id": "acc1",
-                            "updated_at": "2026-01-01T01:00:00Z",
-                        }
-                        for i in range(3)
-                    }
-                }
-            },
-        )
-        first = (
-            await http.get("/ui/api/tenants/t1/measured/code_change.open_seconds?limit=2")
-        ).json()
-        assert len(first["records"]) == 2
-        assert first["more"] is True
-        assert first["total"] == 3, "a page must never shrink the population it reports"
-
-        rest = (
-            await http.get(
-                "/ui/api/tenants/t1/measured/code_change.open_seconds"
-                f"?limit=2&after={first['records'][-1]['key']}"
-            )
-        ).json()
-        assert [r["key"] for r in rest["records"]] == ["mr2"]
-        assert rest["more"] is False and rest["total"] == 3
-
-        found = (
-            await http.get("/ui/api/tenants/t1/measured/code_change.open_seconds?q=change 1")
-        ).json()
-        assert [r["key"] for r in found["records"]] == ["mr1"]
-        assert found["total"] == 1, "a search's total is the number of hits"
-
-
-async def test_a_fanned_out_member_counts_once_and_buckets_page(pg_dsn: str) -> None:
-    """One record in two buckets is one member (the distinct count is the
-    claim), and the bucket list pages like everything else -- a group can
-    hold thousands of buckets, and a capped list with no way forward makes
-    most of them unreachable."""
-    async with serve(pg_dsn) as http:
-        await _teach(http)
-        put = await http.put(
-            "/definitions",
-            json={"source": COURIER_SOURCE + "\ngroup shop_order.by_tag from tags\n"},
-        )
-        assert put.status_code == 200, put.text
-        await http.post(
-            "/tenants/t1/facts",
-            json={
-                "writes": {
-                    "shop_order": {
-                        "o0": {
-                            "ref": "A-0",
-                            "courier_id": "c1",
-                            "status": "riding",
-                            "tags": ["blue", "red"],
-                        }
-                    }
-                }
-            },
-        )
-        held = (
-            await http.get("/ui/api/tenants/t1/membership/shop_order.by_tag")
-        ).json()
-        assert held["members"] == 1, "two buckets, one record: distinct, not doubled"
-        assert held["buckets_total"] == 2
-
-        first = (
-            await http.get(
-                "/ui/api/tenants/t1/membership/shop_order.by_tag?buckets_limit=1"
-            )
-        ).json()
-        assert [b["bucket"] for b in first["buckets"]] == ["blue"]
-        assert first["buckets_more"] is True
-        assert first["buckets_total"] == 2, "the cap must not shrink the total"
-
-        rest = (
-            await http.get(
-                "/ui/api/tenants/t1/membership/shop_order.by_tag"
-                "?buckets_limit=1&buckets_after=blue"
-            )
-        ).json()
-        assert [b["bucket"] for b in rest["buckets"]] == ["red"]
-        assert rest["buckets_more"] is False
 
 
 async def test_an_effort_renders_in_hours_and_needs_no_dial(
@@ -1760,14 +1291,22 @@ async def test_an_effort_renders_in_hours_and_needs_no_dial(
             "/definitions",
             json={
                 "source": COURIER_SOURCE
-                + "\nmeasure shop_order.spent = work_seconds in effort\n"
+                + """
+# Time spent on this courier's orders.
+figure shop_courier.spent:
+    display "{value}"
+    unit effort
+    select sum(work_seconds)
+    from shop_order
+    group by courier_id
+"""
             },
         )
         assert put.status_code == 200, put.text
         world = (await http.get("/ui/api/world")).json()
-        spent = next(d for d in world["declarations"] if d["name"] == "shop_order.spent")
+        spent = next(d for d in world["declarations"] if d["name"] == "shop_courier.spent")
         assert all(d["type"] != "setting" for d in spent["moved_by"]), (
-            "an effort measure still names a dial, so its text can still move "
+            "an effort still names a dial, so its text can still move "
             "from a settings form"
         )
 
@@ -1775,6 +1314,7 @@ async def test_an_effort_renders_in_hours_and_needs_no_dial(
             "/tenants/t1/facts",
             json={
                 "writes": {
+                    "shop_courier": {"c1": {"name": "Aki"}},
                     "shop_order": {
                         "o0": {
                             "ref": "A-0",
@@ -1786,8 +1326,8 @@ async def test_an_effort_renders_in_hours_and_needs_no_dial(
                 }
             },
         )
-        page = (await http.get("/ui/api/tenants/t1/measured/shop_order.spent")).json()
-        assert page["records"][0]["display"] == "8.0h", "28,800s of working time"
+        page = (await http.get("/ui/api/tenants/t1/results/shop_courier.spent")).json()
+        assert page["subjects"][0]["display"] == "8.0h", "28,800s of working time"
 
         # And there is nowhere left to move it from. This used to PUT a dial
         # and re-read the page, on a route deleted with the dials -- so the
@@ -1867,16 +1407,6 @@ async def test_membership_states_its_dial_caveat(pg_dsn: str) -> None:
         )
         plain = (await http.get("/ui/api/tenants/t1/membership/shop_order.open")).json()
         assert plain["note"] is None
-
-
-async def test_measured_of_a_grouping_forwards_to_membership(pg_dsn: str) -> None:
-    async with serve(pg_dsn) as http:
-        await _teach(http)
-        refused = await http.get("/ui/api/tenants/t1/measured/shop_order.open")
-        assert refused.status_code == 404
-        assert "membership" in refused.json()["detail"], (
-            "'no' with no forwarding address dead-ends the reader"
-        )
 
 
 async def test_a_key_with_a_slash_reaches_its_record_page(pg_dsn: str) -> None:
@@ -2076,21 +1606,20 @@ def test_uratori_ui_env_spellings(
 
 
 EDITED_SOURCE = '''
-group shop_order.carried_by from courier_id
 filter shop_order.open where status != "done"
 
 # How many orders this courier is carrying right now.
 figure shop_courier.carrying:
     display "{value} orders in hand"
-    depends:
-        mine = shop_order.carried_by:{shop_courier} & shop_order.open
-    calculate:
-        count(mine)
+    select count(*)
+    from shop_order
+    where open
+    group by courier_id
 
 # Whether this courier is carrying anything at all.
 figure shop_courier.idle:
     display "{value}"
-    calculate:
+    select
         when shop_courier.carrying == 0 then "idle"
         otherwise "busy"
 '''
@@ -2142,7 +1671,6 @@ async def test_the_editor_serves_the_source_the_deployment_holds(
         )
         assert page["kinds"] == {"shop_courier": [], "shop_order": []}
         assert {d["name"]: d["kind"] for d in page["declarations"]} == {
-            "shop_order.carried_by": "group",
             "shop_order.open": "filter",
             "shop_courier.carrying": "figure",
             "shop_courier.load_band": "figure",
@@ -2186,7 +1714,7 @@ async def test_check_reports_a_syntax_refusal_with_line_and_column(
         # just refused would take the deployment unready.
         assert (await http.get("/ui/api/source")).json()["source"] == COURIER_SOURCE
         world = (await http.get("/ui/api/world")).json()
-        assert len(world["declarations"]) == 4 and world["refusal"] is None
+        assert len(world["declarations"]) == 3 and world["refusal"] is None
 
 
 async def test_check_reports_a_checker_refusal_by_line_alone(pg_dsn: str) -> None:
@@ -2196,18 +1724,18 @@ async def test_check_reports_a_checker_refusal_by_line_alone(pg_dsn: str) -> Non
         await _teach(http)
 
         bad = (
-            "# Sums a set nobody declared.\n"
+            "# Keeps what a filter nobody declared keeps.\n"
             "figure shop_courier.x:\n"
             '    display "x"\n'
-            "    depends:\n"
-            "        mine = shop_order.nowhere:{shop_courier}\n"
-            "    calculate:\n"
-            "        count(mine)\n"
+            "    select count(*)\n"
+            "    from shop_order\n"
+            "    where nowhere\n"
+            "    group by courier_id\n"
         )
         out = (await http.post("/ui/api/check", json={"source": bad})).json()
         assert out["ok"] is False
         assert out["refusal"]["column"] is None
-        assert out["refusal"]["line"] == 5
+        assert out["refusal"]["line"] == 6
         assert "nowhere" in out["refusal"]["message"]
 
 
@@ -2224,7 +1752,6 @@ async def test_check_classifies_what_a_save_would_change(pg_dsn: str) -> None:
         assert out["ok"] is True and out["refusal"] is None
         changes = {d["name"]: (d["kind"], d["change"]) for d in out["declarations"]}
         assert changes == {
-            "shop_order.carried_by": ("group", "unchanged"),
             "shop_order.open": ("filter", "changed"),
             "shop_courier.carrying": ("figure", "changed"),
             "shop_courier.idle": ("figure", "new"),
@@ -2315,13 +1842,13 @@ async def test_a_save_that_does_not_compile_changes_nothing(pg_dsn: str) -> None
         # column, same as through check -- the editor renders both doors'
         # refusals with one code path.
         unresolved = (
-            "# Sums a set nobody declared.\n"
+            "# Keeps what a filter nobody declared keeps.\n"
             "figure shop_courier.x:\n"
             '    display "x"\n'
-            "    depends:\n"
-            "        mine = shop_order.nowhere:{shop_courier}\n"
-            "    calculate:\n"
-            "        count(mine)\n"
+            "    select count(*)\n"
+            "    from shop_order\n"
+            "    where nowhere\n"
+            "    group by courier_id\n"
         )
         refused = await http.put(
             "/ui/api/source",
@@ -2329,7 +1856,7 @@ async def test_a_save_that_does_not_compile_changes_nothing(pg_dsn: str) -> None
         )
         assert refused.status_code == 422
         detail = refused.json()["detail"]
-        assert detail["line"] == 5 and detail["column"] is None
+        assert detail["line"] == 6 and detail["column"] is None
 
 
 async def test_two_editors_cannot_silently_overwrite_each_other(
@@ -3027,7 +2554,8 @@ async def test_membership_honours_the_upgrade_window(pg_dsn: str) -> None:
 BOARD_SOURCE = COURIER_SOURCE + """
 # The open orders, listed.
 projection shop_order.board:
-    from shop_order.open
+    from shop_order
+    where open
 
     field:
         key = ref as text
@@ -3122,48 +2650,38 @@ ABOUT_WORLD = dataclasses.replace(
 own so the shared COURIER_WORLD keeps meaning what every other test says."""
 
 ABOUT_SOURCE = COURIER_SOURCE + """
-# One row per courier-day, so a courier's record page carries day rows whose
-# `dimension` is the day -- the shape the NFL demo's by-day figures have.
-group shop_order.by_courier_day from (courier_id, placed by day)
 
 # How many orders this courier took on, day by day.
-figure shop_courier.daily bucketed:
+figure shop_courier.daily:
     display "{value} orders"
-    depends:
-        slice = shop_order.by_courier_day:{shop_courier}
-    calculate:
-        count(slice)
+    select count(*)
+    from shop_order
+    group by courier_id, day(placed)
 
 # The open orders, listed: the page a record's row appears on.
 projection shop_order.board:
-    from shop_order.open
+    from shop_order
+    where open
 
     field:
         key = ref as text
 
-# Which couriers look alive at all.
-filter shop_courier.active where name is set
-
-# A courier's traffic weighted by the roster size -- deliberately reads TWO
-# id spaces (orders and couriers), so its citations span kinds and its
-# `_cited_kind` is None. The about page must still list it on both kinds'
-# records: it counted them.
-figure shop_courier.weighted:
+# Orders this courier lent a hand with. An order names as many helpers as it
+# had, so one order can be counted for any number of couriers.
+figure shop_courier.helped:
     display "{value}"
-    unit count
-    depends:
-        mine = shop_order.carried_by:{shop_courier} & shop_order.open
-        roster = shop_courier.active
-    calculate:
-        count(mine) + count(roster)
+    select count(*)
+    from shop_order
+    group by helpers
 
 # The single loudest order: a page with a sort and a limit, so "in the
 # from-set" and "on the page" come apart -- the shape that catches a
 # bespoke single-record evaluation, which would show a row the real page
 # refused.
 projection shop_order.spotlight:
-    from shop_order.open
-    sort by key descending
+    from shop_order
+    where open
+    order by key descending
     limit 1
 
     field:
@@ -3237,7 +2755,7 @@ async def test_a_record_serves_the_figures_scoped_to_its_kind(pg_dsn: str) -> No
             "shop_courier.carrying",
             "shop_courier.load_band",
             "shop_courier.daily",
-            "shop_courier.weighted",
+            "shop_courier.helped",
         }, "every figure scoped to shop_courier, and nothing scoped elsewhere"
 
         carrying = by_name["shop_courier.carrying"]["result"]
@@ -3273,13 +2791,10 @@ async def test_a_record_serves_the_figures_scoped_to_its_kind(pg_dsn: str) -> No
         ]
         assert daily["subjects"] == mine
 
-        # The rollup stays off the citation list even on the page where its
-        # stored members -- literally ["c1"], a courier key -- would match:
-        # its parts' own citations already name what it was built from. The
-        # two-id-space figure stays ON it, because it counted this courier.
-        cited = {c["figure"]: c for c in about["cited"]}
-        assert set(cited) == {"shop_courier.weighted"}
-        assert [r["subject"] for r in cited["shop_courier.weighted"]["rows"]] == ["c1"]
+        # No figure here counts couriers. The rollup's stored members are
+        # literally ["c1"], a courier key, and it stays off the citation list
+        # anyway: its parts' own citations already name what it was built from.
+        assert about["cited"] == []
 
         # The other direction of the same claim: a kind no figure is scoped
         # to serves an empty section, not somebody else's figures.
@@ -3314,15 +2829,12 @@ async def test_a_record_lists_the_values_that_counted_it(pg_dsn: str) -> None:
         assert set(cited) == {
             "shop_courier.carrying",
             "shop_courier.daily",
-            "shop_courier.weighted",
+            "shop_courier.helped",
         }, (
-            "every leaf figure that counts shop_order records -- the "
-            "two-id-space one included, because it counted this order too -- "
-            "and not the rollup, whose members are cells"
+            "every leaf figure that counts shop_order records, and not the "
+            "rollup, whose members are cells"
         )
-        assert [r["subject"] for r in cited["shop_courier.weighted"]["rows"]] == [
-            "c1"
-        ], "the mixed figure's citation is real: c1's value counted o1"
+        assert cited["shop_courier.helped"]["rows"] == [], "o1 names no helpers"
 
         carrying = cited["shop_courier.carrying"]
         assert carrying["scope"] == "shop_courier", "the link target's kind"
@@ -3514,8 +3026,8 @@ async def test_the_cited_side_caps_per_figure_and_says_so(pg_dsn: str) -> None:
     """A record cited by more values than the page holds: the entry caps at
     the page size and raises `more` -- and the cap is per figure, so one
     prolific citer cannot make the page print "did not count it" about a
-    figure that did. The weighted figure cites every courier from every
-    courier's row, which is exactly the fan-out that overflows."""
+    figure that did. An order with more helpers than the page holds is
+    exactly the fan-out that overflows."""
     from uratori.server.ui import ABOUT_ROWS
 
     async with serve(pg_dsn) as http:
@@ -3523,15 +3035,23 @@ async def test_the_cited_side_caps_per_figure_and_says_so(pg_dsn: str) -> None:
         couriers = {f"c{i}": {"name": f"Courier {i}"} for i in range(ABOUT_ROWS + 5)}
         push = await http.post(
             "/tenants/t1/facts",
-            json={"writes": {"shop_courier": couriers, "shop_order": _placed_orders(1)}},
+            json={
+                "writes": {
+                    "shop_courier": couriers,
+                    "shop_order": {
+                        "o0": {**_placed_orders(1)["o0"], "helpers": sorted(couriers)}
+                    },
+                }
+            },
         )
         assert push.status_code == 200, push.text
 
-        about = await _about(http, "shop_courier", "c1")
+        about = await _about(http, "shop_order", "o0")
         cited = {c["figure"]: c for c in about["cited"]}
-        weighted = cited["shop_courier.weighted"]
-        assert len(weighted["rows"]) == ABOUT_ROWS
-        assert weighted["more"] is True
+        helped = cited["shop_courier.helped"]
+        assert len(helped["rows"]) == ABOUT_ROWS
+        assert helped["more"] is True
+        assert len(cited["shop_courier.carrying"]["rows"]) == 1
 
 
 async def test_a_figure_taught_after_the_pass_is_never_computed_not_blank(
@@ -3555,10 +3075,10 @@ async def test_a_figure_taught_after_the_pass_is_never_computed_not_blank(
 # The same count, taught after the pass.
 figure shop_courier.echo:
     display "{value}"
-    depends:
-        mine = shop_order.carried_by:{shop_courier} & shop_order.open
-    calculate:
-        count(mine)
+    select count(*)
+    from shop_order
+    where open
+    group by courier_id
 """
         put = await http.put("/definitions", json={"source": grown})
         assert put.status_code == 200, put.text
@@ -3961,7 +3481,7 @@ async def test_a_bundle_answers_through_the_ui_route_with_each_members_own_prove
 async def test_a_bundle_on_the_wrong_route_gets_a_forwarding_address(
     pg_dsn: str,
 ) -> None:
-    """The membership and measured routes must know the name, or their 404
+    """The membership route must know the name, or its 404
     dead-ends the exact reader the drill-down exists for."""
     async with serve(pg_dsn) as http:
         await http.put("/schema", json=COURIER_WORLD.to_document())
@@ -3973,10 +3493,6 @@ async def test_a_bundle_on_the_wrong_route_gets_a_forwarding_address(
         assert "bundle" in refused.json()["detail"], refused.text
         assert "results" in refused.json()["detail"]
 
-        measured = await http.get("/ui/api/tenants/t1/measured/shop_courier.card")
-        assert measured.status_code == 404
-        assert "bundle" in measured.json()["detail"], measured.text
-        assert "results" in measured.json()["detail"]
 
 
 # --------------------------------------------------------------- working --
@@ -3988,84 +3504,76 @@ WORKING_WORLD_DOCUMENT: dict[str, Any] = {
 }
 
 WORKING_SOURCE = COURIER_SOURCE + """
-group shop_order.delivered_by_day from (courier_id, delivered_at by day)
-group shop_order.carried_in from (courier_id, zone_id)
 
-measure shop_order.riding_seconds = delivered_at - picked_up_at
-measure shop_order.estimate = estimate_seconds in effort
 
 # Orders in hand, split by zone.
-figure shop_courier.orders_by_zone across shop_zone:
+figure shop_courier.orders_by_zone:
     display "{shop_courier} orders in {shop_zone}"
-    depends:
-        mine = shop_order.carried_in:{shop_courier} & shop_order.open
-    calculate:
-        count(mine)
+    select count(*)
+    from shop_order
+    where open
+    group by courier_id, zone_id as shop_zone
 
 # Every zone added up.
 figure shop_courier.orders_total:
     display "{shop_courier} orders total"
-    calculate:
-        sum(shop_courier.orders_by_zone)
+    select sum(shop_courier.orders_by_zone)
 
 # Effort in the orders currently in hand.
 figure shop_courier.delivered_effort:
     display "{shop_courier} delivered effort"
-    depends:
-        mine = shop_order.carried_by:{shop_courier} & shop_order.open
-    calculate:
-        sum(shop_order.estimate over mine)
+    unit effort
+    select sum(estimate_seconds)
+    from shop_order
+    where open
+    group by courier_id
 
 # Effort in everything ever carried, delivered or not.
 figure shop_courier.committed_effort:
     display "{shop_courier} committed effort"
-    depends:
-        mine = shop_order.carried_by:{shop_courier}
-    calculate:
-        sum(shop_order.estimate over mine)
+    unit effort
+    select sum(estimate_seconds)
+    from shop_order
+    group by courier_id
 
 # What fraction of the committed effort is still in hand.
 figure shop_courier.effort_ratio:
     display "{shop_courier} effort ratio"
     unit share
-    calculate:
-        shop_courier.delivered_effort / shop_courier.committed_effort
+    select shop_courier.delivered_effort / shop_courier.committed_effort
 
 # A courier's limit, and whether they are over it.
 figure shop_courier.hand_limit:
     display "{shop_courier} may hold {value}"
-    depends:
-        all = shop_order.carried_by:{shop_courier}
-    calculate:
-        3
+    select 3
+    from shop_order
+    group by courier_id
 
 # Whether a courier is over their hand limit.
 figure shop_courier.load:
     display "{shop_courier} has {value} in hand"
-    depends:
-        mine = shop_order.carried_by:{shop_courier} & shop_order.open
-    calculate:
-        count(mine)
+    select count(*)
+    from shop_order
+    where open
+    group by courier_id
+
     band:
         when value >= 5 then "critical"
         when value >= shop_courier.hand_limit then "over"
         otherwise "ok"
 
 # Every delivery's ride time, day by day.
-figure shop_courier.ride_times bucketed:
+figure shop_courier.ride_times:
     display "{shop_courier} rides"
-    depends:
-        done = shop_order.delivered_by_day:{shop_courier}
-    calculate:
-        list(shop_order.riding_seconds over done)
+    select list(delivered_at - picked_up_at)
+    from shop_order
+    group by courier_id, day(delivered_at)
 
 # The typical ride, over a window.
 reading shop_courier.typical_ride(range):
     display "{value}"
-    depends:
-        rides = shop_courier.ride_times in range
-    calculate:
-        mean(rides)
+    select mean
+    from shop_courier.ride_times
 """
 
 
@@ -4342,10 +3850,10 @@ async def test_working_404s_an_unknown_subject_and_200s_a_never_computed_figure(
 # The same count, taught after the pass.
 figure shop_courier.echo:
     display "{value}"
-    depends:
-        mine = shop_order.carried_by:{shop_courier} & shop_order.open
-    calculate:
-        count(mine)
+    select count(*)
+    from shop_order
+    where open
+    group by courier_id
 """
         put = await http.put("/definitions", json={"source": grown})
         assert put.status_code == 200, put.text
@@ -4427,31 +3935,23 @@ fact ad_campaign:
     ends_at as moment
     budget_cents as number
 
-measure ad_campaign.money = budget_cents in count
 
-# Every campaign an account runs -- subject and member share nothing: the
-# subject is the account, the members are its campaigns.
-group ad_campaign.owned_by from account_id
 
-# The account's weeks, by which of its campaigns are running in each --
-# subject is the account, but the composite's members are still campaigns.
-group ad_campaign.weeks_left from (account_id, starts_at until ends_at by week in "UTC")
 
 # What this account has budgeted across every campaign it runs.
 figure ad_account.total_budget:
     display "{ad_account} total budget"
-    depends:
-        mine = ad_campaign.owned_by:{ad_account}
-    calculate:
-        sum(ad_campaign.money over mine)
+    unit count
+    select sum(budget_cents)
+    from ad_campaign
+    group by account_id
 
 # That budget, shared across the weeks the account has campaigns running.
-figure ad_account.weekly_budget bucketed:
+figure ad_account.weekly_budget:
     display "{ad_account} budget that week"
-    depends:
-        weeks = ad_campaign.weeks_left:{ad_account}
-    calculate:
-        spread(ad_account.total_budget over weeks)
+    select spread(ad_account.total_budget)
+    from ad_campaign
+    group by account_id, week(starts_at until ends_at) in "UTC"
 '''
 
 
@@ -4523,3 +4023,45 @@ async def test_a_spread_divisor_is_counted_by_the_bucket_keys_subject_not_member
             "whether the account is a member of any bucket (it never is: "
             "only campaigns are)"
         )
+
+
+def test_the_catalogue_lists_what_somebody_wrote() -> None:
+    """A `where` and a `group by` are filed as groups, and no reader wrote
+    those: what they read is traced to, and they are not listed."""
+    from uratori import Schema, compile_source
+    from uratori.server.ui import _declarations, _named
+
+    world = Schema(kinds=frozenset())
+    library = compile_source(
+        """
+# Somebody who carries.
+fact courier:
+    name name
+    name as text
+    handle as text
+
+# One order.
+fact order:
+    name ref
+    ref as text
+    handle as text
+    placed as moment
+    due as moment
+    open as flag
+
+# How long each open order was given.
+figure courier.given:
+    display "x"
+    select list(due - placed)
+    from order
+    where open
+    group by handle through courier.handle
+""",
+        world,
+    )
+    assert any("(" in name for name in library.indexes), "nothing was made, so nothing is shown"
+    listed = {d.name: d for d in _declarations(library, world)}
+    assert set(listed) == set(_named(library)) == {"courier", "order", "courier.given"}
+    assert {(e.type, e.name) for e in listed["courier.given"].rests_on} == {
+        ("fact", "courier"), ("fact", "order"),
+    }

@@ -54,29 +54,20 @@ from .world import compile_source
 # --------------------------------------------------------------- buckets --
 
 BASE = """
-group work_issue.assigned_to from assignee_account_id through team_person.accounts.account_id
 filter work_issue.active where active == true
 filter work_issue.stuck where status_changed_at older than 14 days
 filter work_issue.fresh where status_changed_at younger than 14 days
 filter work_issue.unset_status where status == ""
 filter work_issue.some_status where status != ""
-group team_person.own_day from joined_at by day in team_person.timezone
-group work_issue.by_day from (assignee_account_id through team_person.accounts.account_id, completed_at by day in team_person.timezone)
-group work_issue.by_quarter from (assignee_account_id through team_person.accounts.account_id, completed_at by 15 minutes in team_person.timezone)
-group work_issue.by_minute from (assignee_account_id through team_person.accounts.account_id, completed_at by minute in team_person.timezone)
 
-measure work_issue.estimate = estimate_seconds in effort
-measure work_issue.moved = moment updated_at
-measure work_issue.lead = completed_at - created_at
-measure work_issue.waiting = now - created_at
 
 # d
 figure team_person.count:
     display "x"
-    depends:
-        mine = work_issue.assigned_to:{team_person} & work_issue.active
-    calculate:
-        count(mine)
+    select count(*)
+    from work_issue
+    where active
+    group by assignee_account_id through team_person.accounts.account_id
 """
 
 LIB = compile_source(BASE)
@@ -84,8 +75,42 @@ NOW = 1_756_000_000_000.0  # 2025-08-24T02:26:40Z
 DAY = 86_400_000.0
 
 
+FILED = compile_source(
+    """
+# d
+figure team_person.daily:
+    display "x"
+    select count(*)
+    from work_issue
+    group by assignee_account_id through team_person.accounts.account_id, day(completed_at) in team_person.timezone
+
+# d
+figure team_person.quarter_hourly:
+    display "x"
+    select count(*)
+    from work_issue
+    group by assignee_account_id through team_person.accounts.account_id, 15 minutes(completed_at) in team_person.timezone
+
+# d
+figure team_person.minutely:
+    display "x"
+    select count(*)
+    from work_issue
+    group by assignee_account_id through team_person.accounts.account_id, minute(completed_at) in team_person.timezone
+
+# d
+reading team_person.queue():
+    display "x"
+    select worst(now - created_at)
+    from work_issue
+    group by assignee_account_id through team_person.accounts.account_id
+"""
+)
+"""One group for each grain the bucketing tests below file a record under."""
+
+
 def _index(name: str):  # type: ignore[no-untyped-def]
-    return LIB.indexes[name]
+    return LIB.indexes.get(name) or FILED.indexes[name]
 
 
 def _resolve(kind: str, path: str, value: str) -> list[str]:
@@ -143,10 +168,10 @@ def test_an_index_buckets_by_day_in_the_zone_its_definition_names() -> None:
     }
     la = {"person-of-a1": "America/Los_Angeles"}
     utc = {"person-of-a1": "UTC"}
-    assert buckets_of(_index("work_issue.by_day"), record, _resolve, NOW, zones=la) == [
+    assert buckets_of(_index("work_issue.by(assignee_account_id through team_person.accounts.account_id, day(completed_at) in team_person.timezone)"), record, _resolve, NOW, zones=la) == [
         "person-of-a1@2025-08-23"
     ]
-    assert buckets_of(_index("work_issue.by_day"), record, _resolve, NOW, zones=utc) == [
+    assert buckets_of(_index("work_issue.by(assignee_account_id through team_person.accounts.account_id, day(completed_at) in team_person.timezone)"), record, _resolve, NOW, zones=utc) == [
         "person-of-a1@2025-08-24"
     ]
 
@@ -160,13 +185,13 @@ def test_a_sub_day_bucket_is_labelled_in_the_tenants_calendar() -> None:
     la = {"person-of-a1": "America/Los_Angeles"}
     utc = {"person-of-a1": "UTC"}
 
-    assert buckets_of(_index("work_issue.by_quarter"), record, _resolve, NOW, zones=la) == [
+    assert buckets_of(_index("work_issue.by(assignee_account_id through team_person.accounts.account_id, 15 minutes(completed_at) in team_person.timezone)"), record, _resolve, NOW, zones=la) == [
         "person-of-a1@2025-08-23T19:15"
     ]
-    assert buckets_of(_index("work_issue.by_quarter"), record, _resolve, NOW, zones=utc) == [
+    assert buckets_of(_index("work_issue.by(assignee_account_id through team_person.accounts.account_id, 15 minutes(completed_at) in team_person.timezone)"), record, _resolve, NOW, zones=utc) == [
         "person-of-a1@2025-08-24T02:15"
     ]
-    assert buckets_of(_index("work_issue.by_minute"), record, _resolve, NOW, zones=la) == [
+    assert buckets_of(_index("work_issue.by(assignee_account_id through team_person.accounts.account_id, minute(completed_at) in team_person.timezone)"), record, _resolve, NOW, zones=la) == [
         "person-of-a1@2025-08-23T19:26"
     ]
 
@@ -181,8 +206,8 @@ def test_the_repeated_hour_of_a_fall_back_merges_into_one_labelled_bucket() -> N
     cdt = {"assignee_account_id": "a1", "completed_at": "2025-11-02T06:30:00Z"}  # 01:30 CDT
     cst = {"assignee_account_id": "a1", "completed_at": "2025-11-02T07:30:00Z"}  # 01:30 CST
 
-    first = buckets_of(_index("work_issue.by_quarter"), cdt, _resolve, NOW, zones=chicago)
-    second = buckets_of(_index("work_issue.by_quarter"), cst, _resolve, NOW, zones=chicago)
+    first = buckets_of(_index("work_issue.by(assignee_account_id through team_person.accounts.account_id, 15 minutes(completed_at) in team_person.timezone)"), cdt, _resolve, NOW, zones=chicago)
+    second = buckets_of(_index("work_issue.by(assignee_account_id through team_person.accounts.account_id, 15 minutes(completed_at) in team_person.timezone)"), cst, _resolve, NOW, zones=chicago)
     assert first == second == ["person-of-a1@2025-11-02T01:30"]
 
 
@@ -257,24 +282,11 @@ def test_a_filter_tells_an_empty_field_from_one_nobody_set() -> None:
     assert buckets_of(_index("work_issue.some_status"), answered, _resolve, NOW) == [""]
 
 
-def test_a_blank_calendar_is_no_bucket_rather_than_a_raise() -> None:
-    """`ZoneInfo("")` raises, and `buckets_of` runs per record inside the
-    tenant's reindex with nothing catching it -- so one blank `timezone` on one
-    record would abort every figure for everybody. That branch reads the zone
-    with `read_path` and answers "absent" only because the empty string is not
-    a key; this is that dependency, written down where breaking it fails."""
-    blank = {"joined_at": "2025-08-24T02:26:40Z", "timezone": ""}
-    assert buckets_of(_index("team_person.own_day"), blank, _resolve, NOW) == []
-
-    real = {"joined_at": "2025-08-24T02:26:40Z", "timezone": "America/Los_Angeles"}
-    assert buckets_of(_index("team_person.own_day"), real, _resolve, NOW) == ["2025-08-23"]
-
-
 def test_a_clock_measure_refuses_to_invent_an_instant() -> None:
     """A per-record clock never produces a visibly wrong number -- it produces a
     queue whose oldest wait disagrees with itself by milliseconds, and an `at`
     on the response describing one row of it."""
-    waiting = LIB.measures["work_issue.waiting"]
+    waiting = FILED.measures["work_issue.(now - created_at)"]
     record = {"created_at": "2025-08-01T00:00:00Z"}
     assert measure_of(waiting, record, NOW) is not None
     with pytest.raises(ValueError, match="no instant was supplied"):
@@ -306,7 +318,7 @@ LADDER = compile_source(
 # d
 figure team_person.band:
     display "x"
-    calculate:
+    select
         when team_person.count >= 5 then "over"
         when team_person.count >= 3 then "warn"
         otherwise "ok"
@@ -349,17 +361,15 @@ def test_max_propagates_an_absence_rather_than_letting_the_known_side_win() -> N
 # d
 figure team_person.opened:
     display "x"
-    depends:
-        mine = work_issue.assigned_to:{team_person}
-    calculate:
-        count(mine)
+    select count(*)
+    from work_issue
+    group by assignee_account_id through team_person.accounts.account_id
 
 # d
 figure team_person.bigger:
     display "x"
     unit count
-    calculate:
-        max(team_person.count, team_person.opened)
+    select max(team_person.count, team_person.opened)
 """
     ).figure("team_person.bigger")
     assert plan is not None
@@ -388,10 +398,9 @@ EXTREME = compile_source(
 # d
 figure team_person.last_moved:
     display "x"
-    depends:
-        mine = work_issue.assigned_to:{team_person}
-    calculate:
-        latest(work_issue.moved over mine)
+    select latest(updated_at)
+    from work_issue
+    group by assignee_account_id through team_person.accounts.account_id
 """
 )
 
@@ -410,7 +419,7 @@ def test_the_latest_of_nothing_is_nothing_and_not_the_epoch() -> None:
         plan,
         "p1",
         _readers(
-            buckets={("work_issue.assigned_to", "p1"): frozenset({"CX-1"})},
+            buckets={("work_issue.by(assignee_account_id through team_person.accounts.account_id)", "p1"): frozenset({"CX-1"})},
             moments={},  # the record is in the set and its timestamp will not read
         ),
     )
@@ -420,8 +429,8 @@ def test_the_latest_of_nothing_is_nothing_and_not_the_epoch() -> None:
         plan,
         "p1",
         _readers(
-            buckets={("work_issue.assigned_to", "p1"): frozenset({"CX-1", "CX-2"})},
-            moments={("work_issue.moved", "CX-1"): 100.0, ("work_issue.moved", "CX-2"): 900.0},
+            buckets={("work_issue.by(assignee_account_id through team_person.accounts.account_id)", "p1"): frozenset({"CX-1", "CX-2"})},
+            moments={("work_issue.(updated_at)", "CX-1"): 100.0, ("work_issue.(updated_at)", "CX-2"): 900.0},
         ),
     )
     assert real.value == 900.0
@@ -436,16 +445,16 @@ def test_set_difference_removes_the_right_side() -> None:
 # d
 figure team_person.not_active:
     display "x"
-    depends:
-        mine = work_issue.assigned_to:{team_person} - work_issue.active
-    calculate:
-        count(mine)
+    select count(*)
+    from work_issue
+    where not active
+    group by assignee_account_id through team_person.accounts.account_id
 """
     ).figure("team_person.not_active")
     assert plan is not None
     readers = _readers(
         buckets={
-            ("work_issue.assigned_to", "p1"): frozenset({"a", "b", "c"}),
+            ("work_issue.by(assignee_account_id through team_person.accounts.account_id)", "p1"): frozenset({"a", "b", "c"}),
             ("work_issue.active", None): frozenset({"b"}),
         }
     )
@@ -462,16 +471,15 @@ def test_the_evidence_of_a_list_lines_up_with_its_values() -> None:
 # d
 figure team_person.leads:
     display "x"
-    depends:
-        mine = work_issue.assigned_to:{team_person}
-    calculate:
-        list(work_issue.lead over mine)
+    select list(completed_at - created_at)
+    from work_issue
+    group by assignee_account_id through team_person.accounts.account_id
 """
     ).figure("team_person.leads")
     assert plan is not None
     readers = _readers(
-        buckets={("work_issue.assigned_to", "p1"): frozenset({"a", "b", "c"})},
-        measures={("work_issue.lead", "a"): 10.0, ("work_issue.lead", "c"): 30.0},
+        buckets={("work_issue.by(assignee_account_id through team_person.accounts.account_id)", "p1"): frozenset({"a", "b", "c"})},
+        measures={("work_issue.(completed_at - created_at)", "a"): 10.0, ("work_issue.(completed_at - created_at)", "c"): 30.0},
     )
     result = evaluate(plan, "p1", readers)
     assert result.value == [10.0, 30.0]
@@ -609,20 +617,18 @@ READINGS = compile_source(
     BASE
     + """
 # d
-figure team_person.per_day bucketed:
+figure team_person.per_day:
     display "x"
-    depends:
-        mine = work_issue.by_day:{team_person}
-    calculate:
-        list(work_issue.lead over mine)
+    select list(completed_at - created_at)
+    from work_issue
+    group by assignee_account_id through team_person.accounts.account_id, day(completed_at) in team_person.timezone
 
 # d
-figure team_person.volume bucketed:
+figure team_person.volume:
     display "x"
-    depends:
-        mine = work_issue.by_day:{team_person}
-    calculate:
-        count(mine)
+    select count(*)
+    from work_issue
+    group by assignee_account_id through team_person.accounts.account_id, day(completed_at) in team_person.timezone
 
 # d
 reading team_person.speed(range):
@@ -631,53 +637,39 @@ reading team_person.speed(range):
         when value > 21 days then "over"
         when value > 7 days then "warn"
         otherwise "ok"
-    depends:
-        m = team_person.per_day in range
-    requires:
-        at least 3 values in m
-    calculate:
-        mean(m)
-        worst(m)
+    select mean, worst
+    from team_person.per_day
+    requires at least 3 values
 
 # d
 reading team_person.shipped(range):
     display "x"
-    depends:
-        m = team_person.volume in range
-    calculate:
-        sum(m)
+    select sum
+    from team_person.volume
 
 # d
 reading team_person.pace(range):
     display "x"
-    depends:
-        m = team_person.per_day in range
-    calculate:
-        mean(m)
+    select mean
+    from team_person.per_day
 
 # d
 reading team_person.daily_volume(range):
     display "x"
-    depends:
-        m = team_person.volume in range
-    calculate:
-        per_bucket(m)
+    select per_bucket
+    from team_person.volume
 
 # d
 reading team_person.daily_lead(range):
     display "x"
-    depends:
-        m = team_person.per_day in range
-    calculate:
-        per_bucket(m)
+    select per_bucket
+    from team_person.per_day
 
 # d
 reading team_person.p90_lead(range):
     display "x"
-    depends:
-        m = team_person.per_day in range
-    calculate:
-        percentile 90 of m
+    select percentile 90
+    from team_person.per_day
 """
 )
 
@@ -916,32 +908,12 @@ filter code_change.open where state == "open"
 # d
 figure team_person.mixed:
     display "x"
-    depends:
-        m = work_issue.assigned_to:{team_person} & code_change.open
-    calculate:
-        count(m)
+    select count(*)
+    from work_issue
+    where code_change.open
+    group by assignee_account_id through team_person.accounts.account_id
 """,
-        "combines record sets over",
-    )
-
-
-def test_a_measure_must_be_over_the_same_kind_as_the_set_it_is_applied_to() -> None:
-    """Applied to other ids every lookup misses, every record is skipped, and
-    the total answers nought for everybody. `test_fields.py` cannot catch it: it
-    checks a measure's path against its *own* kind's specimen."""
-    refuses(
-        """
-group code_review_request.asked_of from reviewer_account_id through team_person.accounts.account_id
-
-# d
-figure team_person.wrong:
-    display "x"
-    depends:
-        m = code_review_request.asked_of:{team_person}
-    calculate:
-        sum(work_issue.estimate over m)
-""",
-        "Every lookup would miss",
+        "a condition on another kind",
     )
 
 
@@ -952,12 +924,11 @@ def test_a_band_with_no_on_needs_the_reading_to_calculate_a_mean() -> None:
     refuses(
         """
 # d
-figure team_person.spans bucketed:
+figure team_person.spans:
     display "x"
-    depends:
-        mine = work_issue.by_day:{team_person}
-    calculate:
-        list(work_issue.lead over mine)
+    select list(completed_at - created_at)
+    from work_issue
+    group by assignee_account_id through team_person.accounts.account_id, day(completed_at) in team_person.timezone
 
 # d
 reading team_person.worst_only(range):
@@ -965,10 +936,8 @@ reading team_person.worst_only(range):
     band:
         when value > 7 days then "over"
         otherwise "ok"
-    depends:
-        m = team_person.spans in range
-    calculate:
-        worst(m)
+    select worst
+    from team_person.spans
 """,
         "the mean, by default",
     )
@@ -984,16 +953,15 @@ def test_a_figure_takes_its_unit_from_the_binding_it_actually_reads() -> None:
 # d
 figure team_person.effort:
     display "x"
-    depends:
-        mine = work_issue.assigned_to:{team_person}
-    calculate:
-        sum(work_issue.estimate over mine)
+    unit effort
+    select sum(estimate_seconds)
+    from work_issue
+    group by assignee_account_id through team_person.accounts.account_id
 
 # d
 figure team_person.reads_the_count:
     display "x"
-    calculate:
-        team_person.count
+    select team_person.count
 """
     )
     plan = lib.figure("team_person.reads_the_count")
@@ -1053,193 +1021,148 @@ GRAINED = compile_source(
     BASE
     + """
 # d
-figure team_person.quarter_volume bucketed:
+figure team_person.quarter_volume:
     display "x"
-    depends:
-        mine = work_issue.by_quarter:{team_person}
-    calculate:
-        count(mine)
+    select count(*)
+    from work_issue
+    group by assignee_account_id through team_person.accounts.account_id, 15 minutes(completed_at) in team_person.timezone
 
 # d
-figure team_person.quarter_lead bucketed:
+figure team_person.quarter_lead:
     display "x"
-    depends:
-        mine = work_issue.by_quarter:{team_person}
-    calculate:
-        list(work_issue.lead over mine)
+    select list(completed_at - created_at)
+    from work_issue
+    group by assignee_account_id through team_person.accounts.account_id, 15 minutes(completed_at) in team_person.timezone
 
 # d
 reading team_person.quarter_throughput(range):
     display "x"
-    depends:
-        m = team_person.quarter_volume in range
-    calculate:
-        sum(m)
-        series(m)
+    select sum, series
+    from team_person.quarter_volume
 
 # d
 reading team_person.quarter_pace(range):
     display "x"
-    depends:
-        m = team_person.quarter_lead in range
-    requires:
-        at least 3 values in m
-    calculate:
-        mean(m)
-        series(m)
+    select mean, series
+    from team_person.quarter_lead
+    requires at least 3 values
 
 # d
 reading team_person.quarter_typical(range):
     display "x"
-    depends:
-        m = team_person.quarter_lead in range
-    calculate:
-        median(m)
+    select median
+    from team_person.quarter_lead
 
-group work_issue.by_month from (assignee_account_id through team_person.accounts.account_id, completed_at by month in team_person.timezone)
-group work_issue.by_calendar_quarter from (assignee_account_id through team_person.accounts.account_id, completed_at by quarter in team_person.timezone)
-group work_issue.by_hour from (assignee_account_id through team_person.accounts.account_id, completed_at by hour in team_person.timezone)
-group work_issue.by_week from (assignee_account_id through team_person.accounts.account_id, completed_at by week in team_person.timezone)
-group work_issue.by_first_monday from (assignee_account_id through team_person.accounts.account_id, completed_at by first monday of month in team_person.timezone)
-group work_issue.by_fifth_monday from (assignee_account_id through team_person.accounts.account_id, completed_at by fifth monday of month)
 
 # d
-figure team_person.weekly_lead bucketed:
+figure team_person.weekly_lead:
     display "x"
-    depends:
-        mine = work_issue.by_week:{team_person}
-    calculate:
-        list(work_issue.lead over mine)
+    select list(completed_at - created_at)
+    from work_issue
+    group by assignee_account_id through team_person.accounts.account_id, week(completed_at) in team_person.timezone
 
 # d
 reading team_person.weekly_pace(range):
     display "x"
-    depends:
-        m = team_person.weekly_lead in range
-    calculate:
-        median(m)
+    select median
+    from team_person.weekly_lead
 
 # d
-figure team_person.monthly_volume bucketed:
+figure team_person.monthly_volume:
     display "x"
-    depends:
-        mine = work_issue.by_month:{team_person}
-    calculate:
-        count(mine)
+    select count(*)
+    from work_issue
+    group by assignee_account_id through team_person.accounts.account_id, month(completed_at) in team_person.timezone
 
 # d
-figure team_person.monthly_lead bucketed:
+figure team_person.monthly_lead:
     display "x"
-    depends:
-        mine = work_issue.by_month:{team_person}
-    calculate:
-        list(work_issue.lead over mine)
+    select list(completed_at - created_at)
+    from work_issue
+    group by assignee_account_id through team_person.accounts.account_id, month(completed_at) in team_person.timezone
 
 # d
-figure team_person.quarterly_volume bucketed:
+figure team_person.quarterly_volume:
     display "x"
-    depends:
-        mine = work_issue.by_calendar_quarter:{team_person}
-    calculate:
-        count(mine)
+    select count(*)
+    from work_issue
+    group by assignee_account_id through team_person.accounts.account_id, quarter(completed_at) in team_person.timezone
 
 # d
-figure team_person.hourly_lead bucketed:
+figure team_person.hourly_lead:
     display "x"
-    depends:
-        mine = work_issue.by_hour:{team_person}
-    calculate:
-        list(work_issue.lead over mine)
+    select list(completed_at - created_at)
+    from work_issue
+    group by assignee_account_id through team_person.accounts.account_id, hour(completed_at) in team_person.timezone
 
 # d
-figure team_person.first_monday_lead bucketed:
+figure team_person.first_monday_lead:
     display "x"
-    depends:
-        mine = work_issue.by_first_monday:{team_person}
-    calculate:
-        list(work_issue.lead over mine)
+    select list(completed_at - created_at)
+    from work_issue
+    group by assignee_account_id through team_person.accounts.account_id, first monday of month(completed_at) in team_person.timezone
 
 # d
-figure team_person.fifth_monday_volume bucketed:
+figure team_person.fifth_monday_volume:
     display "x"
-    depends:
-        mine = work_issue.by_fifth_monday:{team_person}
-    calculate:
-        count(mine)
+    select count(*)
+    from work_issue
+    group by assignee_account_id through team_person.accounts.account_id, fifth monday of month(completed_at)
 
 # d
 reading team_person.monthly_shipped(range):
     display "x"
-    depends:
-        m = team_person.monthly_volume in range
-    calculate:
-        sum(m)
-        series(m)
+    select sum, series
+    from team_person.monthly_volume
 
 # d
 reading team_person.monthly_rate(range):
     display "x"
-    depends:
-        m = team_person.monthly_volume in range
-    calculate:
-        per_bucket(m)
+    select per_bucket
+    from team_person.monthly_volume
 
 # d
 reading team_person.monthly_pace(range):
     display "x"
-    depends:
-        m = team_person.monthly_lead in range
-    calculate:
-        mean(m)
+    select mean
+    from team_person.monthly_lead
 
 # d
 reading team_person.quarterly_shipped(range):
     display "x"
-    depends:
-        m = team_person.quarterly_volume in range
-    calculate:
-        sum(m)
+    select sum
+    from team_person.quarterly_volume
 
 # d
 reading team_person.hourly_typical(range):
     display "x"
-    depends:
-        m = team_person.hourly_lead in range
-    calculate:
-        median(m)
+    select median
+    from team_person.hourly_lead
 
 # d
 reading team_person.first_monday_pace(range):
     display "x"
-    depends:
-        m = team_person.first_monday_lead in range
-    calculate:
-        median(m)
-        series(m)
+    select median, series
+    from team_person.first_monday_lead
 
 # d
 reading team_person.fifth_monday_shipped(range):
     display "x"
-    depends:
-        m = team_person.fifth_monday_volume in range
-    calculate:
-        sum(m)
+    select sum
+    from team_person.fifth_monday_volume
 
 # d
-figure team_person.minute_lead bucketed:
+figure team_person.minute_lead:
     display "x"
-    depends:
-        mine = work_issue.by_minute:{team_person}
-    calculate:
-        list(work_issue.lead over mine)
+    select list(completed_at - created_at)
+    from work_issue
+    group by assignee_account_id through team_person.accounts.account_id, minute(completed_at) in team_person.timezone
 
 # d
 reading team_person.minute_typical(range):
     display "x"
-    depends:
-        m = team_person.minute_lead in range
-    calculate:
-        median(m)
+    select median
+    from team_person.minute_lead
 """
 )
 
@@ -1483,7 +1406,7 @@ def test_a_record_lands_in_its_first_monday_bucket_or_in_none_at_all() -> None:
     cheap path could skip, because off-rule the function is undefined."""
     la = {"person-of-a1": "America/Los_Angeles"}
     on_monday = {"assignee_account_id": "a1", "completed_at": "2026-08-03T18:30:00-07:00"}
-    mondays = GRAINED.indexes["work_issue.by_first_monday"]
+    mondays = GRAINED.indexes["work_issue.by(assignee_account_id through team_person.accounts.account_id, first monday of month(completed_at) in team_person.timezone)"]
     assert buckets_of(mondays, on_monday, _resolve, NOW, zones=la) == ["person-of-a1@2026-08-03"]
     off_monday = {"assignee_account_id": "a1", "completed_at": "2026-08-04T18:30:00-07:00"}
     assert buckets_of(mondays, off_monday, _resolve, NOW, zones=la) == []
@@ -1544,13 +1467,13 @@ def test_a_coarse_bucket_holds_the_records_of_its_own_period_directly() -> None:
 
     by_rule = {
         rule: [
-            buckets_of(GRAINED.indexes[index], record, _resolve, NOW, zones=la)
+            buckets_of(GRAINED.indexes.get(index) or _index(index), record, _resolve, NOW, zones=la)
             for record in records
         ]
         for rule, index in (
-            ("day", "work_issue.by_day"),
-            ("month", "work_issue.by_month"),
-            ("quarter", "work_issue.by_calendar_quarter"),
+            ("day", "work_issue.by(assignee_account_id through team_person.accounts.account_id, day(completed_at) in team_person.timezone)"),
+            ("month", "work_issue.by(assignee_account_id through team_person.accounts.account_id, month(completed_at) in team_person.timezone)"),
+            ("quarter", "work_issue.by(assignee_account_id through team_person.accounts.account_id, quarter(completed_at) in team_person.timezone)"),
         )
     }
 
@@ -1611,7 +1534,7 @@ async def test_a_sub_day_figures_windows_are_positions_in_its_own_sequence() -> 
     assert figure is not None and reading is not None
     store = await _figure_store(
         figure,
-        "work_issue.by_quarter",
+        "work_issue.by(assignee_account_id through team_person.accounts.account_id, 15 minutes(completed_at) in team_person.timezone)",
         (
             ("p1@2025-08-24T05:00", 2.0),  # the anchor bucket itself: position 1
             ("p1@2025-08-24T04:45", 3.0),  # position 2
@@ -1645,7 +1568,7 @@ async def test_a_failed_floor_withholds_the_series_with_everything_else() -> Non
     await store.set_pointer(
         tenant, figure.name, Pointer(version=figure.version, settings_fingerprint="")
     )
-    await store.set_buckets(tenant, "work_issue.by_quarter", "w1", ["p1@2025-08-24T04:45"])
+    await store.set_buckets(tenant, "work_issue.by(assignee_account_id through team_person.accounts.account_id, 15 minutes(completed_at) in team_person.timezone)", "w1", ["p1@2025-08-24T04:45"])
     await store.save(
         tenant, figure.name, figure.version, "p1@2025-08-24T04:45", [3600.0, 7200.0], (), "P One"
     )
@@ -1670,7 +1593,7 @@ async def test_a_month_window_pools_the_months_own_buckets() -> None:
     assert figure is not None and reading is not None
     store = await _figure_store(
         figure,
-        "work_issue.by_month",
+        "work_issue.by(assignee_account_id through team_person.accounts.account_id, month(completed_at) in team_person.timezone)",
         (
             ("p1@2026-08", 2.0),
             ("p1@2026-07", 3.0),
@@ -1704,7 +1627,7 @@ async def test_per_bucket_reaches_the_wire_rendered_and_divided_by_the_span() ->
     assert figure is not None and reading is not None
     store = await _figure_store(
         figure,
-        "work_issue.by_month",
+        "work_issue.by(assignee_account_id through team_person.accounts.account_id, month(completed_at) in team_person.timezone)",
         (("p1@2026-08", 2.0), ("p1@2026-07", 4.0)),
     )
 
@@ -1727,7 +1650,7 @@ async def test_each_serves_one_window_per_bucket_with_every_rule_per_window() ->
     assert figure is not None and reading is not None
     store = await _figure_store(
         figure,
-        "work_issue.by_month",
+        "work_issue.by(assignee_account_id through team_person.accounts.account_id, month(completed_at) in team_person.timezone)",
         (
             ("p1@2026-08", [86_400.0]),
             ("p1@2026-06", [86_400.0, 172_800.0]),
@@ -1761,7 +1684,7 @@ async def test_a_quarter_window_walks_calendar_quarters_across_the_year() -> Non
     assert figure is not None and reading is not None
     store = await _figure_store(
         figure,
-        "work_issue.by_calendar_quarter",
+        "work_issue.by(assignee_account_id through team_person.accounts.account_id, quarter(completed_at) in team_person.timezone)",
         (
             ("p1@2026-Q1", 1.0),  # position 1 at a February anchor: out of 2-3
             ("p1@2025-Q4", 2.0),
@@ -1786,7 +1709,7 @@ async def test_an_hour_figure_serves_the_last_hours_of_its_own_sequence() -> Non
     assert figure is not None and reading is not None
     store = await _figure_store(
         figure,
-        "work_issue.by_hour",
+        "work_issue.by(assignee_account_id through team_person.accounts.account_id, hour(completed_at) in team_person.timezone)",
         (
             ("p1@2025-08-24T05:00", [100.0]),  # the anchor hour: in
             ("p1@2025-08-24T02:00", [300.0]),  # position 4, the far edge: in
@@ -1812,7 +1735,7 @@ async def test_a_sparse_window_carries_its_buckets_because_edges_cannot() -> Non
     assert figure is not None and reading is not None
     store = await _figure_store(
         figure,
-        "work_issue.by_first_monday",
+        "work_issue.by(assignee_account_id through team_person.accounts.account_id, first monday of month(completed_at) in team_person.timezone)",
         (
             ("p1@2026-08-03", [100.0]),
             ("p1@2026-06-01", [300.0]),
@@ -1844,7 +1767,7 @@ async def test_fifth_monday_windows_pool_only_the_buckets_that_exist() -> None:
     assert figure is not None and reading is not None
     store = await _figure_store(
         figure,
-        "work_issue.by_fifth_monday",
+        "work_issue.by(assignee_account_id through team_person.accounts.account_id, fifth monday of month(completed_at))",
         (
             ("p1@2026-08-31", 2.0),
             ("p1@2026-06-29", 3.0),
@@ -1876,7 +1799,7 @@ async def test_a_month_figure_agrees_with_the_day_figure_over_the_same_days() ->
 
     day_store = await _figure_store(
         day_figure,
-        "work_issue.by_day",
+        "work_issue.by(assignee_account_id through team_person.accounts.account_id, day(completed_at) in team_person.timezone)",
         (
             ("p1@2026-03-01", [10.0]),
             ("p1@2026-05-15", [20.0, 40.0]),
@@ -1885,7 +1808,7 @@ async def test_a_month_figure_agrees_with_the_day_figure_over_the_same_days() ->
     )
     month_store = await _figure_store(
         month_figure,
-        "work_issue.by_month",
+        "work_issue.by(assignee_account_id through team_person.accounts.account_id, month(completed_at) in team_person.timezone)",
         (
             ("p1@2026-03", [10.0]),
             ("p1@2026-05", [20.0, 40.0]),
@@ -1991,7 +1914,7 @@ async def test_an_anchor_day_ends_the_windows_in_the_readings_own_zone() -> None
     await store.set_pointer(
         tenant, figure.name, Pointer(version=figure.version, settings_fingerprint="")
     )
-    await store.set_buckets(tenant, "work_issue.by_day", "w1", ["p1@2025-08-24"])
+    await store.set_buckets(tenant, "work_issue.by(assignee_account_id through team_person.accounts.account_id, day(completed_at) in team_person.timezone)", "w1", ["p1@2025-08-24"])
     for subject, values in (
         ("p1@2025-08-18", [2.0]),  # the first day inside a 7-day window
         ("p1@2025-08-24", [4.0]),  # the anchor day itself
@@ -2038,7 +1961,7 @@ async def test_a_declared_floor_and_band_apply_unchanged_under_an_anchor() -> No
     await store.set_pointer(
         tenant, figure.name, Pointer(version=figure.version, settings_fingerprint="")
     )
-    await store.set_buckets(tenant, "work_issue.by_day", "w1", ["p1@2025-08-24"])
+    await store.set_buckets(tenant, "work_issue.by(assignee_account_id through team_person.accounts.account_id, day(completed_at) in team_person.timezone)", "w1", ["p1@2025-08-24"])
     for subject, values in (
         ("p1@2025-08-22", [86_400.0]),
         ("p1@2025-08-23", [172_800.0]),
@@ -2078,7 +2001,7 @@ async def test_a_sub_day_reading_under_an_anchor_ends_in_the_anchor_days_last_bu
     await store.set_pointer(
         tenant, figure.name, Pointer(version=figure.version, settings_fingerprint="")
     )
-    await store.set_buckets(tenant, "work_issue.by_quarter", "w1", ["p1@2025-08-24T23:45"])
+    await store.set_buckets(tenant, "work_issue.by(assignee_account_id through team_person.accounts.account_id, 15 minutes(completed_at) in team_person.timezone)", "w1", ["p1@2025-08-24T23:45"])
     for subject, value in (
         ("p1@2025-08-24T23:45", 4.0),  # the anchor day's final quarter: bucket 1
         ("p1@2025-08-24T22:15", 3.0),  # bucket 7, the far edge: in
@@ -2112,7 +2035,7 @@ async def _day_reading_store(figure, days):  # type: ignore[no-untyped-def]
     await store.set_pointer(
         "t1", figure.name, Pointer(version=figure.version, settings_fingerprint="")
     )
-    await store.set_buckets("t1", "work_issue.by_day", "w1", ["p1@2025-08-24"])
+    await store.set_buckets("t1", "work_issue.by(assignee_account_id through team_person.accounts.account_id, day(completed_at) in team_person.timezone)", "w1", ["p1@2025-08-24"])
     for subject, values in days:
         await store.save("t1", figure.name, figure.version, subject, values, (), "P One")
     return store
@@ -2123,7 +2046,7 @@ async def _quarter_store(figure, buckets):  # type: ignore[no-untyped-def]
     await store.set_pointer(
         "t1", figure.name, Pointer(version=figure.version, settings_fingerprint="")
     )
-    await store.set_buckets("t1", "work_issue.by_quarter", "w1", ["p1@2025-08-24T04:45"])
+    await store.set_buckets("t1", "work_issue.by(assignee_account_id through team_person.accounts.account_id, 15 minutes(completed_at) in team_person.timezone)", "w1", ["p1@2025-08-24T04:45"])
     for subject, value in buckets:
         await store.save("t1", figure.name, figure.version, subject, value, (), "P One")
     return store
@@ -2289,7 +2212,7 @@ async def test_a_calendar_edge_anchor_answers_at_every_grain_and_span_shape() ->
     ordinal_reading = GRAINED.reading("team_person.fifth_monday_shipped")
     ordinal_figure = GRAINED.figure("team_person.fifth_monday_volume")
     assert ordinal_reading is not None and ordinal_figure is not None
-    ordinal_store = await _figure_store(ordinal_figure, "work_issue.by_fifth_monday", ())
+    ordinal_store = await _figure_store(ordinal_figure, "work_issue.by(assignee_account_id through team_person.accounts.account_id, fifth monday of month(completed_at))", ())
     answer = await serve_reading(ordinal_store, GRAINED, "t1", ordinal_reading, [3], at_day="9999-12-31"
     )
     assert answer.empty is not None
@@ -2331,7 +2254,7 @@ async def test_a_minute_figure_serves_its_minutes_bucket_for_bucket() -> None:
     await store.set_pointer(
         "t1", figure.name, Pointer(version=figure.version, settings_fingerprint="")
     )
-    await store.set_buckets("t1", "work_issue.by_minute", "w1", ["p1@2025-08-24T04:45"])
+    await store.set_buckets("t1", "work_issue.by(assignee_account_id through team_person.accounts.account_id, minute(completed_at) in team_person.timezone)", "w1", ["p1@2025-08-24T04:45"])
     for subject, values in (
         ("p1@2025-08-24T04:45", [100.0]),  # in
         ("p1@2025-08-24T03:31", [300.0]),  # the oldest minute of the span: in
@@ -2408,7 +2331,7 @@ async def test_the_serving_door_refuses_a_reach_past_the_horizon_too() -> None:
     figure = GRAINED.figure("team_person.monthly_lead")
     reading = GRAINED.reading("team_person.monthly_pace")
     assert figure is not None and reading is not None
-    store = await _figure_store(figure, "work_issue.by_month", (("p1@2026-08", [86_400.0]),))
+    store = await _figure_store(figure, "work_issue.by(assignee_account_id through team_person.accounts.account_id, month(completed_at) in team_person.timezone)", (("p1@2026-08", [86_400.0]),))
 
     with pytest.raises(WindowError) as refused:
         await serve_reading(store, GRAINED, "t1", reading, ["3000"], at_day="2026-08-15"
@@ -2440,7 +2363,7 @@ async def test_a_week_window_walks_iso_weeks_across_the_year_edge() -> None:
     assert figure is not None and reading is not None
     store = await _figure_store(
         figure,
-        "work_issue.by_week",
+        "work_issue.by(assignee_account_id through team_person.accounts.account_id, week(completed_at) in team_person.timezone)",
         (
             ("p1@2026-W01", [86_400.0]),
             ("p1@2025-W52", [172_800.0]),
@@ -2474,7 +2397,7 @@ async def test_a_span_that_resolves_to_no_bucket_says_so_rather_than_empty_strin
     figure = GRAINED.figure("team_person.monthly_lead")
     reading = GRAINED.reading("team_person.monthly_pace")
     assert figure is not None and reading is not None
-    store = await _figure_store(figure, "work_issue.by_month", (("p1@2026-08", [86_400.0]),))
+    store = await _figure_store(figure, "work_issue.by(assignee_account_id through team_person.accounts.account_id, month(completed_at) in team_person.timezone)", (("p1@2026-08", [86_400.0]),))
 
     answer = await serve_reading(store, GRAINED, "t1", reading, ["2-5"], at_day="0001-01-15"
     )

@@ -36,28 +36,26 @@ from .world import compile_source
 # day-keyed team_person.time_to_merge.
 MEMBERS = """
 # Open changes per source.
-figure team_person.open_by_source across data_connection:
+figure team_person.open_by_source:
     display "{team_person} open in {data_connection}"
-    depends:
-        mine = code_change.authored_in:{team_person} & code_change.open
-    calculate:
-        count(mine)
+    select count(*)
+    from code_change
+    where open
+    group by authorAccountId through team_person.accounts.accountId, connectionId as data_connection
 
 # How long this person's changes took to merge.
 reading team_person.to_merge(range):
     display "{team_person} to merge"
-    depends:
-        merged = team_person.time_to_merge in range
-    calculate:
-        mean(merged)
+    select mean
+    from team_person.time_to_merge
 
 # Review asks waiting on this person right now.
 reading team_person.pending_reviews():
     display "{team_person} pending"
-    depends:
-        waiting = code_review_request.waiting_seconds over (code_review_request.asked_of:{team_person} & code_review_request.pending)
-    calculate:
-        count(waiting)
+    select count(*), worst(now - requested_at)
+    from code_review_request
+    where pending
+    group by reviewerAccountId through team_person.accounts.accountId
 
 # One row per work item.
 projection work_issue.item:
@@ -68,50 +66,39 @@ projection work_issue.item:
 summarise work_issue.backlog over work_issue.item:
     count items
 
-group code_change.merged_by_quarter from (authorAccountId through team_person.accounts.accountId, mergedAt by 15 minutes)
 
 # Time to merge, quarter by quarter.
-figure team_person.merge_quarters bucketed:
+figure team_person.merge_quarters:
     display "{team_person} merge quarters"
-    depends:
-        merged = code_change.merged_by_quarter:{team_person}
-    calculate:
-        list(code_change.open_seconds over merged)
+    select list(mergedAt - createdAt)
+    from code_change
+    group by authorAccountId through team_person.accounts.accountId, 15 minutes(mergedAt)
 
 # The typical recent merge.
 reading team_person.recent_pace(range):
     display "{team_person} recent"
-    depends:
-        m = team_person.merge_quarters in range
-    calculate:
-        median(m)
+    select median
+    from team_person.merge_quarters
 
 # The daily shape of recent merging.
 reading team_person.merge_daily(range):
     display "{team_person} daily"
-    depends:
-        m = team_person.merge_quarters in range
-    calculate:
-        sum(m)
-        series(m)
+    select sum, series
+    from team_person.merge_quarters
 
-group code_change.merged_by_minute from (authorAccountId through team_person.accounts.accountId, mergedAt by minute)
 
 # Merge times, minute by minute.
-figure team_person.merge_minutes bucketed:
+figure team_person.merge_minutes:
     display "{team_person} merge minutes"
-    depends:
-        merged = code_change.merged_by_minute:{team_person}
-    calculate:
-        list(code_change.open_seconds over merged)
+    select list(mergedAt - createdAt)
+    from code_change
+    group by authorAccountId through team_person.accounts.accountId, minute(mergedAt)
 
 # The typical merge, by the minute.
 reading team_person.minute_pace(range):
     display "{team_person} minute pace"
-    depends:
-        m = team_person.merge_minutes in range
-    calculate:
-        median(m)
+    select median
+    from team_person.merge_minutes
 """
 
 CARD = """
@@ -334,23 +321,19 @@ def test_a_reversed_span_and_a_span_past_the_ceiling_are_refused() -> None:
     # figure the two coincide by construction, which is why this needs a
     # coarse rule to demonstrate at all.
     monthly = MEMBERS + """
-group code_change.merged_by_month from (authorAccountId through team_person.accounts.accountId, mergedAt by month)
 
 # Time to merge, month by month.
-figure team_person.merge_months bucketed:
+figure team_person.merge_months:
     display "{team_person} merge months"
-    depends:
-        merged = code_change.merged_by_month:{team_person}
-    calculate:
-        list(code_change.open_seconds over merged)
+    select list(mergedAt - createdAt)
+    from code_change
+    group by authorAccountId through team_person.accounts.accountId, month(mergedAt)
 
 # The typical merge, month by month.
 reading team_person.month_pace(range):
     display "{team_person} month pace"
-    depends:
-        m = team_person.merge_months in range
-    calculate:
-        median(m)
+    select median
+    from team_person.merge_months
 """
     with pytest.raises(CheckError) as reach:
         compile_source(
@@ -533,39 +516,33 @@ SERVE_WORLD = Schema(
 )
 
 SERVE_SOURCE = """
-group shop_order.carried_by from courier_id
 filter shop_order.open where status != "delivered"
-group shop_order.delivered_by_day from (courier_id, delivered_at by day)
 
-measure shop_order.riding_seconds = delivered_at - picked_up_at
 
 # Orders in hand right now.
 figure shop_courier.carrying:
     display "{value} in hand"
-    depends:
-        mine = shop_order.carried_by:{shop_courier} & shop_order.open
-    calculate:
-        count(mine)
+    select count(*)
+    from shop_order
+    where open
+    group by courier_id
 
 # Every delivery's ride time, day by day.
-figure shop_courier.ride_times bucketed:
+figure shop_courier.ride_times:
     display "{shop_courier} rides"
-    depends:
-        done = shop_order.delivered_by_day:{shop_courier}
-    calculate:
-        list(shop_order.riding_seconds over done)
+    select list(delivered_at - picked_up_at)
+    from shop_order
+    group by courier_id, day(delivered_at)
 
 # The typical ride, over a window.
 reading shop_courier.typical_ride(range):
     display "{value}"
-    depends:
-        rides = shop_courier.ride_times in range
-    calculate:
-        mean(rides)
+    select mean
+    from shop_courier.ride_times
 
 # One row per order, alphabetically, first two only.
 projection shop_order.board:
-    sort by ref ascending
+    order by ref
     limit 2
 
     field:
@@ -821,14 +798,13 @@ async def test_a_bundle_naming_a_live_reading_raises_like_the_reading_itself_wou
     them yet; a bundle naming one answers the same 501-shaped refusal the
     reading's own route gives, rather than silently dropping the member."""
     source = SERVE_SOURCE + (
-        "\nmeasure shop_order.waiting_seconds = now - picked_up_at\n"
         "\n# Orders waiting right now.\n"
         "reading shop_courier.waiting():\n"
         '    display "{value}"\n'
-        "    depends:\n"
-        "        waiting = shop_order.waiting_seconds over (shop_order.carried_by:{shop_courier} & shop_order.open)\n"
-        "    calculate:\n"
-        "        count(waiting)\n"
+        "    select count(*), worst(now - picked_up_at)\n"
+        "    from shop_order\n"
+        "    where open\n"
+        "    group by courier_id\n"
         "\n# A tile over the live queue.\n"
         "bundle shop_courier.live_card:\n"
         "    waiting = reading shop_courier.waiting\n"
@@ -1130,21 +1106,17 @@ def test_the_reach_ceiling_reads_the_figures_own_bucket_rule() -> None:
     coarse sequence cannot smuggle a longer walk in under a smaller-looking
     span -- decided when the tile compiles, in the serving door's words."""
     monthly = (
-        "\ngroup code_change.merged_by_month from (authorAccountId through team_person.accounts.accountId, mergedAt by month)\n"
         "\n# Merges per month.\n"
-        "figure team_person.merges_monthly bucketed:\n"
+        "figure team_person.merges_monthly:\n"
         '    display "{team_person} merges that month"\n'
-        "    depends:\n"
-        "        mine = code_change.merged_by_month:{team_person}\n"
-        "    calculate:\n"
-        "        count(mine)\n"
+        "    select count(*)\n"
+        "    from code_change\n"
+        "    group by authorAccountId through team_person.accounts.accountId, month(mergedAt)\n"
         "\n# The monthly pace.\n"
         "reading team_person.monthly_pace(range):\n"
         '    display "{team_person} monthly"\n'
-        "    depends:\n"
-        "        m = team_person.merges_monthly in range\n"
-        "    calculate:\n"
-        "        sum(m)\n"
+        "    select sum\n"
+        "    from team_person.merges_monthly\n"
     )
     lib = compile_ok(
         monthly

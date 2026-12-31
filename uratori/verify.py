@@ -26,7 +26,7 @@ import math
 from collections.abc import Mapping, Sequence
 from typing import Any
 
-from .engine.buckets import parse_instant
+from .engine.buckets import SEPARATOR, parse_instant
 from .lang.plan import CompiledFactField, Library
 
 
@@ -50,6 +50,19 @@ def verify_writes(
                 f'"{kind}" is not a fact kind. Those are: '
                 f'{", ".join(sorted(kinds)) or "none"}.'
             )
+    subjects = {plan.scope for plan in library.figures}
+    subjects |= {plan.across for plan in library.figures if plan.across is not None}
+    for kind in sorted(subjects & set(writes or {})):
+        for key in (writes or {})[kind]:
+            if SEPARATOR in key:
+                # Here rather than in the pass, where the one record would
+                # stop everybody's numbers from being worked out.
+                raise FactError(
+                    f'fact {kind}, record "{key}": figures are worked out per {kind}, and '
+                    f'its key may not contain "{SEPARATOR}": that is what joins a {kind} to '
+                    "a day or to a second subject. Send another id and keep this one as a "
+                    "field."
+                )
     for kind, records in (writes or {}).items():
         fact = library.facts.get(kind)
         if fact is None:

@@ -49,52 +49,41 @@ fact case_record:
     room_id as text
     closed_at as moment
 
-group turnover_record.by_day from (room_id, completed_at by day)
-group case_record.by_day from (room_id, closed_at by day)
 
-# How long one case took.
-measure turnover_record.length = completed_at - started_at
 
 # Every case's length, day by day.
-figure room.turnover_day bucketed:
+figure room.turnover_day:
     display "{room} turnover"
-    depends:
-        t = turnover_record.by_day:{room}
-    calculate:
-        list(turnover_record.length over t)
+    select list(completed_at - started_at)
+    from turnover_record
+    group by room_id, day(completed_at)
 
 # How many cases closed, day by day.
-figure room.cases_day bucketed:
+figure room.cases_day:
     display "{room} cases"
-    depends:
-        c = case_record.by_day:{room}
-    calculate:
-        count(c)
+    select count(*)
+    from case_record
+    group by room_id, day(closed_at)
 
 # The daily case goal, day by day -- a second count figure, of the same
 # shape as room.cases_day, so a band test can pool a threshold too.
-figure room.case_goal_day bucketed:
+figure room.case_goal_day:
     display "{room} case goal"
-    depends:
-        c = case_record.by_day:{room}
-    calculate:
-        count(c)
+    select count(*)
+    from case_record
+    group by room_id, day(closed_at)
 
 # The median case length over the window.
 reading room.turnover_median(range):
     display "{room} median turnover"
-    depends:
-        d = room.turnover_day in range
-    calculate:
-        median(d)
+    select median
+    from room.turnover_day
 
 # Cases closed over the window.
 reading room.cases_total(range):
     display "{room} cases total"
-    depends:
-        c = room.cases_day in range
-    calculate:
-        sum(c)
+    select sum
+    from room.cases_day
 
 # Cases closed, banded against the goal figure over the same window.
 reading room.cases_banded(range):
@@ -102,41 +91,34 @@ reading room.cases_banded(range):
     band on sum:
         when value > room.case_goal_day then "over"
         otherwise "ok"
-    depends:
-        c = room.cases_day in range
-    calculate:
-        sum(c)
+    select sum
+    from room.cases_day
 
 # The room's own turnover, reduced to one statistic per bucket already --
 # a `median` figure, not a `list` or a `count`. Exists to prove pooling
 # refuses it: re-pooling an already-reduced bucket by concatenating or
 # summing it across subjects would be a median of medians.
-figure room.turnover_typical bucketed:
+figure room.turnover_typical:
     display "{room} typical turnover"
-    depends:
-        t = turnover_record.by_day:{room}
-    calculate:
-        median(turnover_record.length over t)
+    select median(completed_at - started_at)
+    from turnover_record
+    group by room_id, day(completed_at)
 
 # The room's typical turnover, reduced from the median figure above.
 reading room.typical(range):
     display "{room} typical"
-    depends:
-        m = room.turnover_typical in range
-    calculate:
-        median(m)
+    select median
+    from room.turnover_typical
 
 # The daily turnover goal, read straight off the room's own record -- the
 # same value at every bucket and, in the fixture below, the same value on
 # every room, so pooling several rooms must not move it.
-figure room.goal_day bucketed:
+figure room.goal_day:
     display "{room} goal"
     unit duration
-
-    depends:
-        t = turnover_record.by_day:{room}
-    calculate:
-        room.goal_seconds
+    select room.goal_seconds
+    from turnover_record
+    group by room_id, day(completed_at)
 
 # Turnover banded against the shared goal, on the median.
 reading room.turnover_median_banded(range):
@@ -144,10 +126,8 @@ reading room.turnover_median_banded(range):
     band on median:
         when value > room.goal_day then "over"
         otherwise "ok"
-    depends:
-        d = room.turnover_day in range
-    calculate:
-        median(d)
+    select median
+    from room.turnover_day
 
 # Turnover banded against the shared goal, on the p90.
 reading room.turnover_p90_banded(range):
@@ -155,10 +135,8 @@ reading room.turnover_p90_banded(range):
     band on percentile:
         when value > room.goal_day then "over"
         otherwise "ok"
-    depends:
-        d = room.turnover_day in range
-    calculate:
-        percentile 90 of d
+    select percentile 90
+    from room.turnover_day
 
 # A note left on a room, with no time dimension at all.
 fact room_note:
@@ -166,16 +144,14 @@ fact room_note:
     ref as text
     room_id as text
 
-group room_note.by_room from room_id
 
 # How many notes a room has -- a bare, non-bucketed figure, for the bundle
 # test that needs a member pooling refuses.
 figure room.notes:
     display "{room} notes"
-    depends:
-        n = room_note.by_room:{room}
-    calculate:
-        count(n)
+    select count(*)
+    from room_note
+    group by room_id
 """
 
 AT = 1_787_572_800_000.0  # 2026-08-24T12:00Z

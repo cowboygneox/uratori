@@ -68,32 +68,25 @@ fact shop_limit:
     courier_id as text
     orders as number
 
-group shop_order.carried_by from courier_id
 filter shop_order.open where status != "delivered"
-group shop_limit.set_for from courier_id
-group shop_order.from_depot from depot_id
 
-measure shop_limit.orders_allowed = orders in count
 
 # How many orders this courier is cleared to hold at once.
 figure shop_courier.hand_limit:
     display "{shop_courier} may hold {value}"
 
-    depends:
-        set = shop_limit.set_for:{shop_courier}
-
-    calculate:
-        sum(shop_limit.orders_allowed over set)
+    unit count
+    select sum(orders)
+    from shop_limit
+    group by courier_id
 
 # How many orders this courier is carrying right now.
 figure shop_courier.carrying:
     display "{shop_courier} has {value} in hand"
-
-    depends:
-        mine = shop_order.carried_by:{shop_courier} & shop_order.open
-
-    calculate:
-        count(mine)
+    select count(*)
+    from shop_order
+    where open
+    group by courier_id
 '''
 
 # The shape the dial used to serve: a number computed against a threshold
@@ -104,12 +97,10 @@ SPARE = '''
 figure shop_courier.spare:
     display "{shop_courier} has room for {value} more"
     unit count
-
-    depends:
-        mine = shop_order.carried_by:{shop_courier} & shop_order.open
-
-    calculate:
-        shop_courier.hand_limit - count(mine)
+    select shop_courier.hand_limit - count(*)
+    from shop_order
+    where open
+    group by courier_id
 '''
 
 
@@ -198,23 +189,19 @@ def test_a_figure_named_outright_must_share_the_scope() -> None:
 # How many orders this depot has out.
 figure shop_depot.out:
     display "{shop_depot} has {value} out"
-
-    depends:
-        theirs = shop_order.from_depot:{shop_depot} & shop_order.open
-
-    calculate:
-        count(theirs)
+    select count(*)
+    from shop_order
+    where open
+    group by depot_id
 
 # A courier's count against a depot's figure.
 figure shop_courier.crossed:
     display "{value}"
     unit count
-
-    depends:
-        mine = shop_order.carried_by:{shop_courier} & shop_order.open
-
-    calculate:
-        shop_depot.out - count(mine)
+    select shop_depot.out - count(*)
+    from shop_order
+    where open
+    group by courier_id
 ''',
         "shop_depot",
         "id spaces",
@@ -230,12 +217,10 @@ def test_a_figure_may_not_name_itself() -> None:
 figure shop_courier.recursive:
     display "{value}"
     unit count
-
-    depends:
-        mine = shop_order.carried_by:{shop_courier} & shop_order.open
-
-    calculate:
-        shop_courier.recursive - count(mine)
+    select shop_courier.recursive - count(*)
+    from shop_order
+    where open
+    group by courier_id
 ''',
         "shop_courier.recursive",
     )
@@ -251,12 +236,10 @@ def test_a_calculation_may_not_name_a_dial() -> None:
 figure shop_courier.dialled:
     display "{value}"
     unit count
-
-    depends:
-        mine = shop_order.carried_by:{shop_courier} & shop_order.open
-
-    calculate:
-        limits.carrying.over - count(mine)
+    select limits.carrying.over - count(*)
+    from shop_order
+    where open
+    group by courier_id
 ''',
         "limits.carrying.over",
         "tenant dial",
@@ -360,12 +343,10 @@ def test_a_literal_threshold_still_compiles() -> None:
 figure shop_courier.spare_five:
     display "{value}"
     unit count
-
-    depends:
-        mine = shop_order.carried_by:{shop_courier} & shop_order.open
-
-    calculate:
-        5 - count(mine)
+    select 5 - count(*)
+    from shop_order
+    where open
+    group by courier_id
 '''
     )
     assert lib.figure("shop_courier.spare_five") is not None
@@ -377,7 +358,7 @@ def test_a_literal_and_a_figure_hash_differently() -> None:
     other under a version claiming nothing moved."""
     a = compile_world(SPARE).figure("shop_courier.spare")
     b = compile_world(
-        SPARE.replace("shop_courier.hand_limit - count(mine)", "5 - count(mine)")
+        SPARE.replace("shop_courier.hand_limit - count(*)", "5 - count(*)")
     ).figure("shop_courier.spare")
     assert a is not None and b is not None
     assert a.version != b.version

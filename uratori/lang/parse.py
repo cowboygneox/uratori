@@ -10,7 +10,7 @@ alternatives, and a parser has neither the library nor the vocabulary to do it.
 from __future__ import annotations
 
 from dataclasses import replace
-from typing import Literal
+from typing import Literal, NoReturn, cast
 
 from ..windows import (
     WindowError,
@@ -21,35 +21,28 @@ from ..windows import (
 )
 from .ast import (
     AbsenceTest,
+    Agg,
+    And,
     Arith,
     ArithOperator,
-    BucketAll,
-    BucketScope,
-    BucketStat,
     BundleDecl,
     BundleMember,
     ByAge,
-    ByComposite,
-    ByField,
+    ByCompare,
     ByPredicate,
     ByPresence,
     CalcExpr,
-    Combine,
     Comparison,
+    Cond,
     Condition,
-    Coord,
-    Count,
     CountDecl,
     DaysBetween,
     Decl,
     DeclaredUnit,
     Document,
-    DurationMeasure,
-    Extreme,
     FactDecl,
     FactField,
     FieldDecl,
-    FieldMeasure,
     FigureDecl,
     FlagDecl,
     IndexBy,
@@ -57,39 +50,30 @@ from .ast import (
     IndexField,
     Join,
     Ladder,
-    ListOf,
-    LiveSource,
-    MeasureDecl,
-    MeasureUnit,
-    MomentMeasure,
-    NamedSet,
+    Named,
+    Not,
     Number,
+    Or,
     Part,
     Pick,
     ProjectDecl,
+    Query,
     ReadDecl,
     ReadingBand,
     ReadingDecl,
-    ReadingSet,
-    Requirement,
+    ReadingQuery,
     Rung,
-    SetExpr,
-    SetIndex,
-    SetOp,
-    SetRef,
     Setting,
     SortDecl,
-    Spread,
-    Statistic,
+    Stat,
     StatisticFn,
-    Sum,
     SummariseDecl,
+    Test,
     Text,
     Through,
     TotalDecl,
     Truncation,
     ValueDecl,
-    WindowedSource,
     Zone,
 )
 from .lex import SyntaxError_, Token, lex, prose_above
@@ -115,7 +99,48 @@ _STATISTICS: frozenset[str] = frozenset(
         "percentile",
     }
 )
-_COMPARISONS: frozenset[str] = frozenset({">=", ">", "<=", "<", "==", "!="})
+_COMPARISONS: frozenset[str] = frozenset({">=", ">", "<=", "<", "=", "==", "!="})
+
+_LONGEST = 200
+"""The longest text a condition may compare with. It is part of what the
+condition is filed under, and a database index has a limit of its own."""
+
+_MOST = 100
+"""The most tests one `where` may make: each is kept up to date separately."""
+
+_CLAUSES: frozenset[str] = frozenset({"select", "from", "where", "group"})
+
+_ONLY_IN_SQL: dict[str, str] = {
+    "join": "There is no `join`. A figure reads one kind of record. Follow a field to "
+    "another record in the `group by` (`team through nfl_team.abbrs.abbr`), or name a "
+    "figure over the other kind in the `select`.",
+    "having": "There is no `having`. A figure keeps a value for everybody. Leave rows out "
+    "where they are shown, in a projection: `omit when wins < 3`.",
+    "order": "A figure is one value each, so it has no order. A projection sorts them: "
+    "`order by wins descending`.",
+    "limit": "A figure keeps a value for everybody, so it has no `limit`. A projection "
+    "decides how many are shown.",
+    "union": "There is no `union`. Make each half a figure and add them: "
+    "`select team.home + team.away`.",
+}
+"""What people who know SQL reach for, and what to write here."""
+
+_RETIRED: dict[str, str] = {
+    "group": "`group` is not declared on its own any more. Say it in the figure that needs "
+    "it: `group by courier`, or `group by courier, month(delivered_at)`.",
+    "measure": "`measure` is not declared on its own any more. Write the field or the gap "
+    "between two times where it is used: `select sum(weight)`, "
+    "`select list(delivered_at - placed_at)`.",
+    "index": "`index` is not a word here. Name a shared condition with `filter`, and write a "
+    "grouping in the figure that needs it: `group by courier`.",
+    "depends": "`depends:` is now three clauses: `from order`, `where open`, "
+    "`group by courier`. A second set of records is a second figure.",
+    "calculate": "`calculate:` is now `select`: `select count(*)`, or `select median` over a "
+    "figure's stored values.",
+    "combine": "`combine:` is now `select`: `select sum(<figure>)`.",
+    "sort": "`sort by` is now `order by`.",
+}
+"""What the language said before it had `select`, and what it says now."""
 
 _CALLS: frozenset[str] = frozenset(
     {
@@ -212,6 +237,9 @@ class _Parser:
     def __init__(self, tokens: list[Token]) -> None:
         self._tokens = tokens
         self._at = 0
+        self._aggregates = False
+        self._tests = 0
+        """Inside a `select`, where `sum(points)` is over the query's records."""
 
     # ------------------------------------------------------------ cursor --
 
@@ -294,6 +322,8 @@ class _Parser:
             return
         if self._is("eof") or self._is("dedent"):
             return
+        if self._aggregates and self._is("name"):
+            self._not_on_this_line()
         raise self._error(f"expected the end of the line, got {self._describe()}")
 
     def _skip_newlines(self) -> None:
@@ -309,15 +339,13 @@ class _Parser:
             tok = self._peek()
             if tok.kind != "name":
                 raise self._error(
-                    'expected "fact", "group", "filter", "measure", "figure", "reading", '
-                    f'"projection", "summarise" or "bundle", got {self._describe()}'
+                    'expected "fact", "filter", "figure", "reading", "projection", '
+                    f'"summarise" or "bundle", got {self._describe()}'
                 )
             if tok.value == "fact":
                 doc.decls.append(self._fact())
-            elif tok.value in ("group", "filter"):
-                doc.decls.append(self._index(tok.value))
-            elif tok.value == "measure":
-                doc.decls.append(self._measure())
+            elif tok.value == "filter":
+                doc.decls.append(self._filter())
             elif tok.value == "figure":
                 doc.decls.append(self._figure())
             elif tok.value == "reading":
@@ -339,22 +367,18 @@ class _Parser:
                     "after the thing it produces, and this one produces a projection.",
                     tok.line,
                 )
-            # `index` was one keyword for two different questions, and the name
-            # said neither. Named rather than silently accepted, for the same
-            # reason `project` is: a `.fig` written against the old spelling
-            # should say what to change, not fail as "expected a declaration".
-            elif tok.value == "index":
+            elif tok.value in _RETIRED:
+                raise self._error(_RETIRED[tok.value], tok.line)
+            elif tok.value.lower() == "select":
                 raise self._error(
-                    '"index" split into "group" and "filter". A group fans records '
-                    "out by a field (`group code_change.by_author from ...`); a "
-                    "filter narrows to the records matching a test "
-                    "(`filter code_change.open where ...`).",
-                    tok.line,
+                    "A query here has a name, so its answer can be kept up to date and "
+                    "used by others. Put `figure nfl_team.wins:` above this, say in a `#` "
+                    "line what it means, and indent the query under it."
                 )
             else:
                 raise self._error(
-                    'expected "fact", "group", "filter", "measure", "figure", "reading", '
-                    f'"projection", "summarise" or "bundle", got {self._describe()}'
+                    'expected "fact", "filter", "figure", "reading", "projection", '
+                    f'"summarise" or "bundle", got {self._describe()}'
                 )
             self._skip_newlines()
         return doc
@@ -527,86 +551,48 @@ class _Parser:
 
     # ------------------------------------------------------------- index --
 
-    def _index(self, keyword: str) -> IndexDecl:
-        # Two keywords, one production, because the shapes share everything but
-        # the spec: `group` fans records out by a field, `filter` narrows to
-        # the records matching a test. The old `index` covered both, and the
-        # word said neither -- so each keyword now *requires* its own tail,
-        # and wearing the other one is refused by name below.
+    def _filter(self) -> IndexDecl:
+        """`filter order.open where status != "delivered"`: a condition with a
+        name, for one that several definitions share."""
         line = self._peek().line
-        self._keyword(keyword)
-        example = "code_change.by_author" if keyword == "group" else "code_change.open"
-        name = self._name(f"a {keyword} name, e.g. {example}")
-        kind = self._prefix_of(name, f"a {keyword}", line)
+        self._keyword("filter")
+        name = self._name("a filter name, e.g. code_change.open")
+        kind = self._prefix_of(name, "a filter", line)
 
-        # `keyed as` sits next to the name because it qualifies the *kind*
-        # rather than the bucketing, and a reader meets it in the order it
-        # matters: these records are keyed like that kind's, and here is how
-        # they are bucketed.
+        # Beside the name because it qualifies the *kind*: these records are
+        # keyed like that kind's.
         keyed_as: str | None = None
         if self._at_word("keyed"):
             self._next()
             self._keyword("as")
             keyed_as = self._name("the fact kind whose ids these records use")
 
-        # The pointer repeats a `keyed as` so following the advice verbatim
-        # does not silently drop the id-space claim.
-        keyed = f" keyed as {keyed_as}" if keyed_as is not None else ""
-        spec: IndexBy
-        if keyword == "group":
-            if self._at_word("where"):
-                raise self._error(
-                    f"a group fans records out by a field, so it takes `from`. "
-                    f"One bucket holding the records that match a test is a "
-                    f"filter -- write `filter {name}{keyed} where ...`."
-                )
-            if not self._at_word("from"):
-                raise self._error(
-                    f'expected "from" after the group name, got {self._describe()}'
-                )
-            self._next()
-            spec = self._index_from()
-        else:
-            if self._at_word("from"):
-                raise self._error(
-                    f"a filter narrows to the records matching a test, so it "
-                    f"takes `where`. Bucketing every record by a field is a "
-                    f"group -- write `group {name}{keyed} from ...`."
-                )
-            if not self._at_word("where"):
-                raise self._error(
-                    f'expected "where" after the filter name, got {self._describe()}'
-                )
-            self._next()
-            spec = self._index_where()
+        if not self._at_word("where"):
+            raise self._error(
+                f'expected "where" after the filter name, got {self._describe()}'
+            )
+        self._next()
+        self._one_plain_test(name)
+        spec = self._index_where()
 
         label: str | None = None
         if self._at_word("label"):
             self._next()
-            label = self._string('a label, e.g. "authored by"')
+            label = self._string('a label, e.g. "still open"')
+        if self._at_word("and") or self._at_word("or"):
+            raise self._error(
+                f"a filter names one condition. Give each its own name and put them "
+                f"together where they are used: `where {name.split('.', 1)[1]} "
+                f"{self._peek().value} ...`."
+            )
         self._end_of_line()
         return IndexDecl(
             name=name, kind=kind, spec=spec, keyed_as=keyed_as, label=label, line=line
         )
 
-    def _index_from(self) -> IndexBy:
-        if self._at_op("("):
-            self._next()
-            parts: list[IndexField] = [self._index_field()]
-            while self._at_op(","):
-                self._next()
-                parts.append(self._index_field())
-            self._punct(")")
-            return ByComposite(parts=tuple(parts))
-        return ByField(part=self._index_field())
-
     def _index_field(self) -> IndexField:
-        line = self._peek().line
         path = self._name("a field to bucket by")
         through: Through | None = None
-        truncate: Truncation | None = None
-        select: str | None = None
-        zone: Zone | None = None
 
         if self._at_word("through"):
             self._next()
@@ -619,103 +605,97 @@ class _Parser:
                 )
             through = Through(kind=kind, path=rest)
 
-        until: str | None = None
-        ahead_only = False
-        if self._at_word("until"):
-            # `starts_at until ends_at by week` -- a span rather than an
-            # instant. Read before `by`, because the grain applies to the pair.
-            self._next()
-            until = self._name("the field holding the far end of the span")
-
-        overdue_to_current = False
         if self._at_word("by"):
-            self._next()
-            truncate, select = self._bucket_rule()
-            if self._at_word("excluding"):
-                # `excluding weeks gone`. The plural is written out and checked
-                # against the grain rather than accepted as noise: it is the
-                # only part of the clause a reader can use to tell what is being
-                # dropped, and "excluding days gone" on a week rule would read
-                # as a finer promise than the rule can keep.
-                self._next()
-                if until is None:
-                    raise self._error(
-                        '"excluding ... gone" drops buckets that have already passed, '
-                        "which only means something for a span. Write it after "
-                        "`<from> until <to> by <grain>`.",
-                        line,
-                    )
-                plural = self._name("the grain being dropped, e.g. `weeks`")
-                if truncate is None or plural != f"{truncate}s":
-                    wanted = f"{truncate}s" if truncate is not None else "<grain>s"
-                    raise self._error(
-                        f'"excluding {plural} gone" does not match this rule\'s grain. '
-                        f"Write `excluding {wanted} gone`, so the clause says what is "
-                        "actually being dropped.",
-                        line,
-                    )
-                self._keyword("gone")
-                ahead_only = True
-            if self._at_word("carrying"):
-                # `carrying overdue weeks`. The new clause that captures fully-past
-                # spans in the current period. The plural is validated the same way
-                # `excluding ... gone` is.
-                self._next()
-                self._keyword("overdue")
-                if until is None:
-                    raise self._error(
-                        '"carrying overdue ..." puts fully-past spans in the current '
-                        "period, which only means something for a span. Write it after "
-                        "`<from> until <to> by <grain>`.",
-                        line,
-                    )
-                plural = self._name("the grain being carried, e.g. `weeks`")
-                if truncate is None or plural != f"{truncate}s":
-                    wanted = f"{truncate}s" if truncate is not None else "<grain>s"
-                    raise self._error(
-                        f'"carrying overdue {plural}" does not match this rule\'s grain. '
-                        f"Write `carrying overdue {wanted}`, so the clause says what is "
-                        "actually being carried.",
-                        line,
-                    )
-                overdue_to_current = True
-            if self._at_word("in"):
-                self._next()
-                if self._peek().kind == "string":
-                    # `by day in "Asia/Tokyo"` -- one calendar for the board,
-                    # written where a reader can see it. The argument is the
-                    # one that keeps a literal threshold legal: a value in the
-                    # definition is not a control outside it, and moving it
-                    # forks the version. Reaching this through a field meant
-                    # copying one word onto every record of a roster kind,
-                    # where a subject missing it falls into no bucket.
-                    zone = Zone(kind=None, field=None, named=self._next().value)
-                else:
-                    named = self._name(
-                        "the record and field carrying the calendar (e.g. "
-                        'team_person.timezone), or one written out ("Asia/Tokyo")'
-                    )
-                    kind, _, field = named.partition(".")
-                    if not field:
-                        raise self._error(
-                            f'"{named}" needs a kind and a field -- '
-                            "`team_person.timezone` -- or quotes, if every subject "
-                            'shares one calendar: `in "Asia/Tokyo"`. What it may not '
-                            "be is a tenant dial: one dial cut every board's days on "
-                            "somebody else's midnight.",
-                            line,
-                        )
-                    zone = Zone(kind=kind, field=field)
+            raise self._error(
+                f"a time is written `day({path})`, `month({path})` and so on, not "
+                f"`{path} by day`."
+            )
+        return IndexField(field=path, through=through)
 
-        return IndexField(
-            field=path,
-            through=through,
-            truncate=truncate,
-            select=select,
-            zone=zone,
-            until=until,
-            ahead_only=ahead_only,
-            overdue_to_current=overdue_to_current,
+    def _rule_tail(self, part: IndexField, line: int) -> IndexField:
+        """What may follow a time rule: the clips of a span, and the calendar."""
+        truncate, until = part.truncate, part.until
+        zone: Zone | None = None
+        ahead_only = False
+        overdue_to_current = False
+        if self._at_word("excluding"):
+            # `excluding weeks gone`. The plural is written out and checked
+            # against the grain rather than accepted as noise: it is the
+            # only part of the clause a reader can use to tell what is being
+            # dropped, and "excluding days gone" on a week rule would read
+            # as a finer promise than the rule can keep.
+            self._next()
+            if until is None:
+                raise self._error(
+                    '"excluding ... gone" drops buckets that have already passed, '
+                    "which only means something for a span. Write it after "
+                    "`<grain>(<from> until <to>)`.",
+                    line,
+                )
+            plural = self._name("the grain being dropped, e.g. `weeks`")
+            if truncate is None or plural != f"{truncate}s":
+                wanted = f"{truncate}s" if truncate is not None else "<grain>s"
+                raise self._error(
+                    f'"excluding {plural} gone" does not match this rule\'s grain. '
+                    f"Write `excluding {wanted} gone`, so the clause says what is "
+                    "actually being dropped.",
+                    line,
+                )
+            self._keyword("gone")
+            ahead_only = True
+        if self._at_word("carrying"):
+            # `carrying overdue weeks`. The new clause that captures fully-past
+            # spans in the current period. The plural is validated the same way
+            # `excluding ... gone` is.
+            self._next()
+            self._keyword("overdue")
+            if until is None:
+                raise self._error(
+                    '"carrying overdue ..." puts fully-past spans in the current '
+                    "period, which only means something for a span. Write it after "
+                    "`<grain>(<from> until <to>)`.",
+                    line,
+                )
+            plural = self._name("the grain being carried, e.g. `weeks`")
+            if truncate is None or plural != f"{truncate}s":
+                wanted = f"{truncate}s" if truncate is not None else "<grain>s"
+                raise self._error(
+                    f'"carrying overdue {plural}" does not match this rule\'s grain. '
+                    f"Write `carrying overdue {wanted}`, so the clause says what is "
+                    "actually being carried.",
+                    line,
+                )
+            overdue_to_current = True
+        if self._at_word("in"):
+            self._next()
+            if self._peek().kind == "string":
+                # `by day in "Asia/Tokyo"` -- one calendar for the board,
+                # written where a reader can see it. The argument is the
+                # one that keeps a literal threshold legal: a value in the
+                # definition is not a control outside it, and moving it
+                # forks the version. Reaching this through a field meant
+                # copying one word onto every record of a roster kind,
+                # where a subject missing it falls into no bucket.
+                zone = Zone(kind=None, field=None, named=self._next().value)
+            else:
+                named = self._name(
+                    "the record and field carrying the calendar (e.g. "
+                    'team_person.timezone), or one written out ("Asia/Tokyo")'
+                )
+                kind, _, field = named.partition(".")
+                if not field:
+                    raise self._error(
+                        f'"{named}" needs a kind and a field -- '
+                        "`team_person.timezone` -- or quotes, if every subject "
+                        'shares one calendar: `in "Asia/Tokyo"`. What it may not '
+                        "be is a tenant dial: one dial cut every board's days on "
+                        "somebody else's midnight.",
+                        line,
+                    )
+                zone = Zone(kind=kind, field=field)
+
+        return replace(
+            part, zone=zone, ahead_only=ahead_only, overdue_to_current=overdue_to_current
         )
 
     _GRAINS: tuple[str, ...] = ("minute", "hour", "day", "week", "month", "quarter")
@@ -778,8 +758,29 @@ class _Parser:
             "this sequence."
         )
 
+    def _one_plain_test(self, name: str) -> None:
+        """A filter is one comparison; what joins them is said where it is used."""
+        leaf = name.split(".", 1)[1]
+        after = self._tokens[self._at + 1]
+        if self._at_word("not") or self._at_op("("):
+            raise self._error(
+                "a filter is one comparison, such as `filter "
+                f"{name} where status = \"open\"`. Where it is used it can be turned round: "
+                f"`where not {leaf}`."
+            )
+        if self._is("name") and after.kind == "name" and after.value == "in":
+            raise self._error(
+                "a filter is one comparison, and `in` is several. Write the list in the "
+                f"`where` that needs it: `where {self._peek().value} in (...)`."
+            )
+        if self._is("name") and after.kind in ("newline", "eof"):
+            raise self._error(
+                f"a filter is a comparison. Write `{self._peek().value} = true`."
+            )
+
     def _index_where(self) -> IndexBy:
         field = self._name("a field to test")
+        self._not_how_sql_tests(field)
 
         if self._at_word("is"):
             self._next()
@@ -843,81 +844,100 @@ class _Parser:
                 local=local,
             )
 
-        if self._at_op("==") or self._at_op("!="):
+        for op in (">=", "<=", ">", "<"):
+            if self._at_op(op):
+                self._next()
+                number = self._written_number()
+                if number is None:
+                    raise self._error(
+                        f"`{op}` compares with a written number, got {self._describe()}. "
+                        "For a time, say how old: `placed older than 20 days`. To compare "
+                        "two fields or two totals, make each a figure and compare those "
+                        "in a `when`."
+                    )
+                return ByCompare(field=field, op=op, value=number)
+
+        if self._at_op("=") or self._at_op("==") or self._at_op("!="):
             symbol = self._next().value
+            if self._is("name") and self._peek().value.lower() == "null":
+                raise self._error(
+                    f"There is no `null`. Write `{field} is {'' if symbol == '!=' else 'not '}set`."
+                )
             value, quoted = self._predicate_value()
             return ByPredicate(
-                field=field, op="==" if symbol == "==" else "!=", value=value, quoted=quoted
+                field=field, op="!=" if symbol == "!=" else "==", value=value, quoted=quoted
             )
 
         raise self._error(
-            f'expected "==", "!=", "is set", "older than" or "younger than", got '
+            'expected a comparison ("=", "!=", ">", ">=", "<", "<="), "in", "is set", '
+            '"older than" or "younger than", got '
             f"{self._describe()}"
         )
+
+    def _not_how_sql_tests(self, field: str) -> None:
+        """What SQL would have next, answered with how it is said here."""
+        after = self._tokens[self._at + 1].value if not self._is("eof") else ""
+        word = self._peek().value.lower() if self._is("name") else ""
+        then = ""
+        if word == "is" and after == "not":
+            then = self._tokens[self._at + 2].value.lower()
+        if word == "is" and (after.lower() == "null" or then == "null"):
+            said = f"{field} is {'not ' if after.lower() == 'null' else ''}set"
+            raise self._error(f"There is no `null`. Write `{said}`.")
+        if word == "is" and after in ("true", "false"):
+            raise self._error(f"Write `{field} = {after}`.")
+        if word == "not":
+            raise self._error(
+                f"`not` goes in front of the whole condition: `not {field} {after} ...`."
+            )
+        if word == "between":
+            raise self._error(
+                f"There is no `between`. Write both ends: `{field} >= 1 and {field} <= 5`."
+            )
+        if word in ("like", "ilike"):
+            raise self._error(
+                f"There is no `{word}`. A condition compares a whole value: "
+                f"`{field} = \"...\"`, or `{field} in (\"...\", \"...\")`."
+            )
+        if self._at_op("("):
+            raise self._error(
+                f"`where` tests a field of each record, so `{field}(...)` cannot go in it. "
+                "To test a number worked out over records, make it a figure and compare "
+                "that in a `when`, or in a projection's `omit when`."
+            )
+        if self._at_op("<") and after == ">":
+            raise self._error(f"Write `{field} != ...`.")
+
+    def _written_number(self) -> float | None:
+        """The number that comes next, its minus sign included, if one does."""
+        if self._is("number"):
+            return float(self._next().value)
+        if self._at_op("-") and self._tokens[self._at + 1].kind == "number":
+            self._next()
+            return -float(self._next().value)
+        return None
 
     def _predicate_value(self) -> tuple[str, bool]:
         tok = self._peek()
         if tok.kind == "string":
+            if len(tok.value) > _LONGEST:
+                raise self._error(
+                    f"A value a condition compares with may be {_LONGEST} characters long, and "
+                    f"this is {len(tok.value)}. Test a shorter field, such as an id or a status."
+                )
             return self._next().value, True
         if tok.kind == "name" and tok.value in ("true", "false"):
             return self._next().value, False
-        if tok.kind == "number":
+        raw = self._written_number()
+        if raw is not None:
             # Normalised to the exact string a bucket key uses (`3.0` -> `3`),
             # because the comparison at evaluation is between strings: written
             # raw, a trailing `.0` produced a predicate that matched nothing,
             # for ever, with nothing thrown.
-            raw = float(self._next().value)
             return (str(int(raw)) if raw.is_integer() else str(raw)), False
         raise self._error(
             f"expected a quoted value, a number, true or false, got {self._describe()}"
         )
-
-    # ----------------------------------------------------------- measure --
-
-    def _measure(self) -> MeasureDecl:
-        line = self._peek().line
-        self._keyword("measure")
-        name = self._name("a measure name, e.g. code_change.open_seconds")
-        kind = self._prefix_of(name, "a measure", line)
-        self._punct("=")
-
-        if self._at_word("moment"):
-            self._next()
-            moment = self._name("a field holding an instant")
-            self._end_of_line()
-            return MomentMeasure(name=name, kind=kind, moment=moment, line=line)
-
-        first = self._name("a field, or the word now")
-        if self._at_op("-"):
-            self._next()
-            earlier = self._name("the earlier moment")
-            self._end_of_line()
-            return DurationMeasure(
-                name=name, kind=kind, later=first, earlier=earlier, clock=first == "now", line=line
-            )
-
-        if first == "now":
-            raise self._error(
-                '"now" is the clock, so it only means something subtracted from: '
-                "`measure code_review_request.waiting_seconds = now - requestedAt`.",
-                line,
-            )
-
-        self._keyword("in")
-        unit = self._name('a unit: "effort", "count" or "amount"')
-        if unit not in _MEASURE_UNITS:
-            raise self._error(
-                f'"{unit}" is not a measure unit. A field measure reads whatever the record '
-                'carries, so it has to say what the number is: "effort" for seconds of '
-                'working time, "count" for a tally, "amount" for a quantity like money, '
-                "tokens or bytes.",
-                line,
-            )
-        self._end_of_line()
-        measure_unit: MeasureUnit = (
-            "effort" if unit == "effort" else ("amount" if unit == "amount" else "count")
-        )
-        return FieldMeasure(name=name, kind=kind, field=first, unit=measure_unit, line=line)
 
     # ------------------------------------------------------------ figure --
 
@@ -927,42 +947,38 @@ class _Parser:
         name = self._name("a figure name, e.g. team_person.open_mrs")
         self._prefix_of(name, "a figure", line)
 
-        across: str | None = None
-        bucketed = False
-        # `bucketed` and `across` are the two things a figure can say about
-        # its second key part, and they are mutually exclusive by grammar as
-        # well as by rule: a bucket of time has no roster and no name, so it
-        # is not a dimension. Accepted in either order because directive
-        # order is free everywhere else in this language and a reader should
-        # not have to remember an exception.
-        while self._at_word("across") or self._at_word("bucketed"):
-            if self._at_word("bucketed"):
-                self._next()
-                if bucketed:
-                    raise self._error(
-                        f"figure {name} says `bucketed` twice.", line
-                    )
-                bucketed = True
-                continue
-            self._next()
-            across = self._name("the fact kind this is split across")
-
+        if self._at_word("bucketed") or self._at_word("across"):
+            word = self._peek().value
+            raise self._error(
+                f"`{word}` is not written here any more. The `group by` says it: "
+                + (
+                    "`group by courier, month(delivered_at)`."
+                    if word == "bucketed"
+                    else "`group by courier, depot_id as depot`."
+                )
+            )
         self._punct(":")
         self._end_of_line()
         self._expect("indent", "an indented block after the figure name")
 
         display = ""
         unit: DeclaredUnit | None = None
-        sets: list[NamedSet] = []
-        combines: list[Combine] = []
         calculate: CalcExpr | None = None
         carried = False
         band: CalcExpr | None = None
         seen: set[str] = set()
 
+        query: Query | None = None
         while not self._is("dedent") and not self._is("eof"):
             word = self._peek().value
-            if word == "band":
+            if word in _CLAUSES:
+                self._once(seen, "group by" if word == "group" else word, name)
+                if word == "select":
+                    query = query or Query(line=line)
+                    calculate, carried = self._select()
+                else:
+                    query = self._clause(word, query or Query(line=line))
+            elif word == "band":
                 self._once(seen, "band", name)
                 band = self._band_block()
             elif word == "display":
@@ -975,26 +991,19 @@ class _Parser:
                 self._next()
                 unit = self._declared_unit()
                 self._end_of_line()
-            elif word == "depends":
-                self._once(seen, "depends", name)
-                sets = self._depends_block()
-            elif word == "combine":
-                self._once(seen, "combine", name)
-                combines = self._combine_block()
-            elif word == "calculate":
-                self._once(seen, "calculate", name)
-                calculate, carried = self._calculate_block()
             else:
+                self._not_a_block()
+                self._no_sql_here()
                 raise self._error(
-                    'expected "display", "unit", "depends", "combine", "calculate" or "band", '
-                    f"got {self._describe()}"
+                    'expected "display", "unit", "select", "from", "where", "group by" or '
+                    f'"band", got {self._describe()}'
                 )
             self._skip_newlines()
 
         self._expect("dedent", "the end of the figure block")
 
-        if calculate is None:
-            raise self._error(f"figure {name} has no calculate block, so it produces nothing.", line)
+        if calculate is None or query is None:
+            raise self._error(f"figure {name} has no `select`, so it produces nothing.", line)
         if not display:
             raise self._error(
                 f"figure {name} has no display template. Every recorded movement is rendered "
@@ -1015,15 +1024,248 @@ class _Parser:
             doc="",
             display=display,
             calculate=calculate,
-            across=across,
-            bucketed=bucketed,
             carried=carried,
             unit=unit,
-            sets=tuple(sets),
-            combines=tuple(combines),
             band=band,
+            query=query,
             line=line,
         )
+
+    # ------------------------------------------------------------- query --
+
+    def _not_a_block(self) -> None:
+        word = self._peek().value
+        if word in _RETIRED:
+            raise self._error(_RETIRED[word])
+
+    def _select(self) -> tuple[CalcExpr, bool]:
+        """What to work out: on the line, or as a ladder in a block below it."""
+        self._next()
+        if self._at_op("*"):
+            raise self._error(
+                "`select *` is every field of every record. A figure is one number: "
+                "`select count(*)`, or `select sum(<field>)`."
+            )
+        self._aggregates = True
+        try:
+            if self._is("newline"):
+                self._next()
+                self._expect("indent", "what to select, on this line or indented below it")
+                out = self._calc_body(allow_carried=True)
+                self._expect("dedent", "the end of the select")
+                return out
+            return self._calc_body(allow_carried=True)
+        finally:
+            self._aggregates = False
+
+    def _clause(self, word: str, q: Query) -> Query:
+        line = self._next().line
+        if word == "from":
+            if self._at_op("("):
+                raise self._error(
+                    "There are no subqueries. Make the inner part a figure of its own and "
+                    "name it in the `select`."
+                )
+            kind = self._name("a kind of record, e.g. nfl_team_game")
+            if "." in kind:
+                self._from_a_dotted_name(kind)
+            if self._at_op(","):
+                raise self._error(
+                    "a figure reads one kind of record. To reach another, name a figure "
+                    "over that kind in the `select`, or follow a field to it in the "
+                    "`group by`: `team through nfl_team.abbrs.abbr`."
+                )
+            q = replace(q, kind=kind, line=line)
+        elif word == "where":
+            q = replace(q, where=self._where())
+        else:
+            self._keyword("by")
+            q = self._group_by(q)
+        self._end_of_clause()
+        return q
+
+    def _from_a_dotted_name(self, source: str) -> NoReturn:
+        kind, _, called = source.partition(".")
+        raise self._error(
+            f"`from` names a kind of record. If {source} is a filter, write `from {kind}` "
+            f"and, below it, `where {called}`. If it is a figure, name it in the `select` "
+            "and leave out the `from`."
+        )
+
+    def _end_of_clause(self) -> None:
+        if self._is("name"):
+            self._not_on_this_line()
+        self._end_of_line()
+
+    def _not_on_this_line(self) -> None:
+        self._no_sql_here()
+        if self._peek().value in (*_CLAUSES, "band", "unit", "display"):
+            raise self._error(f"Start a new line before `{self._peek().value}`.")
+
+    def _no_sql_here(self) -> None:
+        """Answer a word SQL has and this has not, or has in lowercase only."""
+        word = self._peek().value
+        low = word.lower()
+        if word != low and (low in _CLAUSES or low in ("and", "or", "not", "by")):
+            raise self._error(f"Write `{low}` in lowercase.")
+        if low in _ONLY_IN_SQL:
+            raise self._error(_ONLY_IN_SQL[low])
+        if low == "as":
+            raise self._error(
+                "Leave out `as ...`. A figure goes by the name in its first line, and there "
+                "is one kind of record, so neither needs another."
+            )
+        if low in ("left", "right", "inner", "outer", "cross"):
+            raise self._error(_ONLY_IN_SQL["join"])
+
+    def _where(self) -> Cond:
+        self._tests = 0
+        return self._or()
+
+    def _one_more_test(self) -> None:
+        self._tests += 1
+        if self._tests > _MOST:
+            raise self._error(
+                f"A `where` may make {_MOST} tests, and this makes more. Each is kept up to "
+                "date on its own. Put a field on the record that says which these are, and "
+                "test that."
+            )
+
+    def _or(self) -> Cond:
+        left = self._and()
+        while self._at_word("or"):
+            line = self._next().line
+            left = Or(left, self._and(), line)
+        return left
+
+    def _and(self) -> Cond:
+        left = self._not()
+        while self._at_word("and"):
+            line = self._next().line
+            left = And(left, self._not(), line)
+        return left
+
+    def _not(self) -> Cond:
+        line = self._peek().line
+        self._one_more_test()
+        if self._at_word("not"):
+            self._next()
+            return Not(self._not(), line)
+        if self._at_op("("):
+            self._next()
+            inner = self._or()
+            self._punct(")")
+            return inner
+        after = self._tokens[self._at + 1] if self._is("name") else self._peek()
+        if after.kind in ("newline", "dedent", "eof") or after.value in ("and", "or", ")"):
+            return Named(self._name("a condition"), line)
+        if after.kind == "name" and after.value == "in":
+            field = self._next().value
+            self._next()
+            self._punct("(")
+            out: Cond | None = None
+            while True:
+                self._one_more_test()
+                value, quoted = self._predicate_value()
+                one = Test(ByPredicate(field=field, op="==", value=value, quoted=quoted), line)
+                out = one if out is None else Or(out, one, line)
+                if not self._at_op(","):
+                    break
+                self._next()
+            self._punct(")")
+            return out
+        return Test(self._index_where(), line)
+
+    def _group_by(self, q: Query) -> Query:
+        parts: list[IndexField] = []
+        while True:
+            part, named = self._group_part()
+            if named is not None:
+                if len(parts) != 1:
+                    raise self._error(
+                        "`as` names the kind of the second thing grouped by. The first is "
+                        "whose figure it is, and the figure's own name says that."
+                    )
+                q = replace(q, dimension=named)
+            parts.append(part)
+            if not self._at_op(","):
+                return replace(q, group=tuple(parts))
+            self._next()
+
+    def _group_part(self) -> tuple[IndexField, str | None]:
+        """`team`, `team through nfl_team.abbrs.abbr`, `season as nfl_season`,
+        or a time: `day(kickoff) in nfl_team.timezone`."""
+        timed = self._is("number") or (
+            self._is("name")
+            and (
+                (self._peek().value in self._GRAINS and self._peek_at(1, "op", "("))
+                or (
+                    self._peek().value in self._ORDINALS
+                    and self._tokens[self._at + 1].kind == "name"
+                    and self._tokens[self._at + 1].value not in ("through", "as", "until")
+                )
+            )
+        )
+        if not timed:
+            part = self._index_field()
+            if self._at_op("("):
+                raise self._error(
+                    f'"{part.field}" is not a way to cut time. Those are: '
+                    f"{', '.join(f'`{grain}(...)`' for grain in self._GRAINS)}, "
+                    "`15 minutes(...)`, and `first monday of month(...)`."
+                )
+            if self._at_word("as"):
+                self._next()
+                return part, self._name("a kind of record")
+            if self._at_word("until"):
+                raise self._error(
+                    "a stretch of time is cut into days, weeks, months or quarters: "
+                    f"`week({part.field} until <the end>)`."
+                )
+            return part, None
+        truncate, select = self._bucket_rule()
+        self._punct("(")
+        field = self._name("the field holding the time")
+        until: str | None = None
+        if self._at_word("until"):
+            self._next()
+            until = self._name("the field holding the far end of the span")
+        self._punct(")")
+        part = self._rule_tail(
+            IndexField(field=field, truncate=truncate, select=select, until=until),
+            self._peek().line,
+        )
+        if self._at_word("as"):
+            raise self._error(
+                "`as` names the kind of record a key belongs to, and a time is not a "
+                "record: it has no name and no page. Leave out the `as ...`."
+            )
+        return part, None
+
+    def _aggregate(self, name: str, line: int) -> CalcExpr:
+        self._punct("(")
+        if name == "count":
+            if not self._at_op("*"):
+                raise self._error(
+                    "`count(*)` counts the records. To count only some of them, say which "
+                    "in the `where`; for a share, divide one figure by another."
+                )
+            self._next()
+            self._punct(")")
+            return cast(CalcExpr, Agg("count", line=line))
+        field = self._name("a field of the record, or a figure")
+        minus: str | None = None
+        if self._at_op("-"):
+            self._next()
+            minus = self._name("the earlier moment")
+        if self._at_word("where") or self._at_word("over"):
+            raise self._error(
+                f"`{name}({field})` is taken over the records this figure keeps, and the "
+                "`where` below says which those are. There is one per figure: for a "
+                "second population, write a second figure."
+            )
+        self._punct(")")
+        return cast(CalcExpr, Agg(name, field, minus, line))  # type: ignore[arg-type]
 
     def _band_block(self) -> CalcExpr:
         """`band:` -- the second thing a figure answers.
@@ -1080,100 +1322,6 @@ class _Parser:
         raise self._error(
             f'"{word}" is not a unit. Those are: {", ".join(sorted(_DECLARED_UNITS))}.'
         )
-
-    def _depends_block(self) -> list[NamedSet]:
-        self._keyword("depends")
-        self._punct(":")
-        self._end_of_line()
-        self._expect("indent", "an indented block after depends")
-        out: list[NamedSet] = []
-        while not self._is("dedent") and not self._is("eof"):
-            line = self._peek().line
-            name = self._name("a set name")
-            self._punct("=")
-            out.append(NamedSet(name=name, expr=self._set_expr(), line=line))
-            self._end_of_line()
-            self._skip_newlines()
-        self._expect("dedent", "the end of the depends block")
-        return out
-
-    def _combine_block(self) -> list[Combine]:
-        self._keyword("combine")
-        self._punct(":")
-        self._end_of_line()
-        self._expect("indent", "an indented block after combine")
-        out: list[Combine] = []
-        while not self._is("dedent") and not self._is("eof"):
-            line = self._peek().line
-            name = self._name("a name for what this binds")
-            self._punct("=")
-            figure = self._name("a figure name")
-            over: str | None = None
-            if self._at_word("over"):
-                self._next()
-                over = self._name("the fact kind being summed away")
-            out.append(Combine(name=name, figure=figure, over=over, line=line))
-            self._end_of_line()
-            self._skip_newlines()
-        self._expect("dedent", "the end of the combine block")
-        return out
-
-    def _calculate_block(self) -> tuple[CalcExpr, bool]:
-        """The calculation, and whether it is carried forward.
-
-        `carried forward` is a suffix on the expression rather than a
-        directive of its own, because it is not a second thing the figure
-        does -- it says what the one calculation *means* between the buckets
-        that have records. Written as a sibling directive it would read like
-        a switch on storage, and a reader could plausibly expect a figure
-        with a `carried forward:` block and no calculate.
-        """
-        self._keyword("calculate")
-        self._punct(":")
-        self._end_of_line()
-        self._expect("indent", "an indented block after calculate")
-        expr, carried = self._calc_body(allow_carried=True)
-        self._expect("dedent", "the end of the calculate block")
-        return expr, carried
-
-    # --------------------------------------------------------------- set --
-
-    def _set_expr(self) -> SetExpr:
-        left = self._set_atom()
-        while self._at_op("&") or self._at_op("|") or self._at_op("-"):
-            line = self._peek().line
-            symbol = self._next().value
-            left = SetOp(
-                op=(
-                    "intersect"
-                    if symbol == "&"
-                    else "union"
-                    if symbol == "|"
-                    else "difference"
-                ),
-                left=left,
-                right=self._set_atom(),
-                line=line,
-            )
-        return left
-
-    def _set_atom(self) -> SetExpr:
-        line = self._peek().line
-        if self._at_op("("):
-            self._next()
-            inner = self._set_expr()
-            self._punct(")")
-            return inner
-        name = self._name("a group or filter name, or a set defined above")
-        if self._at_op(":"):
-            self._next()
-            self._punct("{")
-            variable = self._name("the scope variable")
-            self._punct("}")
-            return SetIndex(index=name, bucket=BucketScope(variable=variable), line=line)
-        if "." in name:
-            return SetIndex(index=name, bucket=BucketAll(), line=line)
-        return SetRef(name=name, line=line)
 
     # --------------------------------------------------------- expression --
 
@@ -1251,7 +1399,7 @@ class _Parser:
                 else "<"
                 if symbol == "<"
                 else "=="
-                if symbol == "=="
+                if symbol in ("=", "==")
                 else "!="
             )
             return comparison, self._calc_expr()
@@ -1290,6 +1438,10 @@ class _Parser:
             self._punct(")")
             return inner
 
+        minus = self._at_op("-") and self._tokens[self._at + 1].kind == "number"
+        if minus:
+            self._next()
+            tok = self._peek()
         if tok.kind == "number":
             self._next()
             # `6.5 days`. Parsed wherever a number is written, and *whether*
@@ -1300,7 +1452,7 @@ class _Parser:
                 if self._at_word(word):
                     scale = self._next().value
                     break
-            return Number(value=float(tok.value), line=line, scale=scale)
+            return Number(value=-float(tok.value) if minus else float(tok.value), line=line, scale=scale)
 
         if tok.kind == "string":
             self._next()
@@ -1311,8 +1463,29 @@ class _Parser:
 
         name = self._next().value
 
+        if name in ("max", "min") and self._at_op("("):
+            self._next()
+            left = self._calc_expr()
+            if self._at_op(")"):
+                raise self._error(
+                    f"`{name}(a, b)` picks between two values, and there is no {name} over "
+                    "records. Add them up (`sum`), take one by time (`latest(...)`), or keep "
+                    "a value by the day and read its best or worst from there."
+                )
+            self._punct(",")
+            right = self._calc_expr()
+            self._punct(")")
+            return Pick(
+                which="max" if name == "max" else "min", left=left, right=right, line=line
+            )
         if name in _CALLS and self._at_op("("):
-            return self._call(name, line)
+            if self._aggregates:
+                return self._aggregate(name, line)
+            raise self._error(
+                f"`{name}(...)` is taken over records, and only a figure's `select` has "
+                "any. Make it a figure and name that here.",
+                line,
+            )
 
         if name == "days" and self._at_word("from"):
             self._next()
@@ -1322,37 +1495,26 @@ class _Parser:
             return DaysBetween(frm=frm, to=to, line=line)
 
         if self._at_op(":") and self._peek_at(1, "op", "{"):
-            # `<name>:{bucket}` -- the coordinate selector. The `{` is part
-            # of the test, not just of the parse: a projection's `flag x when
-            # swing >= thresholds.blowout:` ends a condition with a colon
-            # that opens a block, and treating that as a selector turned the
-            # NFL example into a syntax error.
-            #
-            # Spelled exactly like a group's `:{scope}` because it is the
-            # same idea one stratum up: address the one cell of a keyed
-            # thing that this calculation is already standing at.
-            self._next()
-            self._punct("{")
-            variable = self._name('the coordinate variable, which is "bucket"')
-            if variable != "bucket":
-                raise self._error(
-                    f'"{variable}" is not a coordinate. A sequenced figure is read at '
-                    "`:{bucket}` -- the bucket this calculation is already at.",
-                    line,
-                )
-            if not self._at_op("}"):
-                # `:{bucket - 1}` and friends land here. Refused in the
-                # grammar rather than the checker because there is nothing
-                # to explain about a construct that does not exist.
-                raise self._error(
-                    "a coordinate selector reads the bucket this calculation is at, and "
-                    "nothing else. There is no `:{bucket - 1}`: a stored value whose "
-                    "answer needs a bucket outside the population in view cannot be "
-                    "checked against the response that carries it.",
-                    line,
-                )
-            self._punct("}")
-            return Coord(name=name, line=line)
+            raise self._error(
+                f"write `{name}` alone. A figure kept by the month, read by another kept "
+                "by the month, is read at the same month. There is no way to ask for a "
+                "different one: a stored value that needed it could not be checked against "
+                "the records it shows.",
+                line,
+            )
+
+        if self._at_op("("):
+            low = name.lower()
+            raise self._error(
+                f"Write `{low}` in lowercase." if low in _CALLS and low != name
+                else "There is no `avg`. Write `mean(...)`." if low in ("avg", "average")
+                else f"There is no `{name}(...)`. For a value that may be missing: `when "
+                "<figure> is nothing then ... otherwise ...`."
+                if low in ("coalesce", "ifnull", "nullif", "case")
+                else f"There is no `{name}(...)`. There are "
+                f"{', '.join(f'`{call}`' for call in sorted(_CALLS))}.",
+                line,
+            )
 
         # A dotted name is a figure or a field on the subject's own record; a
         # bare one is something the definition bound above. Nothing else can
@@ -1366,70 +1528,6 @@ class _Parser:
                     break
             return Setting(path=name, line=line, scale=scale)
         return Part(name=name, line=line)
-
-    def _call(self, name: str, line: int) -> CalcExpr:
-        self._punct("(")
-        if name == "count":
-            target = self._name("a set defined in depends")
-            self._punct(")")
-            return Count(set=target, line=line)
-
-        if name in ("max", "min"):
-            left = self._calc_expr()
-            self._punct(",")
-            right = self._calc_expr()
-            self._punct(")")
-            return Pick(
-                which="max" if name == "max" else "min", left=left, right=right, line=line
-            )
-
-        first = self._name("a measure or a set")
-        if name in ("mean", "median", "worst"):
-            self._keyword("over")
-            target = self._name("a set defined in depends")
-            self._punct(")")
-            return BucketStat(
-                fn="mean" if name == "mean" else "median" if name == "median" else "worst",
-                measure=first,
-                set=target,
-                line=line,
-            )
-
-        if name in ("latest", "earliest"):
-            self._keyword("over")
-            target = self._name("a set defined in depends")
-            self._punct(")")
-            return Extreme(
-                which="latest" if name == "latest" else "earliest",
-                measure=first,
-                set=target,
-                line=line,
-            )
-
-        if name == "list":
-            self._keyword("over")
-            target = self._name("a set defined in depends")
-            self._punct(")")
-            return ListOf(measure=first, set=target, line=line)
-
-        if name == "spread":
-            # `spread(<figure> over <set>)`. Only ever a figure -- there is
-            # nothing to divide about a field on a record, which is a number
-            # per record rather than a number per subject -- so unlike `sum`
-            # this needs no resolution step and says so here.
-            self._keyword("over")
-            target = self._name("a set defined in depends")
-            self._punct(")")
-            return Spread(figure=first, set=target, line=line)
-
-        # sum
-        if self._at_word("over"):
-            self._next()
-            target = self._name("a set defined in depends")
-            self._punct(")")
-            return Sum(set=target, measure=first, line=line)
-        self._punct(")")
-        return Sum(set=first, measure=None, line=line)
 
     # ----------------------------------------------------------- reading --
 
@@ -1451,14 +1549,15 @@ class _Parser:
 
         display = ""
         band: ReadingBand | None = None
-        sets: list[ReadingSet] = []
-        requires: list[Requirement] = []
-        calculate: list[Statistic] = []
+        query: ReadingQuery | None = None
         seen: set[str] = set()
 
         while not self._is("dedent") and not self._is("eof"):
             word = self._peek().value
-            if word == "display":
+            if word in _CLAUSES or word == "requires":
+                self._once(seen, "group by" if word == "group" else word, name)
+                query = self._reading_clause(word, query or ReadingQuery(line=line))
+            elif word == "display":
                 self._once(seen, "display", name)
                 self._next()
                 display = self._string("the display template")
@@ -1466,39 +1565,109 @@ class _Parser:
             elif word == "band":
                 self._once(seen, "band", name)
                 band = self._band()
-            elif word == "depends":
-                self._once(seen, "depends", name)
-                sets = self._reading_depends()
-            elif word == "requires":
-                self._once(seen, "requires", name)
-                requires = self._requires_block()
-            elif word == "calculate":
-                self._once(seen, "calculate", name)
-                calculate = self._statistics_block()
             else:
+                self._not_a_block()
+                self._no_sql_here()
                 raise self._error(
-                    'expected "display", "band", "depends", "requires" or "calculate", got '
-                    f"{self._describe()}"
+                    'expected "display", "select", "from", "where", "group by", "requires" '
+                    f'or "band", got {self._describe()}'
                 )
             self._skip_newlines()
 
         self._expect("dedent", "the end of the reading block")
         if not display:
             raise self._error(f"reading {name} has no display template.", line)
-        if not calculate:
-            raise self._error(f"reading {name} calculates nothing.", line)
+        if query is None or not query.select:
+            raise self._error(f"reading {name} has no `select`, so it says nothing.", line)
 
         return ReadingDecl(
             name=name,
             doc="",
             display=display,
             args=tuple(args),
-            sets=tuple(sets),
-            calculate=tuple(calculate),
-            requires=tuple(requires),
+            sets=(),
+            calculate=(),
             band=band,
             line=line,
+            query=query,
         )
+
+    def _reading_clause(self, word: str, q: ReadingQuery) -> ReadingQuery:
+        self._next()
+        if word == "select":
+            select = [self._stat()]
+            while self._at_op(","):
+                self._next()
+                select.append(self._stat())
+            q = replace(q, select=tuple(select))
+        elif word == "from":
+            q = replace(q, source=self._name("a figure, or a kind of record"))
+        elif word == "where":
+            q = replace(q, where=self._where())
+        elif word == "group":
+            self._keyword("by")
+            q = replace(q, group=self._group_by(Query(line=q.line)).group)
+        else:
+            self._keyword("at")
+            self._keyword("least")
+            tok = self._expect("number", "a number of values")
+            if self._at_word("value"):
+                self._next()
+            else:
+                self._keyword("values")
+            q = replace(q, least=int(float(tok.value)))
+        self._end_of_clause()
+        return q
+
+    def _stat(self) -> Stat:
+        line = self._peek().line
+        fn = self._name("a statistic")
+        if fn not in _STATISTICS:
+            raise self._error(
+                f'"{fn}" is not a statistic. Those are: {", ".join(sorted(_STATISTICS))}.', line
+            )
+        rank = self._rank("percentile 90") if fn == "percentile" else None
+        of: tuple[str, str] | None = None
+        counted = False
+        if self._at_op("("):
+            self._next()
+            if self._at_op("*"):
+                self._next()
+                counted = True
+            else:
+                later = self._name("a time, or the word now")
+                if not self._at_op("-"):
+                    raise self._error(
+                        f"a live reading measures how long: `{fn}(now - {later})`. To "
+                        "summarise a figure's stored values, name the figure in the `from` "
+                        f"and write `{fn}` alone."
+                    )
+                self._next()
+                of = (later, self._name("the earlier time"))
+            self._punct(")")
+        if self._at_word("by"):
+            raise self._error(
+                f"`{fn}` summarises the values its figure stored, one for each stretch of "
+                "time that figure is kept by, and a reading cannot cut them again. For "
+                "another cut, write a figure kept that way, `group by <subject>, "
+                "hour(<a time>)`, and read that."
+            )
+        return Stat(
+            fn=fn, rank=rank, of=of, counted=counted, line=line  # type: ignore[arg-type]
+        )
+
+    def _rank(self, example: str) -> int:
+        if not self._is("number"):
+            raise self._error(f'a percentile names its rank: "{example}".')
+        tok = self._next()
+        raw = float(tok.value)
+        if not raw.is_integer() or not (1 <= int(raw) <= 99):
+            raise self._error(
+                f'"{tok.value}" is not a percentile rank. A rank is a whole '
+                "number from 1 to 99 -- 100 is what `worst` already names, and 0 "
+                "is the minimum no reading has asked for."
+            )
+        return int(raw)
 
     def _band(self) -> ReadingBand:
         """`band [on <statistic>]:` and an indented ladder.
@@ -1546,128 +1715,6 @@ class _Parser:
             )
         return ReadingBand(ladder=ladder, on=on, line=line)
 
-    def _reading_depends(self) -> list[ReadingSet]:
-        self._keyword("depends")
-        self._punct(":")
-        self._end_of_line()
-        self._expect("indent", "an indented block after depends")
-        out: list[ReadingSet] = []
-        while not self._is("dedent") and not self._is("eof"):
-            line = self._peek().line
-            name = self._name("a set name")
-            self._punct("=")
-            source = self._name("a figure or a measure")
-            if self._at_word("in"):
-                self._next()
-                self._keyword("range")
-                out.append(
-                    ReadingSet(name=name, windowed=WindowedSource(figure=source, line=line), line=line)
-                )
-            elif self._at_word("over"):
-                self._next()
-                out.append(
-                    ReadingSet(
-                        name=name,
-                        live=LiveSource(measure=source, set=self._set_expr(), line=line),
-                        line=line,
-                    )
-                )
-            else:
-                raise self._error(
-                    f'expected "in range" or "over <set>", got {self._describe()}. A reading '
-                    "either summarises a figure's stored values over a range, or measures "
-                    "records as they stand right now."
-                )
-            self._end_of_line()
-            self._skip_newlines()
-        self._expect("dedent", "the end of the depends block")
-        return out
-
-    def _requires_block(self) -> list[Requirement]:
-        self._keyword("requires")
-        self._punct(":")
-        self._end_of_line()
-        self._expect("indent", "an indented block after requires")
-        out: list[Requirement] = []
-        while not self._is("dedent") and not self._is("eof"):
-            line = self._peek().line
-            self._keyword("at")
-            self._keyword("least")
-            tok = self._expect("number", "a number of values")
-            self._keyword("values")
-            self._keyword("in")
-            out.append(Requirement(count=int(float(tok.value)), set=self._name("a set"), line=line))
-            self._end_of_line()
-            self._skip_newlines()
-        self._expect("dedent", "the end of the requires block")
-        return out
-
-    def _statistics_block(self) -> list[Statistic]:
-        self._keyword("calculate")
-        self._punct(":")
-        self._end_of_line()
-        self._expect("indent", "an indented block after calculate")
-        out: list[Statistic] = []
-        while not self._is("dedent") and not self._is("eof"):
-            line = self._peek().line
-            fn = self._name("a statistic")
-            if fn not in _STATISTICS:
-                raise self._error(
-                    f'"{fn}" is not a statistic. Those are: {", ".join(sorted(_STATISTICS))}. '
-                    "The vocabulary is closed on purpose: each one is a claim about a "
-                    "distribution that a reader has to be able to check."
-                )
-            if fn == "percentile":
-                # A percentile carries a rank the other statistics do not, so
-                # it reads as words -- `percentile 90 of <set>` -- the way `at
-                # least 3 values in <set>` is words rather than a call. Named
-                # here rather than left to fail as "expected a number", because
-                # the call-syntax spelling is the mistake an author reaching
-                # for the other statistics' shape will actually make.
-                if self._at_op("("):
-                    raise self._error(
-                        "percentile is not a call: write \"percentile 90 of <set>\", not "
-                        '"percentile(<set>)". The rank comes before the set, as words, '
-                        "because it is part of what the statistic means rather than an "
-                        "argument to a function."
-                    )
-                if not self._is("number"):
-                    raise self._error(
-                        'a percentile names its rank before "of": "percentile 90 of '
-                        '<set>".'
-                    )
-                tok = self._next()
-                raw = float(tok.value)
-                if not raw.is_integer() or not (1 <= int(raw) <= 99):
-                    raise self._error(
-                        f'"{tok.value}" is not a percentile rank. A rank is a whole '
-                        "number from 1 to 99 -- 100 is what `worst` already names, and 0 "
-                        "is the minimum no reading has asked for."
-                    )
-                rank = int(raw)
-                self._keyword("of")
-                target = self._name("a set defined in depends")
-                out.append(Statistic(fn="percentile", set=target, rank=rank, line=line))
-                self._end_of_line()
-                self._skip_newlines()
-                continue
-            self._punct("(")
-            target = self._name("a set defined in depends")
-            self._punct(")")
-            if self._at_word("by"):
-                raise self._error(
-                    "a series' points are one per bucket of the figure's own sequence -- "
-                    "the grain its group declared -- so `series(...) by <grain>` was "
-                    "retired. A coarser view is its own declaration: group the figure "
-                    "`by hour` (or `by day`, `by month`, ...) under its own name, and "
-                    "read that."
-                )
-            out.append(Statistic(fn=fn, set=target, line=line))  # type: ignore[arg-type]
-            self._end_of_line()
-            self._skip_newlines()
-        self._expect("dedent", "the end of the calculate block")
-        return out
-
     # -------------------------------------------------------- projection --
 
     def _project(self) -> ProjectDecl:
@@ -1675,18 +1722,19 @@ class _Parser:
         self._keyword("projection")
         name = self._name("a projection name, e.g. work_issue.item")
         self._prefix_of(name, "a projection", line)
-        scoped_by: str | None = None
         scoped_by_line = 0
+        scope: tuple[IndexField, ...] = ()
         if self._peek().value == "scoped":
             scoped_by_line = self._peek().line
             self._next()
             self._keyword("by")
-            scoped_by = self._name("the index this projection is scoped by")
+            scope = self._group_by(Query(line=line)).group
         self._punct(":")
         self._end_of_line()
         self._expect("indent", "an indented block after the projection name")
 
-        frm: SetExpr | None = None
+        source: str | None = None
+        where: Cond | None = None
         fields: list[FieldDecl] = []
         reads: list[ReadDecl] = []
         values: list[ValueDecl] = []
@@ -1701,8 +1749,18 @@ class _Parser:
             if word == "from":
                 self._once(seen, "from", name)
                 self._next()
-                frm = self._set_expr()
-                self._end_of_line()
+                source = self._name("a kind of record")
+                if "." in source:
+                    self._from_a_dotted_name(source)
+                self._end_of_clause()
+            elif word == "where":
+                self._once(seen, "where", name)
+                self._next()
+                where = self._where()
+                self._end_of_clause()
+            elif word == "order":
+                self._once(seen, "order by", name)
+                sort = self._order()
             elif word == "field":
                 self._once(seen, "field", name)
                 fields = self._field_block()
@@ -1728,9 +1786,6 @@ class _Parser:
                 op, right = self._condition_tail()
                 omit = Condition(left=left, op=op, right=right)
                 self._end_of_line()
-            elif word == "sort":
-                self._once(seen, "sort", name)
-                sort = self._sort()
             elif word == "limit":
                 self._once(seen, "limit", name)
                 self._next()
@@ -1738,8 +1793,15 @@ class _Parser:
                 limit = int(float(tok.value))
                 self._end_of_line()
             else:
+                self._not_a_block()
+                if word.lower() == "select":
+                    raise self._error(
+                        "A projection has no `select`. List a record's own fields under "
+                        "`field:`, figures under `read:` and anything worked out from those "
+                        "under `value:`."
+                    )
                 raise self._error(
-                    'expected "from", "field", "read", "value", "flag", "omit", "sort" or '
+                    'expected "from", "where", "field", "read", "value", "flag", "omit", "order by" or '
                     f'"limit", got {self._describe()}'
                 )
             self._skip_newlines()
@@ -1755,8 +1817,6 @@ class _Parser:
         return ProjectDecl(
             name=name,
             doc="",
-            frm=frm,
-            scoped_by=scoped_by,
             scoped_by_line=scoped_by_line,
             fields=tuple(fields),
             reads=tuple(reads),
@@ -1766,6 +1826,9 @@ class _Parser:
             sort=sort,
             limit=limit,
             line=line,
+            source=source,
+            where=where,
+            scope=scope,
         )
 
     def _field_block(self) -> list[FieldDecl]:
@@ -1930,19 +1993,23 @@ class _Parser:
             parts.append(self._name("the rest of the flag name"))
         return "-".join(parts)
 
-    def _sort(self) -> SortDecl:
-        line = self._peek().line
-        self._keyword("sort")
+    def _order(self) -> SortDecl:
+        line = self._next().line
         self._keyword("by")
-        name = self._name("the value to sort by")
-        word = self._name('"ascending" or "descending"')
-        if word not in ("ascending", "descending"):
-            raise self._error(f'"{word}" is not a sort direction.')
-        self._end_of_line()
+        name = self._name("the value to order by")
+        descending = self._at_word("descending")
+        if descending or self._at_word("ascending"):
+            self._next()
+        elif self._peek().value.lower() in ("desc", "asc"):
+            raise self._error("Write it out: `descending` or `ascending`.")
+        if self._at_op(","):
+            raise self._error(
+                "rows are put in order by one value. To break ties, make a value that "
+                "holds both and order by that."
+            )
+        self._end_of_clause()
         return SortDecl(
-            name=name,
-            direction="ascending" if word == "ascending" else "descending",
-            line=line,
+            name=name, direction="descending" if descending else "ascending", line=line
         )
 
     # --------------------------------------------------------- summarise --

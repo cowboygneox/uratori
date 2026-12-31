@@ -46,6 +46,23 @@ class Change:
 
 
 @dataclass(frozen=True)
+class Moved:
+    """One stored row that is not what it was: its number, its evidence, its
+    subject's name, or whether it is there at all. What a pass works in; a
+    `Change` is the part of it worth telling anybody."""
+
+    subject: str
+    before: Value
+    after: Value
+    label: str
+    stands: bool
+    """Whether there is still a row. `after` cannot say: a stored absence and
+    no row at all are both None."""
+    members: tuple[str, ...] = ()
+    """What a carried row cites, for a read that shows it before it is stored."""
+
+
+@dataclass(frozen=True)
 class Outcome:
     """What one engine run did.
 
@@ -77,8 +94,8 @@ class Outcome:
     trigger, recorded on the run log.
 
     Named rather than counted so "the pass ran and moved nothing" stays a
-    different finding from "the pass never reached this figure". A lazy fill
-    on a read is the other trigger and never appears here, which is the
+    different finding from "the pass never reached this figure". A read past
+    the last pass stores nothing and never appears here, which is the
     distinction the field exists to keep: ran-versus-never-ran must not be
     something a reader has to infer from whether a bucket happens to hold a
     value.
@@ -86,3 +103,10 @@ class Outcome:
     Appended after `reindexed` so an embedder constructing `Outcome`
     positionally keeps its meaning, exactly as `reindexed` was.
     """
+
+    touched: frozenset[str] = frozenset()
+    """Every figure with a row that is not what it was, whether or not a
+    number moved. Wider than `changes` on purpose: a renamed courier, a new
+    record behind the same count and a subject who has just arrived with
+    nothing to show all alter an answer on somebody's screen, and none of
+    them is a movement worth a line in the log."""

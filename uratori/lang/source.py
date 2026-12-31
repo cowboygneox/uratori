@@ -53,18 +53,15 @@ from functools import lru_cache
 from .lex import prose_above
 from .plan import Library
 
+# Getting one of these wrong does not fail loudly: the block is simply not
+# found, and the definition serves a *blank* formula to the page that exists to
+# show it -- which is how a figure nobody can read reaches a reader.
 _HEADERS = (
     r"^fact\s+{name}\s*:",
-    r"^(?:group|filter)\s+{name}\s",
-    r"^measure\s+{name}\s*=",
-    # `bucketed` and `across` are both optional and order-free after the
-    # name, so the header pattern has to admit either, both, or neither.
-    # Getting this wrong does not fail loudly: the block is simply not found
-    # and the definition serves a *blank* formula to the page that exists to
-    # show it -- which is how a figure nobody can read reaches a reader.
-    r"^figure\s+{name}(?:\s+(?:bucketed|across\s+\w+))*\s*:",
+    r"^filter\s+{name}\s",
+    r"^figure\s+{name}\s*:",
     r"^reading\s+{name}\s*\(",
-    r"^projection\s+{name}\s*:",
+    r"^projection\s+{name}(?:\s+scoped\s+by\s[^:]*)?\s*:",
     r"^summarise\s+{name}\s+over\s",
     r"^bundle\s+{name}\s*:",
 )
@@ -158,8 +155,8 @@ def declaration_prose(library: Library, name: str) -> str:
     attaches docs with, so the two can never disagree about which lines are
     the explanation.
 
-    Empty string rather than None when there is none (an index or a measure
-    may go uncommented), because the caller puts this in a `doc` field that is
+    Empty string rather than None when there is none (a filter may go
+    uncommented), because the caller puts this in a `doc` field that is
     already a string for every other kind and a second absent-value spelling
     would be a second branch on every screen.
     """

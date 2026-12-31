@@ -59,50 +59,38 @@ fact goal_change:
     value as number
     set_at as moment
 
-group shop_order.carried_by from courier_id
-group shop_order.dropped_by_month from (courier_id, delivered_at by month)
-group shop_order.dropped_by_day from (courier_id, delivered_at by day)
 filter shop_order.open where status != "delivered"
 
-group goal_change.by_courier from courier_id
-group goal_change.by_month from (courier_id, set_at by month)
-group goal_change.by_day from (courier_id, set_at by day)
 filter goal_change.drops where setting == "drops"
 filter goal_change.hand where setting == "hand"
 
-measure goal_change.amount = value in count
 
 # The monthly delivery goal in force, carried across the months nobody moved
 # it. This is the fact a band compares against.
-figure shop_courier.goal_month bucketed:
+figure shop_courier.goal_month:
     display "{shop_courier} monthly goal"
     unit count
-
-    depends:
-        sets = goal_change.by_month:{shop_courier} & goal_change.drops
-
-    calculate:
-        latest(goal_change.value over sets) carried forward
+    select latest(value) carried forward
+    from goal_change
+    where drops
+    group by courier_id, month(set_at)
 
 # Deliveries per courier per calendar month.
-figure shop_courier.drops_month bucketed:
+figure shop_courier.drops_month:
     display "{shop_courier} deliveries that month"
-
-    depends:
-        done = shop_order.dropped_by_month:{shop_courier}
-
-    calculate:
-        count(done)
+    select count(*)
+    from shop_order
+    group by courier_id, month(delivered_at)
 
 # The most orders this courier should have in hand at once.
 figure shop_courier.hand_limit:
     display "{shop_courier} hand limit"
 
-    depends:
-        sets = goal_change.by_courier:{shop_courier} & goal_change.hand
-
-    calculate:
-        sum(goal_change.amount over sets)
+    unit count
+    select sum(value)
+    from goal_change
+    where hand
+    group by courier_id
 '''
 
 
@@ -122,17 +110,14 @@ def refuses(extra: str, *fragments: str) -> str:
 # The monthly number, banded against the monthly goal at the same coordinate.
 BANDED_MONTH = '''
 # Deliveries that month against the goal in force that month.
-figure shop_courier.drops_vs_goal bucketed:
+figure shop_courier.drops_vs_goal:
     display "{shop_courier} against goal"
-
-    depends:
-        done = shop_order.dropped_by_month:{shop_courier}
-
-    calculate:
-        count(done)
+    select count(*)
+    from shop_order
+    group by courier_id, month(delivered_at)
 
     band:
-        when value < shop_courier.goal_month:{bucket} then "under"
+        when value < shop_courier.goal_month then "under"
         otherwise "met"
 '''
 
@@ -141,12 +126,10 @@ BANDED_HAND = '''
 # Orders in hand against this courier's limit.
 figure shop_courier.carrying:
     display "{value} in hand"
-
-    depends:
-        mine = shop_order.carried_by:{shop_courier} & shop_order.open
-
-    calculate:
-        count(mine)
+    select count(*)
+    from shop_order
+    where open
+    group by courier_id
 
     band:
         when value > shop_courier.hand_limit then "over"
@@ -158,14 +141,11 @@ figure shop_courier.carrying:
 # about, on the sequenced figure it was never tried on.
 BANDED_MONTH_FIELD = '''
 # Deliveries that month against the allowance on the courier's record.
-figure shop_courier.drops_vs_allowance bucketed:
+figure shop_courier.drops_vs_allowance:
     display "{shop_courier} against allowance"
-
-    depends:
-        done = shop_order.dropped_by_month:{shop_courier}
-
-    calculate:
-        count(done)
+    select count(*)
+    from shop_order
+    group by courier_id, month(delivered_at)
 
     band:
         when value > shop_courier.max_orders then "over"
@@ -177,12 +157,10 @@ BANDED_FIELD = '''
 # Orders in hand against the allowance on the courier's record.
 figure shop_courier.holding:
     display "{value} in hand"
-
-    depends:
-        mine = shop_order.carried_by:{shop_courier} & shop_order.open
-
-    calculate:
-        count(mine)
+    select count(*)
+    from shop_order
+    where open
+    group by courier_id
 
     band:
         when value > shop_courier.max_orders then "over"
@@ -207,6 +185,13 @@ GOALS = [
     ("g1", "drops", 2.0, "2026-02-10T09:00:00Z"),
     ("g2", "drops", 5.0, "2026-07-01T09:00:00Z"),
 ]
+
+
+@pytest.fixture(autouse=True)
+def one_clock(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Windows count back from mid-September, the month these spans were
+    written in, not from the day the suite happens to run."""
+    monkeypatch.setattr("uratori.engine.serve.now_ms", lambda: 1_789_473_600_000.0)
 
 
 async def _board(
@@ -428,12 +413,10 @@ def test_a_band_may_not_name_a_dial() -> None:
 # Orders in hand against a dial.
 figure shop_courier.dialled:
     display "{value} in hand"
-
-    depends:
-        mine = shop_order.carried_by:{shop_courier} & shop_order.open
-
-    calculate:
-        count(mine)
+    select count(*)
+    from shop_order
+    where open
+    group by courier_id
 
     band:
         when value >= limits.carrying.over then "over"
@@ -451,28 +434,23 @@ def test_a_band_reference_must_share_the_grain() -> None:
     refuses(
         '''
 # The daily goal.
-figure shop_courier.goal_day bucketed:
+figure shop_courier.goal_day:
     display "{shop_courier} daily goal"
     unit count
-
-    depends:
-        sets = goal_change.by_day:{shop_courier} & goal_change.drops
-
-    calculate:
-        latest(goal_change.value over sets) carried forward
+    select latest(value) carried forward
+    from goal_change
+    where drops
+    group by courier_id, day(set_at)
 
 # A month judged against a day.
-figure shop_courier.mismatched bucketed:
+figure shop_courier.mismatched:
     display "{shop_courier} mismatched"
-
-    depends:
-        done = shop_order.dropped_by_month:{shop_courier}
-
-    calculate:
-        count(done)
+    select count(*)
+    from shop_order
+    group by courier_id, month(delivered_at)
 
     band:
-        when value < shop_courier.goal_day:{bucket} then "under"
+        when value < shop_courier.goal_day then "under"
         otherwise "met"
 ''',
         "month",
@@ -486,18 +464,15 @@ def test_a_band_reference_must_share_the_unit() -> None:
     refuses(
         '''
 # A share judged against a count.
-figure shop_courier.share_month bucketed:
+figure shop_courier.share_month:
     display "{shop_courier} share"
     unit share
-
-    depends:
-        done = shop_order.dropped_by_month:{shop_courier}
-
-    calculate:
-        count(done) / 4
+    select count(*) / 4
+    from shop_order
+    group by courier_id, month(delivered_at)
 
     band:
-        when value > shop_courier.goal_month:{bucket} then "over"
+        when value > shop_courier.goal_month then "over"
         otherwise "ok"
 ''',
         "share",
@@ -513,12 +488,10 @@ def test_an_unbucketed_figure_may_not_band_against_a_sequenced_one() -> None:
 # One value per courier, judged against a sequence.
 figure shop_courier.flat:
     display "{value} in hand"
-
-    depends:
-        mine = shop_order.carried_by:{shop_courier} & shop_order.open
-
-    calculate:
-        count(mine)
+    select count(*)
+    from shop_order
+    where open
+    group by courier_id
 
     band:
         when value < shop_courier.goal_month then "under"
@@ -540,11 +513,8 @@ reading shop_courier.drops(range):
         when value < shop_courier.goal_month then "under"
         otherwise "met"
 
-    depends:
-        months = shop_courier.drops_month in range
-
-    calculate:
-        sum(months)
+    select sum
+    from shop_courier.drops_month
 '''
 
 
@@ -592,7 +562,7 @@ async def test_a_reading_band_reads_the_goal_over_the_same_window_and_statistic(
     this rule exists to refuse.
     """
     engine, _store, _library, _facts = await _board(BANDED_READING)
-    served = await engine.answer("t1", "shop_courier.drops", trailing=["3-4"])
+    served = await engine.answer("t1", "shop_courier.drops", trailing=["2-3"], at="2026-08-24")
     assert isinstance(served, Result)
     [subject] = [s for s in served.subjects if s.id == "c1"]
     assert subject.windows is not None
@@ -622,7 +592,7 @@ async def test_a_reading_band_totals_the_goal_over_the_window_and_no_further() -
     against seven months of goal, wrong by the length of the sequence.
     """
     engine, _store, _library, _facts = await _board(BANDED_READING)
-    served = await engine.answer("t1", "shop_courier.drops", trailing=["4-4"])
+    served = await engine.answer("t1", "shop_courier.drops", trailing=["3-3"], at="2026-08-24")
     assert isinstance(served, Result)
     [subject] = [s for s in served.subjects if s.id == "c1"]
     assert subject.windows is not None
@@ -656,7 +626,7 @@ async def test_a_subject_with_no_goal_at_all_gets_no_word() -> None:
         )
     await engine.run("t1", full=True, at_ms=AT)
 
-    served = await engine.answer("t1", "shop_courier.drops", trailing=["2-3"])
+    served = await engine.answer("t1", "shop_courier.drops", trailing=["2-3"], at="2026-08-24")
     assert isinstance(served, Result)
     words = {
         s.id: (s.windows[0].level if s.windows else None) for s in served.subjects
@@ -677,15 +647,12 @@ def test_a_reading_band_reference_must_share_the_unit() -> None:
     refuses(
         '''
 # What share of the month's goal was delivered.
-figure shop_courier.goal_share bucketed:
+figure shop_courier.goal_share:
     display "{shop_courier} share"
     unit share
-
-    depends:
-        done = shop_order.dropped_by_month:{shop_courier}
-
-    calculate:
-        count(done) / shop_courier.goal_month:{bucket}
+    select count(*) / shop_courier.goal_month
+    from shop_order
+    group by courier_id, month(delivered_at)
 
 # A count of deliveries judged against a share.
 reading shop_courier.crossed(range):
@@ -695,11 +662,8 @@ reading shop_courier.crossed(range):
         when value < shop_courier.goal_share then "under"
         otherwise "met"
 
-    depends:
-        months = shop_courier.drops_month in range
-
-    calculate:
-        sum(months)
+    select sum
+    from shop_courier.drops_month
 ''',
         "share",
         "count",
@@ -710,15 +674,13 @@ def test_a_reading_band_reference_must_share_the_source_grain() -> None:
     refuses(
         '''
 # The daily goal.
-figure shop_courier.goal_day bucketed:
+figure shop_courier.goal_day:
     display "{shop_courier} daily goal"
     unit count
-
-    depends:
-        sets = goal_change.by_day:{shop_courier} & goal_change.drops
-
-    calculate:
-        latest(goal_change.value over sets) carried forward
+    select latest(value) carried forward
+    from goal_change
+    where drops
+    group by courier_id, day(set_at)
 
 # A month window judged against a daily goal.
 reading shop_courier.mismatched(range):
@@ -728,11 +690,8 @@ reading shop_courier.mismatched(range):
         when value < shop_courier.goal_day then "under"
         otherwise "met"
 
-    depends:
-        months = shop_courier.drops_month in range
-
-    calculate:
-        sum(months)
+    select sum
+    from shop_courier.drops_month
 ''',
         "month",
         "day",
@@ -753,11 +712,8 @@ reading shop_courier.unbanded(range):
         when value < shop_courier.goal_month then "under"
         otherwise "met"
 
-    depends:
-        months = shop_courier.drops_month in range
-
-    calculate:
-        sum(months)
+    select sum
+    from shop_courier.drops_month
 ''',
         "mean",
     )
@@ -831,22 +787,16 @@ def test_a_band_reference_must_share_the_scope() -> None:
 # What each order weighs, so there is a figure over the wrong kind.
 figure shop_order.weight:
     display "{shop_order} weight"
-
-    depends:
-        mine = shop_order.carried_by:{shop_order}
-
-    calculate:
-        count(mine)
+    select count(*)
+    from shop_order
+    group by courier_id
 
 # Deliveries judged against a figure about orders.
 figure shop_courier.crossed:
     display "x"
-
-    depends:
-        mine = shop_order.carried_by:{shop_courier}
-
-    calculate:
-        count(mine)
+    select count(*)
+    from shop_order
+    group by courier_id
 
     band:
         when value > shop_order.weight then "over"
@@ -863,24 +813,18 @@ def test_a_band_reference_must_share_the_dimension() -> None:
     refuses(
         '''
 # Deliveries split by status.
-figure shop_courier.by_status across shop_order:
+figure shop_courier.by_status:
     display "x"
-
-    depends:
-        mine = shop_order.carried_by:{shop_courier}
-
-    calculate:
-        count(mine)
+    select count(*)
+    from shop_order
+    group by courier_id, status as shop_order
 
 # An unsplit count judged against a split one.
 figure shop_courier.mixed:
     display "x"
-
-    depends:
-        mine = shop_order.carried_by:{shop_courier}
-
-    calculate:
-        count(mine)
+    select count(*)
+    from shop_order
+    group by courier_id
 
     band:
         when value > shop_courier.by_status then "over"
@@ -904,18 +848,13 @@ figure shop_courier.mixed:
 # failure the retired clause let an author avoid.
 
 TIMED = '''
-# How long this courier's deliveries take, and the line they may not cross.
-measure shop_order.ride = delivered_at - delivered_at
 
 # The typical ride, per courier.
-figure shop_courier.ride bucketed:
+figure shop_courier.ride:
     display "{shop_courier} typical ride"
-
-    depends:
-        done = shop_order.dropped_by_month:{shop_courier}
-
-    calculate:
-        mean(shop_order.ride over done)
+    select mean(delivered_at - delivered_at)
+    from shop_order
+    group by courier_id, month(delivered_at)
 '''
 
 
@@ -927,14 +866,11 @@ def test_a_duration_band_says_what_scale_its_number_is_in() -> None:
     refuses(
         TIMED + '''
 # Rides against a line nobody can read.
-figure shop_courier.ride_band bucketed:
+figure shop_courier.ride_band:
     display "x"
-
-    depends:
-        done = shop_order.dropped_by_month:{shop_courier}
-
-    calculate:
-        mean(shop_order.ride over done)
+    select mean(delivered_at - delivered_at)
+    from shop_order
+    group by courier_id, month(delivered_at)
 
     band:
         when value >= 561600 then "slow"
@@ -950,14 +886,11 @@ async def test_a_duration_band_reads_a_literal_with_its_scale() -> None:
     engine, _store, library, _facts = await _board(
         TIMED + '''
 # Rides against six and a half days.
-figure shop_courier.ride_band bucketed:
+figure shop_courier.ride_band:
     display "x"
-
-    depends:
-        done = shop_order.dropped_by_month:{shop_courier}
-
-    calculate:
-        mean(shop_order.ride over done)
+    select mean(delivered_at - delivered_at)
+    from shop_order
+    group by courier_id, month(delivered_at)
 
     band:
         when value >= 6.5 days then "slow"
@@ -977,7 +910,7 @@ def test_a_count_band_may_not_claim_a_scale_it_has_no_use_for() -> None:
     is a tally, and `3 days` beside it is a second claim about what the number
     measures, disagreeing with the calculation."""
     refuses(
-        BANDED_MONTH.replace("value < shop_courier.goal_month:{bucket}", "value < 3 days"),
+        BANDED_MONTH.replace("value < shop_courier.goal_month", "value < 3 days"),
         "days",
         "count",
     )
@@ -990,14 +923,11 @@ def test_a_duration_band_reading_a_record_says_what_scale_the_field_is_in() -> N
     refuses(
         TIMED + '''
 # Rides against whatever is on the courier's record.
-figure shop_courier.ride_vs_limit bucketed:
+figure shop_courier.ride_vs_limit:
     display "x"
-
-    depends:
-        done = shop_order.dropped_by_month:{shop_courier}
-
-    calculate:
-        mean(shop_order.ride over done)
+    select mean(delivered_at - delivered_at)
+    from shop_order
+    group by courier_id, month(delivered_at)
 
     band:
         when value >= shop_courier.max_orders then "slow"
@@ -1012,14 +942,11 @@ async def test_a_duration_band_reads_a_record_with_its_scale() -> None:
     engine, _store, _library, _facts = await _board(
         TIMED + '''
 # Rides against the courier's own limit, in minutes.
-figure shop_courier.ride_vs_limit bucketed:
+figure shop_courier.ride_vs_limit:
     display "x"
-
-    depends:
-        done = shop_order.dropped_by_month:{shop_courier}
-
-    calculate:
-        mean(shop_order.ride over done)
+    select mean(delivered_at - delivered_at)
+    from shop_order
+    group by courier_id, month(delivered_at)
 
     band:
         when value >= shop_courier.max_orders minutes then "slow"

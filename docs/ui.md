@@ -10,7 +10,7 @@ product's end users; a host builds its own screens against the
 ## What it shows
 
 - **Definitions.** Every declaration of every kind -- figures, readings,
-  projections, summaries, the groups, filters and measures that have no
+  projections, summaries, the filters, which have no
   version of their own, *and* the facts of a fact-taught world, so a trace
   bottoms out on the schema rather than on raw records. Each page shows the
   prose above the declaration, the version hash (the citation every value
@@ -19,9 +19,7 @@ product's end users; a host builds its own screens against the
   which can move this number, and nothing else can;
   **built from**, the declarations it composes, one hop at a time; and
   **used by**, the reverse. Every page then shows its data for the chosen
-  tenant -- a filter its matching records, a group a chosen bucket's members
-  first and its other buckets below, a measure each record's rendered
-  measurement -- and drills to the
+  tenant -- a filter its matching records -- and drills to the
   record pages themselves. Every leaf under **moved by** is a fact kind, and
   that is the whole of it: a definition's numbers come from records, so the
   page can name the records and stop. (A leaf used to be able to be a tenant
@@ -47,7 +45,7 @@ product's end users; a host builds its own screens against the
   finding. Records page by key, search over key and record text, and each row
   expands to the whole stored JSON.
 - **A record's page walks both directions.** Downward: the stored document,
-  where every grouping filed it, what every measure reads off it. Upward,
+  where every `group by` and `where` filed it, what is worked out from it. Upward,
   which is where a verification usually starts: every figure scoped to the
   record's kind answers with this record's rows (day and dimension cells
   included, each with its evidence one click away); every reading scoped to
@@ -136,12 +134,64 @@ Without the grant, the Editor tab is absent, `GET /ui/api/source` still
 answers (read-only -- with a compiling world it serves nothing the
 declaration pages don't, and with a boot-refused one it is the only place
 the stored text is visible, which is exactly when the repair needs it), and
-the check, save and run routes answer 403 naming `URATORI_UI_EDIT`.
+the check, save, run and notebook routes answer 403 naming `URATORI_UI_EDIT`.
 
 Definitions edited here live in the engine's own Postgres, exactly as if the
 API had taught them. A host that treats a git repository as the source of
 truth and re-teaches on deploy will overwrite UI edits at its next teach --
 which is why editing is a per-deployment grant, not a default.
+
+## The notebook
+
+Beside the Editor, under the same grant, is the **Notebook**: a place to write
+or change a definition, run it over the tenant's stored facts, and read how
+every answer was reached. It runs everything the language declares except a
+`fact`, which says what a record is rather than answering anything.
+
+- **A run saves nothing.** The draft is compiled beside the taught definitions
+  and evaluated by the same engine, in memory, over one read-only snapshot of
+  the facts. No definition, value or activity entry is written, and the board
+  keeps its own answers throughout.
+- **The steps read from the records to the answer.** Each is a line of the
+  definition with what it came to. The `group by` and each condition of the
+  `where` give the count before and after, and open to the records they kept,
+  the ones they left out and the field that decided it. A calculation is open already: its records with a
+  running total, its arithmetic with the numbers written in, its band with the
+  rung that answered. The step's number, or its answer, folds it away.
+- **It says what recalculates the definition**, under the editor: each field
+  that can move it, what that field decides and in which figure, whether time
+  passing moves it, and everything that is recalculated in turn when it does. A
+  kind whose every change recalculates everything, because other records are
+  filed by it, is called out. This is read off the plan the engine recalculates
+  by, over the whole library with the draft in it.
+- **A run plays its steps back.** They arrive in order, counts falling and
+  totals adding up, with the line each came from marked in the draft. It is
+  the finished work shown again rather than live progress, takes a few seconds
+  at most, and can be skipped or replayed. It does not play for somebody whose
+  system asks for reduced motion.
+- **What is served rather than stored is explained too.** A reading shows the
+  buckets its window covered, then each statistic over them; changing the
+  window asks the same run again. A projection's row shows how its record came
+  to be on the page, its fields and figures, each computed value, and every
+  flag that did or did not fire. A summary counts every row, not the page. A
+  bundle runs as its members, at the windows it fixes.
+- **A part can be run alone.** A draft holding only filters shows what each
+  holds.
+- **It points out what is easy to miss**: records that are nobody's, records
+  a `!=` keeps because the field is not there, and records with no number.
+- **A re-run says what moved**, against the previous run and against what the
+  board answers today. Filters have no answer on the
+  board; a reading over a `carried forward` figure is not compared, because
+  reading one there would write to it.
+- **"Edit here" copies something the draft reads into it**, where a change
+  applies to this run only.
+- **Saving is still the Editor's.** "Review and save" writes the draft into
+  the library's text and opens it there, where the difference is shown before
+  anything is stored. It asks first if the Editor holds unsaved changes.
+
+A run may read 300,000 records; past that it is refused rather than run on a
+sample, because an answer over some of the records is a wrong one. Live
+readings are refused, as they are everywhere else.
 
 ## Security posture
 

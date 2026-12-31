@@ -47,7 +47,6 @@ from ..lang.ast import (
     SetExpr,
     SetIndex,
     SetOp,
-    SetRef,
     Setting,
     Spread,
     SubjectField,
@@ -162,7 +161,7 @@ def evaluate(plan: FigurePlan, subject: str, readers: Readers) -> Result:
     """One subject's value, and the evidence behind it."""
     resolved: dict[str, frozenset[str]] = {}
     for name, expr in plan.sets.items():
-        resolved[name] = _resolve(expr, subject, resolved, readers)
+        resolved[name] = _resolve(expr, subject, readers)
 
     members = _members_of(plan, resolved, subject, readers)
     value = _eval(plan.calculate, plan, subject, resolved, readers)
@@ -251,11 +250,10 @@ def _members_of(
 def _resolve(
     expr: SetExpr,
     subject: str,
-    defined: dict[str, frozenset[str]],
     readers: Readers,
 ) -> frozenset[str]:
     """Thin wrapper over `_resolve_body` that records the trace, when asked."""
-    value = _resolve_body(expr, subject, defined, readers)
+    value = _resolve_body(expr, subject, readers)
     if readers.trace is not None:
         readers.trace[id(expr)] = value
     return value
@@ -264,7 +262,6 @@ def _resolve(
 def _resolve_body(
     expr: SetExpr,
     subject: str,
-    defined: dict[str, frozenset[str]],
     readers: Readers,
 ) -> frozenset[str]:
     if isinstance(expr, SetIndex):
@@ -273,11 +270,9 @@ def _resolve_body(
         if isinstance(expr.bucket, BucketAll):
             return readers.buckets(expr.index, None)
         assert_never(expr.bucket)
-    if isinstance(expr, SetRef):
-        return defined.get(expr.name, frozenset())
     if isinstance(expr, SetOp):
-        left = _resolve(expr.left, subject, defined, readers)
-        right = _resolve(expr.right, subject, defined, readers)
+        left = _resolve(expr.left, subject, readers)
+        right = _resolve(expr.right, subject, readers)
         if expr.op == "intersect":
             return left & right
         if expr.op == "union":
