@@ -209,6 +209,13 @@ GOALS = [
 ]
 
 
+@pytest.fixture(autouse=True)
+def one_clock(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Windows count back from mid-September, the month these spans were
+    written in, not from the day the suite happens to run."""
+    monkeypatch.setattr("uratori.engine.serve.now_ms", lambda: 1_789_473_600_000.0)
+
+
 async def _board(
     extra: str, *, goals=GOALS, hand: float | None = None, allowance: float = 3.0
 ):
