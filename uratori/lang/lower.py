@@ -380,7 +380,7 @@ class _Lowering:
             same = isinstance(means, ByPredicate) and (
                 (means.field, means.op, means.value) == (c.name, "==", "true")
             )
-            if field is not None and "." not in c.name and not same:
+            if field is not None and not same:
                 raise CheckError(
                     f'"{c.name}" is both a filter and a field of {kind}. Write '
                     f"`{c.name} = true` for the field, or rename the filter.",
@@ -518,7 +518,8 @@ class _Lowering:
         )
         for path in [p.field for p in parts] + [getattr(spec, "field", "")]:
             self._bare(kind, path, line)
-        self._made.setdefault(name, IndexDecl(name=name, kind=kind, spec=spec, line=line))
+        made = self._made.setdefault(name, IndexDecl(name=name, kind=kind, spec=spec, line=line))
+        assert isinstance(made, IndexDecl) and made.spec == spec, name
         return name
 
     def _bare(self, kind: str, path: str, line: int) -> None:
@@ -597,16 +598,22 @@ def _part_text(p: IndexField) -> str:
     return text
 
 
+def _exact(value: float) -> str:
+    """Every digit: two numbers written alike would be one condition, and the
+    second figure to use it would keep the first one's records."""
+    return str(int(value)) if value.is_integer() else repr(value)
+
+
 def _test_text(spec: IndexBy) -> str:
     if isinstance(spec, ByPredicate):
         value = f'"{spec.value}"' if spec.quoted else spec.value
         return f"{spec.field} {'=' if spec.op == '==' else spec.op} {value}"
     if isinstance(spec, ByCompare):
-        return f"{spec.field} {spec.op} {spec.value:.15g}"
+        return f"{spec.field} {spec.op} {_exact(spec.value)}"
     if isinstance(spec, ByPresence):
         return f"{spec.field} is {'not ' if spec.negated else ''}set"
     assert isinstance(spec, ByAge)
-    line = f"{spec.days:g} days" if spec.days is not None else spec.read
+    line = f"{_exact(spec.days)} days" if spec.days is not None else spec.read
     if spec.through is not None:
         line = f"{line} from {spec.local} through {spec.through.kind}.{spec.through.path}"
     return f"{spec.field} {spec.direction} than {line}"

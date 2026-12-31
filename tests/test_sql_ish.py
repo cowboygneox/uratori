@@ -19,7 +19,7 @@ import pytest
 from uratori import CheckError, MemoryEngineStore, MemoryFactStore, Schema, Uratori, compile_source
 from uratori.engine.explain import explain
 from uratori.engine.serve import project_rows
-from uratori.lang.ast import BucketAll, BucketScope, SetIndex, SetOp
+from uratori.lang.ast import BucketAll, BucketScope, Ladder, Number, SetIndex, SetOp
 from uratori.lang.check import _own
 from uratori.lang.lex import DefinitionError
 
@@ -636,3 +636,230 @@ def test_a_set_that_could_hold_somebody_elses_records_is_not_a_figures() -> None
     assert not _own(everybodys)
     assert not _own(SetOp("union", mine, everybodys))
     assert not _own(SetOp("difference", everybodys, mine))
+
+
+# ------------------------------------------------- what review found by trying
+
+READ = "".join(
+    _block(f"courier.{name}", body)
+    for name, body in (
+        ("times", "select list(due - placed)\nfrom order\ngroup by courier"),
+        ("typical", "select median(due - placed)\nfrom order\ngroup by courier, month(placed)"),
+        ("work", "unit effort\nselect sum(weight)\nfrom order\ngroup by courier"),
+        ("held", "select count(*)\nfrom order\ngroup by courier"),
+    )
+)
+
+
+async def _answer(body: str, orders: dict[str, Order], limit: float | None = None) -> Any:
+    """What a figure `courier.n` stores for c1 over these orders."""
+    library = compile_source(FACTS + READ + _block("courier.n", body), WORLD)
+    facts, store = MemoryFactStore(), MemoryEngineStore()
+    facts.put("t", "courier", "c1", {"name": "Aki", "limit": limit})
+    for key, order in orders.items():
+        facts.put("t", "order", key, {"ref": key, "courier": "c1", **order})
+    engine = Uratori(schema=WORLD, library=library, store=store, facts=facts)
+    await engine.execute("t", full=True, at_ms=NOW)
+    [value] = [v.value for k, v in store._values.items() if k[1] == "courier.n"]
+    return value
+
+
+NINE_DAYS = {"placed": "2026-08-01T00:00:00+00:00", "due": "2026-08-10T00:00:00+00:00"}
+
+
+@pytest.mark.parametrize(
+    ("body", "value"),
+    [
+        ('select\n    when courier.typical > 30 days then "slow"\n    otherwise "ok"', "ok"),
+        ('select\n    when courier.typical > 8 days then "slow"\n    otherwise "ok"', "slow"),
+        ('select\n    when courier.typical > courier.limit weeks then "slow"\n    otherwise "ok"', "ok"),
+        ('select\n    when courier.typical > courier.limit days then "slow"\n    otherwise "ok"', "slow"),
+        ("unit effort\nselect courier.work + 1 hours", 3605.0),
+        ("unit effort\nselect sum(weight) + 1 hours\nfrom order\ngroup by courier", 3605.0),
+        ("unit count\nselect courier.typical / 1 days", 9.0),
+        ('select\n    when courier.held = 1 then "one"\n    otherwise "more"', "one"),
+        ('select\n    when courier.held > -1 then "some"\n    otherwise "none"', "some"),
+        ("unit count\nselect courier.held - -3", 4.0),
+    ],
+)
+async def test_a_time_in_a_select_is_the_time_it_says(body: str, value: Any) -> None:
+    """Read as the bare number, `30 days` was thirty seconds."""
+    assert await _answer(body, {"o1": {**NINE_DAYS, "weight": 5}}, limit=2) == value
+
+
+@pytest.mark.parametrize(
+    ("body", "said"),
+    [
+        ("unit count\nselect courier.held + 3 days", "not one"),
+        ('select\n    when courier.held > 3 days then "a"\n    otherwise "b"', "not one"),
+        ('select\n    when courier.typical > 30 then "a"\n    otherwise "b"', "Write `30 days`"),
+        ("unit effort\nselect courier.work + 1", "Write `1 days`"),
+        ("unit count\nselect courier.work + 1 hours", "Say `duration`"),
+        ("unit days\nselect courier.typical + 1 hours", "divide by `1 days`"),
+        ("unit count\nselect courier.held days", "leave out `days`"),
+        ("unit count\nselect courier.times + 1", "keeps a list"),
+        ('select\n    when courier.times is nothing then "a"\n    otherwise "b"', "keeps a list"),
+    ],
+)
+def test_a_time_beside_what_is_not_one_is_refused(body: str, said: str) -> None:
+    with pytest.raises(DefinitionError, match=re.escape(said)):
+        compile_source(FACTS + READ + _block("courier.n", body), WORLD)
+
+
+@pytest.mark.parametrize(
+    ("body", "said"),
+    [
+        ("read:\n    t = courier.times", "keeps a list"),
+        ("read:\n    w = courier.work\nomit when w > 3", "Write `3 days`"),
+        ("read:\n    n = courier.held\nomit when n > 3 days", "not one"),
+        ("read:\n    w = courier.work\nvalue:\n    x in count = w + 1 days", "Say `duration`"),
+        ("select n", "A projection has no `select`"),
+    ],
+)
+def test_a_row_is_held_to_the_same(body: str, said: str) -> None:
+    lines = "".join(f"    {line}\n" for line in body.splitlines())
+    with pytest.raises(DefinitionError, match=re.escape(said)):
+        compile_source(f"{FACTS}{READ}\n# x\nprojection courier.p:\n{lines}", WORLD)
+
+
+def test_a_time_in_a_row_is_the_time_it_says() -> None:
+    source = FACTS + READ + """
+# x
+projection courier.p:
+    read:
+        w = courier.work
+    value:
+        late in count =
+            when w > 1 hours then 1
+            otherwise 0
+    flag long when w > 30 days:
+        label "long"
+        detail "over a month"
+        severity info
+    omit when w > 2 weeks
+"""
+    [plan] = compile_source(source, WORLD).projections
+    ladder = plan.values[0][1]
+    assert isinstance(ladder, Ladder) and ladder.rungs[0].right == Number(3600.0, ladder.rungs[0].line)
+    assert plan.flags[0].when.right is not None and plan.omit is not None
+    assert getattr(plan.flags[0].when.right, "value", None) == 30 * 86_400
+    assert getattr(plan.omit.right, "value", None) == 14 * 86_400
+
+
+@pytest.mark.parametrize(
+    ("one", "other"),
+    [
+        ("weight >= 1793000000000001", "weight >= 1793000000000003"),
+        ("weight > 0.1234567890123451", "weight > 0.1234567890123454"),
+        ("placed older than 200 days", "placed older than 200.0002 days"),
+        ("placed older than 1000000 days", "placed older than 1000001 days"),
+        ("placed older than 20 days", "placed younger than 20 days"),
+        ("status = \"3\"", "status = \"3.0\""),
+        ("weight > 3", "weight >= 3"),
+    ],
+)
+def test_two_conditions_are_never_kept_as_one(one: str, other: str) -> None:
+    """Under one name, the second would answer with the first one's records."""
+    figures = "".join(
+        _block(f"courier.{name}", f"select count(*)\nfrom order\nwhere {test}\ngroup by courier")
+        for name, test in (("one", one), ("other", other))
+    )
+    library = compile_source(FACTS + figures, WORLD)
+    kept = [n for n in library.indexes if ".where(" in n]
+    assert len(kept) == 2
+    assert len({repr(library.indexes[n].spec) for n in kept}) == 2
+
+
+@pytest.mark.parametrize(
+    ("test", "said"),
+    [
+        ('status not in ("a", "b")', "`not status in ...`"),
+        ("status is null", "`status is not set`"),
+        ("status is not null", "`status is set`"),
+        ("status = null", "`status is not set`"),
+        ("status != null", "`status is set`"),
+        ('status like "a%"', "no `like`"),
+        ("weight between 1 and 5", "`weight >= 1 and weight <= 5`"),
+        ("status = 'done'", "double quotes"),
+        ("rush is true", "`rush = true`"),
+        ("count(*) > 3", "make it a figure"),
+        ('status <> "a"', "`status != ...`"),
+        ("weight > \u00b2", "unexpected character"),
+        ('placed = "2026-10-01"', "`placed older than 20 days`"),
+        (f'status = "{"x" * 201}"', "200 characters"),
+        (f"status in ({', '.join(str(n) for n in range(101))})", "100 tests"),
+        (" and ".join(["rush"] * 3000), "100 tests"),
+        ("(" * 3000 + "rush" + ")" * 3000, "100 tests"),
+    ],
+)
+def test_a_condition_written_the_sql_way_is_answered_with_this_one(test: str, said: str) -> None:
+    body = f"select count(*)\nfrom order\nwhere {test}\ngroup by courier"
+    with pytest.raises(DefinitionError, match=re.escape(said)):
+        compile_source(FACTS + _block("courier.n", body), WORLD)
+
+
+@pytest.mark.parametrize(
+    ("body", "said"),
+    [
+        ("select min(weight)\nfrom order\ngroup by courier", "picks between two values"),
+        ("select avg(weight)\nfrom order\ngroup by courier", "`mean(...)`"),
+        ("select COUNT(*)\nfrom order\ngroup by courier", "`count` in lowercase"),
+        ("select coalesce(sum(weight), 0)\nfrom order\ngroup by courier", "is nothing"),
+        ("select count(*) as n\nfrom order\ngroup by courier", "Leave out `as ...`"),
+        ("select count(*)\nfrom order as o\ngroup by courier", "Leave out `as ...`"),
+        ("select count(*)\nfrom order.open\ngroup by courier", "write `from order`"),
+        ("select count(*)\nfrom depot\ngroup by name through depot.name", "`name through courier.<field>`"),
+        ("unit count\nselect " + "(" * 5000 + "1" + ")" * 5000, "nested too deeply"),
+    ],
+)
+def test_a_select_written_the_sql_way_is_answered_with_this_one(body: str, said: str) -> None:
+    with pytest.raises(DefinitionError, match=re.escape(said)):
+        compile_source(FACTS + _block("courier.n", body), WORLD)
+
+
+@pytest.mark.parametrize(
+    ("test", "said"),
+    [
+        ('status in ("a", "b")', "`where status in (...)`"),
+        ("rush", "`rush = true`"),
+        ("not rush", "`where not f`"),
+        ('status = "a" and rush', "`where f and ...`"),
+    ],
+)
+def test_a_filter_is_one_comparison(test: str, said: str) -> None:
+    with pytest.raises(DefinitionError, match=re.escape(said)):
+        compile_source(f"{FACTS}\n# x\nfilter order.f where {test}\n", WORLD)
+
+
+def test_a_page_scoped_by_a_calendar_says_whose_first() -> None:
+    with pytest.raises(DefinitionError, match="puts a time first"):
+        compile_source(
+            FACTS + "\n# x\nprojection order.p scoped by month(placed) in courier.timezone, courier:\n"
+            "    field:\n        ref = ref as text\n",
+            WORLD,
+        )
+
+
+def test_a_dotted_name_that_is_a_filter_and_a_field_is_neither() -> None:
+    facts = """
+# x
+fact courier:
+    name as text
+
+# x
+fact inspection:
+    ref as text
+    passed as flag
+
+# x
+fact order:
+    courier as text
+    one inspection:
+        passed as flag
+
+# x
+filter inspection.passed keyed as order where passed = true
+"""
+    body = "select count(*)\nfrom order\nwhere inspection.passed\ngroup by courier"
+    with pytest.raises(DefinitionError, match="both a filter and a field"):
+        compile_source(facts + _block("courier.n", body), Schema(kinds=frozenset()))

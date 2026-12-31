@@ -169,9 +169,9 @@ The pieces:
   it, not inside the block"*.)
 - **Strings** are double-quoted, on one line, with `\` escaping the next
   character.
-- **Numbers** are unsigned literals like `3` or `0.25`. There are no negative
-  literals. A negative value comes out of a subtraction; a negative threshold
-  is written the other way up (`when value + 100 < 0`).
+- **Numbers** are written `3`, `0.25` or `-2`. A length of time carries its
+  scale: `30 days`, `1.5 hours`. It is held in seconds, so it can only stand
+  beside another length of time, and a bare number beside one is refused.
 - **Names** may contain dots, and the dot is meaningful. Every declaration is
   named `<fact kind>.<name>` -- `shop_courier.carrying` -- because a citation
   is `name@version` and the prefix says what the definition is about. Inside
@@ -2233,5 +2233,6 @@ changed record moves, or able to only by recalculating everybody's.
 | a unit on a fact field | a fact is structural, and what its number means is the figure's claim |
 | a list of scalars in a fact | nothing can read one, and a field nothing can read is a construct nobody has checked |
 | `work_hours` as a scale | doing it honestly is a working calendar, and doing it dishonestly is a dial wearing a keyword |
-| negative literals | a negative value comes out of a subtraction; a negative threshold is written the other way up |
+| more than 100 tests in a `where`, or text over 200 characters in one | each test is filed and kept up to date on its own; put a field on the record that says it |
+| a figure reading a figure that keeps a `list` | a list is what a reading takes its median from, and there is no one number in it to read |
 | "the month before" | an answer needing a period outside the one in view cannot be checked against the response that carries it; the change between neighbours is `delta`, where the range bounds it |

@@ -10,7 +10,7 @@ alternatives, and a parser has neither the library nor the vocabulary to do it.
 from __future__ import annotations
 
 from dataclasses import replace
-from typing import Literal, cast
+from typing import Literal, NoReturn, cast
 
 from ..windows import (
     WindowError,
@@ -99,7 +99,14 @@ _STATISTICS: frozenset[str] = frozenset(
         "percentile",
     }
 )
-_COMPARISONS: frozenset[str] = frozenset({">=", ">", "<=", "<", "==", "!="})
+_COMPARISONS: frozenset[str] = frozenset({">=", ">", "<=", "<", "=", "==", "!="})
+
+_LONGEST = 200
+"""The longest text a condition may compare with. It is part of what the
+condition is filed under, and a database index has a limit of its own."""
+
+_MOST = 100
+"""The most tests one `where` may make: each is kept up to date separately."""
 
 _CLAUSES: frozenset[str] = frozenset({"select", "from", "where", "group"})
 
@@ -231,6 +238,7 @@ class _Parser:
         self._tokens = tokens
         self._at = 0
         self._aggregates = False
+        self._tests = 0
         """Inside a `select`, where `sum(points)` is over the query's records."""
 
     # ------------------------------------------------------------ cursor --
@@ -564,6 +572,7 @@ class _Parser:
                 f'expected "where" after the filter name, got {self._describe()}'
             )
         self._next()
+        self._one_plain_test(name)
         spec = self._index_where()
 
         label: str | None = None
@@ -749,8 +758,29 @@ class _Parser:
             "this sequence."
         )
 
+    def _one_plain_test(self, name: str) -> None:
+        """A filter is one comparison; what joins them is said where it is used."""
+        leaf = name.split(".", 1)[1]
+        after = self._tokens[self._at + 1]
+        if self._at_word("not") or self._at_op("("):
+            raise self._error(
+                "a filter is one comparison, such as `filter "
+                f"{name} where status = \"open\"`. Where it is used it can be turned round: "
+                f"`where not {leaf}`."
+            )
+        if self._is("name") and after.kind == "name" and after.value == "in":
+            raise self._error(
+                "a filter is one comparison, and `in` is several. Write the list in the "
+                f"`where` that needs it: `where {self._peek().value} in (...)`."
+            )
+        if self._is("name") and after.kind in ("newline", "eof"):
+            raise self._error(
+                f"a filter is a comparison. Write `{self._peek().value} = true`."
+            )
+
     def _index_where(self) -> IndexBy:
         field = self._name("a field to test")
+        self._not_how_sql_tests(field)
 
         if self._at_word("is"):
             self._next()
@@ -829,6 +859,10 @@ class _Parser:
 
         if self._at_op("=") or self._at_op("==") or self._at_op("!="):
             symbol = self._next().value
+            if self._is("name") and self._peek().value.lower() == "null":
+                raise self._error(
+                    f"There is no `null`. Write `{field} is {'' if symbol == '!=' else 'not '}set`."
+                )
             value, quoted = self._predicate_value()
             return ByPredicate(
                 field=field, op="!=" if symbol == "!=" else "==", value=value, quoted=quoted
@@ -839,6 +873,40 @@ class _Parser:
             '"older than" or "younger than", got '
             f"{self._describe()}"
         )
+
+    def _not_how_sql_tests(self, field: str) -> None:
+        """What SQL would have next, answered with how it is said here."""
+        after = self._tokens[self._at + 1].value if not self._is("eof") else ""
+        word = self._peek().value.lower() if self._is("name") else ""
+        then = ""
+        if word == "is" and after == "not":
+            then = self._tokens[self._at + 2].value.lower()
+        if word == "is" and (after.lower() == "null" or then == "null"):
+            said = f"`{field} is {'not ' if after.lower() == 'null' else ''}set`"
+            raise self._error(f"There is no `null`. A field that has no value: write {said}.")
+        if word == "is" and after in ("true", "false"):
+            raise self._error(f"Write `{field} = {after}`.")
+        if word == "not":
+            raise self._error(
+                f"`not` goes in front of the whole condition: `not {field} {after} ...`."
+            )
+        if word == "between":
+            raise self._error(
+                f"There is no `between`. Write both ends: `{field} >= 1 and {field} <= 5`."
+            )
+        if word in ("like", "ilike"):
+            raise self._error(
+                f"There is no `{word}`. A condition compares a whole value: "
+                f"`{field} = \"...\"`, or `{field} in (\"...\", \"...\")`."
+            )
+        if self._at_op("("):
+            raise self._error(
+                f"`where` tests a field of each record, so `{field}(...)` cannot go in it. "
+                "To test a number worked out over records, make it a figure and compare "
+                "that in a `when`, or in a projection's `omit when`."
+            )
+        if self._at_op("<") and after == ">":
+            raise self._error(f"Write `{field} != ...`.")
 
     def _written_number(self) -> float | None:
         """The number that comes next, its minus sign included, if one does."""
@@ -852,6 +920,11 @@ class _Parser:
     def _predicate_value(self) -> tuple[str, bool]:
         tok = self._peek()
         if tok.kind == "string":
+            if len(tok.value) > _LONGEST:
+                raise self._error(
+                    f"A value a condition compares with may be {_LONGEST} characters long, and "
+                    f"this is {len(tok.value)}. Test a shorter field, such as an id or a status."
+                )
             return self._next().value, True
         if tok.kind == "name" and tok.value in ("true", "false"):
             return self._next().value, False
@@ -994,6 +1067,8 @@ class _Parser:
                     "name it in the `select`."
                 )
             kind = self._name("a kind of record, e.g. nfl_team_game")
+            if "." in kind:
+                self._from_a_dotted_name(kind)
             if self._at_op(","):
                 raise self._error(
                     "a figure reads one kind of record. To reach another, name a figure "
@@ -1002,12 +1077,20 @@ class _Parser:
                 )
             q = replace(q, kind=kind, line=line)
         elif word == "where":
-            q = replace(q, where=self._or())
+            q = replace(q, where=self._where())
         else:
             self._keyword("by")
             q = self._group_by(q)
         self._end_of_clause()
         return q
+
+    def _from_a_dotted_name(self, source: str) -> NoReturn:
+        kind, _, called = source.partition(".")
+        raise self._error(
+            f"`from` names a kind of record. If {source} is a filter, write `from {kind}` "
+            f"and, below it, `where {called}`. If it is a figure, name it in the `select` "
+            "and leave out the `from`."
+        )
 
     def _end_of_clause(self) -> None:
         if self._is("name"):
@@ -1027,8 +1110,26 @@ class _Parser:
             raise self._error(f"Write `{low}` in lowercase.")
         if low in _ONLY_IN_SQL:
             raise self._error(_ONLY_IN_SQL[low])
+        if low == "as":
+            raise self._error(
+                "Leave out `as ...`. A figure goes by the name in its first line, and there "
+                "is one kind of record, so neither needs another."
+            )
         if low in ("left", "right", "inner", "outer", "cross"):
             raise self._error(_ONLY_IN_SQL["join"])
+
+    def _where(self) -> Cond:
+        self._tests = 0
+        return self._or()
+
+    def _one_more_test(self) -> None:
+        self._tests += 1
+        if self._tests > _MOST:
+            raise self._error(
+                f"A `where` may make {_MOST} tests, and this makes more. Each is kept up to "
+                "date on its own. Put a field on the record that says which these are, and "
+                "test that."
+            )
 
     def _or(self) -> Cond:
         left = self._and()
@@ -1046,6 +1147,7 @@ class _Parser:
 
     def _not(self) -> Cond:
         line = self._peek().line
+        self._one_more_test()
         if self._at_word("not"):
             self._next()
             return Not(self._not(), line)
@@ -1063,6 +1165,7 @@ class _Parser:
             self._punct("(")
             out: Cond | None = None
             while True:
+                self._one_more_test()
                 value, quoted = self._predicate_value()
                 one = Test(ByPredicate(field=field, op="==", value=value, quoted=quoted), line)
                 out = one if out is None else Or(out, one, line)
@@ -1296,7 +1399,7 @@ class _Parser:
                 else "<"
                 if symbol == "<"
                 else "=="
-                if symbol == "=="
+                if symbol in ("=", "==")
                 else "!="
             )
             return comparison, self._calc_expr()
@@ -1335,6 +1438,10 @@ class _Parser:
             self._punct(")")
             return inner
 
+        minus = self._at_op("-") and self._tokens[self._at + 1].kind == "number"
+        if minus:
+            self._next()
+            tok = self._peek()
         if tok.kind == "number":
             self._next()
             # `6.5 days`. Parsed wherever a number is written, and *whether*
@@ -1345,7 +1452,7 @@ class _Parser:
                 if self._at_word(word):
                     scale = self._next().value
                     break
-            return Number(value=float(tok.value), line=line, scale=scale)
+            return Number(value=-float(tok.value) if minus else float(tok.value), line=line, scale=scale)
 
         if tok.kind == "string":
             self._next()
@@ -1359,6 +1466,12 @@ class _Parser:
         if name in ("max", "min") and self._at_op("("):
             self._next()
             left = self._calc_expr()
+            if self._at_op(")"):
+                raise self._error(
+                    f"`{name}(a, b)` picks between two values, and there is no {name} over "
+                    "records. Add them up (`sum`), take one by time (`latest(...)`), or keep "
+                    "a value by the day and read its best or worst from there."
+                )
             self._punct(",")
             right = self._calc_expr()
             self._punct(")")
@@ -1387,6 +1500,19 @@ class _Parser:
                 "by the month, is read at the same month. There is no way to ask for a "
                 "different one: a stored value that needed it could not be checked against "
                 "the records it shows.",
+                line,
+            )
+
+        if self._at_op("("):
+            low = name.lower()
+            raise self._error(
+                f"Write `{low}` in lowercase." if low in _CALLS and low != name
+                else "There is no `avg`. Write `mean(...)`." if low in ("avg", "average")
+                else f"There is no `{name}(...)`. For a value that may be missing: `when "
+                "<figure> is nothing then ... otherwise ...`."
+                if low in ("coalesce", "ifnull", "nullif", "case")
+                else f"There is no `{name}(...)`. There are "
+                f"{', '.join(f'`{call}`' for call in sorted(_CALLS))}.",
                 line,
             )
 
@@ -1477,7 +1603,7 @@ class _Parser:
         elif word == "from":
             q = replace(q, source=self._name("a figure, or a kind of record"))
         elif word == "where":
-            q = replace(q, where=self._or())
+            q = replace(q, where=self._where())
         elif word == "group":
             self._keyword("by")
             q = replace(q, group=self._group_by(Query(line=q.line)).group)
@@ -1625,16 +1751,12 @@ class _Parser:
                 self._next()
                 source = self._name("a kind of record")
                 if "." in source:
-                    kind, _, called = source.partition(".")
-                    raise self._error(
-                        f"`from` names a kind of record, and {source} is a condition on "
-                        f"one. Write `from {kind}` and, below it, `where {called}`."
-                    )
+                    self._from_a_dotted_name(source)
                 self._end_of_clause()
             elif word == "where":
                 self._once(seen, "where", name)
                 self._next()
-                where = self._or()
+                where = self._where()
                 self._end_of_clause()
             elif word == "order":
                 self._once(seen, "order by", name)
@@ -1672,6 +1794,12 @@ class _Parser:
                 self._end_of_line()
             else:
                 self._not_a_block()
+                if word.lower() == "select":
+                    raise self._error(
+                        "A projection has no `select`. List a record's own fields under "
+                        "`field:`, figures under `read:` and anything worked out from those "
+                        "under `value:`."
+                    )
                 raise self._error(
                     'expected "from", "where", "field", "read", "value", "flag", "omit", "order by" or '
                     f'"limit", got {self._describe()}'

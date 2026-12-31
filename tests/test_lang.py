@@ -1303,10 +1303,17 @@ def test_a_live_readings_band_may_not_compare_against_a_sequence() -> None:
     refuses(
         """
 # d
+figure team_person.merges_a_day:
+    display "x"
+    select count(*)
+    from code_change
+    group by authorAccountId through team_person.accounts.accountId, day(mergedAt)
+
+# d
 reading team_person.queue():
     display "x"
     band on count:
-        when value > team_person.time_to_merge then "over"
+        when value > team_person.merges_a_day then "over"
         otherwise "ok"
     select count(*), worst(now - requestedAt)
     from code_review_request
@@ -2918,9 +2925,16 @@ def test_figures_kept_by_different_times_are_never_put_side_by_side() -> None:
         QUARTER
         + """
 # d
+figure team_person.merges_a_day:
+    display "x"
+    select count(*)
+    from code_change
+    group by authorAccountId through team_person.accounts.accountId, day(mergedAt)
+
+# d
 figure team_person.mixed:
     display "x"
-    select team_person.merge_rate / team_person.time_to_merge
+    select team_person.merge_rate / team_person.merges_a_day
 """,
         "kept by 15 minutes",
         "kept by day",

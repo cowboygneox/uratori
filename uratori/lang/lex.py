@@ -253,7 +253,7 @@ def _lex_line(body: str, line: int, offset: int, tokens: list[Token]) -> None:
             col += 1
             continue
 
-        if ch.isdigit():
+        if ch in "0123456789":
             m = _NUMBER.match(body, col)
             assert m is not None
             tokens.append(Token("number", m.group(0), line, offset + col))
@@ -268,6 +268,8 @@ def _lex_line(body: str, line: int, offset: int, tokens: list[Token]) -> None:
             col = end
             continue
 
+        if ch == "'":
+            raise SyntaxError_("Text goes in double quotes: `\"delivered\"`.", line, offset + col)
         raise SyntaxError_(f'unexpected character "{ch}"', line, offset + col)
 
     tokens.append(Token("newline", "", line, offset + len(body)))

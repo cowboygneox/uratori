@@ -16,8 +16,9 @@ message that only says "invalid" sends somebody looking for a typo.
 
 from __future__ import annotations
 
+from collections.abc import Callable, Mapping
 from dataclasses import replace
-from typing import Literal, NoReturn, assert_never
+from typing import Literal, NoReturn, TypeAlias, assert_never
 
 from ..schema import Schema
 from ..windows import (
@@ -72,6 +73,7 @@ from .ast import (
     ProjectDecl,
     ReadingDecl,
     Requirement,
+    Rung,
     SetExpr,
     SetIndex,
     SetOp,
@@ -124,7 +126,14 @@ def compile_source(source: str, schema: Schema) -> Library:
     version -- a version is the hash of a definition's semantics, and the same
     definition under two hosts is the same definition.
     """
-    return _Checker(source, schema).run()
+    try:
+        return _Checker(source, schema).run()
+    except RecursionError:
+        raise CheckError(
+            "One of these definitions is nested too deeply to read. Break it into figures "
+            "or filters that name its parts.",
+            1,
+        ) from None
 
 
 # What a `calculate` produces, for the purposes of deciding what may be done
@@ -472,9 +481,13 @@ class _Checker:
             named=True,
         )
         parts = _index_fields(d.spec)
-        # Always there: only a time can be cut by a calendar, and `group by`
-        # and `scoped by` both put somebody first.
-        assert parts and parts[0] is not part
+        if parts[0] is part:
+            raise CheckError(
+                f"{what} puts a time first, so there is nobody for the calendar to belong "
+                f"to. Name whose record it is and then when: `<a field>, {part.truncate or part.select}"
+                f"({part.field}) in {zone.kind}.{zone.field}`.",
+                d.line,
+            )
         subject = parts[0]
         if subject.through is not None and subject.through.kind != zone.kind:
             raise CheckError(
@@ -627,6 +640,14 @@ class _Checker:
                     f"{what} compares {spec.field}, a {node.type}, against {spec.value}, "
                     "which is how a flag is tested. Quote it if the field really holds "
                     "that word.",
+                    d.line,
+                )
+            if node.type == "moment":
+                raise CheckError(
+                    f"{what} compares {spec.field}, a time, with written text, and two "
+                    "times are the same only to the second. Say how old: "
+                    f"`{spec.field} older than 20 days`. For the records of one day, keep "
+                    f"the figure by day: `group by <subject>, day({spec.field})`.",
                     d.line,
                 )
             if node.type == "number" and spec.quoted:
@@ -786,6 +807,7 @@ class _Checker:
 
         kind = self._calc_kind(d.calculate, d, set_names, combines, scope)
         unit = self._figure_unit(d, kind, combines)
+        d = replace(d, calculate=self._in_seconds(d, unit, combines))
 
         indexes = sorted(_indexes_in_sets(d.sets))
         measures = sorted(_measures_in(d.calculate))
@@ -912,6 +934,7 @@ class _Checker:
                     f"{', '.join(f.name for f in self.figures) or 'none'}.",
                     line,
                 )
+            _one_number(source, f"figure {d.name}'s band", line)
             if source.scope != scope:
                 raise CheckError(
                     f"figure {d.name}'s band compares against {name}, which is one value "
@@ -1107,6 +1130,7 @@ class _Checker:
                         f"{', '.join(f.name for f in self.figures) or 'none'}.",
                         e.line,
                     )
+                _one_number(source, f"figure {d.name}", e.line)
                 if source.across is None:
                     raise CheckError(
                         f"figure {d.name} adds up {e.set}, which has only one value per {source.scope}, so "
@@ -1185,8 +1209,9 @@ class _Checker:
         first = parts[0]
         if first.through is not None and first.through.kind != scope:
             raise CheckError(
-                f"figure {d.name} is scoped to {scope}, but {name} resolves its first part "
-                f"through {first.through.kind}.",
+                f"figure {d.name} has one value per {scope}, and its `group by` follows "
+                f"`{first.field}` to a {first.through.kind}. Follow it to a {scope}: "
+                f"`{first.field} through {scope}.<field>`.",
                 d.line,
             )
         # The calendar is read off the subject's own record, and the group
@@ -1360,6 +1385,7 @@ class _Checker:
                     f"{', '.join(f.name for f in self.figures) or 'none'}.",
                     line,
                 )
+            _one_number(source, f"figure {d.name}", line)
             if source.scope != scope:
                 raise CheckError(
                     f"figure {d.name} reads {name}, which is one value per "
@@ -1399,6 +1425,7 @@ class _Checker:
                     f"{', '.join(f.name for f in self.figures) or 'none'}.",
                     line,
                 )
+            _one_number(source, f"figure {d.name}", line)
             if source.across is not None:
                 raise CheckError(
                     f"figure {d.name} totals {name}, which is split by {source.across}: each record "
@@ -1438,10 +1465,16 @@ class _Checker:
             if isinstance(e, Setting):
                 if _find(self.figures, e.path) is None:
                     field = self._subject_field(
-                        f"figure {d.name}", e.path, scope, e.line or d.line
+                        f"figure {d.name}", e.path, scope, e.line or d.line, e.scale
                     )
                     if field is not None:
                         return field
+                if e.scale is not None:
+                    raise CheckError(
+                        f"figure {d.name} reads {e.path} in {e.scale}. A figure already says "
+                        f"what it measures: leave out `{e.scale}`.",
+                        e.line or d.line,
+                    )
                 bind(e.path, e.line or d.line)
                 # A bare `Part` from here on: the checker's Part branch already
                 # holds every rule about reading a combined figure, including
@@ -2035,6 +2068,36 @@ class _Checker:
                         return inherited
         return "count"
 
+    def _in_seconds(
+        self, d: FigureDecl, unit: FigureUnit, combines: dict[str, tuple[str, str | None]]
+    ) -> CalcExpr:
+        """The calculation with every `30 days` in it a number of seconds."""
+
+        def held(e: CalcExpr) -> _Quantity:
+            if isinstance(e, Count):
+                return "other"
+            name = (
+                combines.get(e.name, (e.name, None))[0] if isinstance(e, (Part, Coord))
+                else e.figure if isinstance(e, (Spread, FigureTotal))
+                else combines.get(e.set, ("", None))[0]
+                if isinstance(e, Sum) and e.measure is None
+                else ""
+            )
+            source = _find(self.figures, name)
+            if source is not None:
+                return _quantity_of(source.unit)
+            if isinstance(e, (Sum, BucketStat)) and e.measure is not None:
+                m = self.measures.get(e.measure)
+                if m is not None:
+                    return "time" if m.shape == "duration" or m.unit == "effort" else "other"
+            # A field is a number, and nothing on it says of what.
+            return None
+
+        out, found = _seconds(d.calculate, held, f"figure {d.name}")
+        if found == "time" and unit not in (*_TIMED_UNITS, "level"):
+            raise CheckError(_not_a_time(f"figure {d.name}", unit), d.line)
+        return out
+
     # ------------------------------------------------------------ reading --
 
     def _reading(self, d: ReadingDecl) -> None:
@@ -2436,6 +2499,7 @@ class _Checker:
                     "name that figure here.",
                     line,
                 )
+            _one_number(found, f"reading {d.name}'s band", line)
             if found.scope != scope:
                 raise CheckError(
                     f"reading {d.name}'s band compares against {name}, which is one value "
@@ -2631,6 +2695,7 @@ class _Checker:
             source = _find(self.figures, r.figure)
             if source is None:
                 raise CheckError(f'there is no figure called "{r.figure}".', r.line)
+            _one_number(source, f"projection {d.name}", r.line)
             if r.band and source.band is None:
                 raise CheckError(
                     f"projection {d.name} reads the band of {r.figure}, which declares no "
@@ -2670,21 +2735,28 @@ class _Checker:
                 bound[r.name] = "number"
             reads.append((r.name, r.figure, unit, r.band))
 
+        held: dict[str, _Quantity] = {name: _quantity_of(unit) for name, _, unit, _ in reads}
         values: list[tuple[str, CalcExpr, FigureUnit]] = []
         for v in d.values:
             self._bind(bound, v.name, "value", d.name, v.line)
             unit = self._row_value(v, bound, moments, d.name, "projection")
             bound[v.name] = "text" if unit == "level" else "number"
-            values.append((v.name, v.expr, unit))
+            values.append((v.name, _row_seconds(v, unit, held), unit))
+            held[v.name] = _quantity_of(unit)
 
         for flag in d.flags:
             self._flag(flag, bound, d.name, "projection")
+        flags = tuple(
+            replace(f, when=_condition_seconds(f.when, held, f"flag {f.name}")) for f in d.flags
+        )
 
+        omit = d.omit
         if d.omit is not None:
             # The same row language a flag's `when` speaks, checked the same
             # way: a gate naming nothing would judge every row by a value that
             # is never there, keep them all, and read as a rule being enforced.
             self._condition(d.omit, bound, d.name, "projection")
+            omit = _condition_seconds(d.omit, held, f"projection {d.name}'s `omit`")
 
         if d.sort is not None:
             if d.sort.name not in bound:
@@ -2728,10 +2800,10 @@ class _Checker:
             fields=tuple(fields),  # type: ignore[arg-type]
             reads=tuple(reads),
             values=tuple(values),
-            flags=d.flags,
+            flags=flags,
             frm=d.frm,
             scoped_by=d.scoped_by,
-            omit=d.omit,
+            omit=omit,
             sort=d.sort,
             limit=d.limit,
             joins=tuple(joins),  # type: ignore[arg-type]
@@ -2843,13 +2915,30 @@ class _Checker:
             if t.when is not None:
                 self._condition(t.when, _row_kinds(over), d.name, "total")
             bound[t.name] = "number"
+        rows: dict[str, _Quantity] = {
+            **{name: _quantity_of(unit) for name, _, unit, _ in over.reads},
+            **{name: _quantity_of(unit) for name, _, unit in over.values},
+        }
+        counts = tuple(
+            (c.name, c.when and _condition_seconds(c.when, rows, f"count {c.name}"))
+            for c in d.counts
+        )
+        totals = tuple(
+            (t.name, t.of, t.unit, t.when and _condition_seconds(t.when, rows, f"total {t.name}"))
+            for t in d.totals
+        )
+        held: dict[str, _Quantity] = {
+            **{c.name: "other" for c in d.counts},
+            **{t.name: _quantity_of(t.unit) for t in d.totals},
+        }
 
         values: list[tuple[str, CalcExpr, FigureUnit]] = []
         for v in d.values:
             self._bind(bound, v.name, "value", d.name, v.line)
             unit = self._row_value(v, bound, set(), d.name, "summary")
             bound[v.name] = "text" if unit == "level" else "number"
-            values.append((v.name, v.expr, unit))
+            values.append((v.name, _row_seconds(v, unit, held), unit))
+            held[v.name] = _quantity_of(unit)
 
         for flag in d.flags:
             self._flag(flag, bound, d.name, "summary")
@@ -2876,10 +2965,13 @@ class _Checker:
             name=d.name,
             over=d.over,
             doc=d.doc,
-            counts=tuple((c.name, c.when) for c in d.counts),
-            totals=tuple((t.name, t.of, t.unit, t.when) for t in d.totals),
+            counts=counts,
+            totals=totals,
             values=tuple(values),
-            flags=d.flags,
+            flags=tuple(
+                replace(f, when=_condition_seconds(f.when, held, f"flag {f.name}"))
+                for f in d.flags
+            ),
         )
         self.summaries.append(
             SummarisePlan(
@@ -3843,6 +3935,131 @@ __all__ = ["CheckError", "WorldConflict", "compile_source"]
 
 
 _TIMED_UNITS = frozenset({"duration", "effort"})
+
+_Quantity: TypeAlias = Literal["time", "other"] | None
+"""What a number in a calculation measures: a length of time, held in seconds,
+something else, or not known."""
+
+
+def _quantity_of(unit: FigureUnit) -> _Quantity:
+    return "time" if unit in _TIMED_UNITS else "other"
+
+
+def _not_a_time(owner: str, unit: FigureUnit) -> str:
+    return (
+        f"{owner} works out a length of time and says it is {unit}. "
+        + (
+            "`days` is a plain number of them: divide by `1 days`."
+            if unit == "days"
+            else "Say `duration`, or leave the time unit off the number."
+        )
+    )
+
+
+def _seconds(
+    e: CalcExpr, held: Callable[[CalcExpr], _Quantity], owner: str
+) -> tuple[CalcExpr, _Quantity]:
+    """`30 days` as the seconds a length of time is stored in, and what the
+    whole expression measures.
+
+    Everything timed is held in seconds, so a time put beside a count, or a
+    bare number beside a time, would run and be wrong by whatever separates
+    the two. `held` says what a leaf measures.
+    """
+
+    def alike(left: CalcExpr, lq: _Quantity, right: CalcExpr, rq: _Quantity) -> _Quantity:
+        for a, b, other in ((lq, rq, right), (rq, lq, left)):
+            if a != "time":
+                continue
+            line = getattr(other, "line", 0)
+            if b == "other":
+                raise CheckError(
+                    f"{owner} puts a length of time beside a number that is not one. Leave "
+                    "`days` or `hours` off the number, or compare it with a figure that "
+                    "holds a time.",
+                    line,
+                )
+            if isinstance(other, Number) and b is None and other.value != 0:
+                raise CheckError(
+                    f"{owner} puts {other.value:.10g} beside a length of time and does not "
+                    f"say of what. Write `{other.value:.10g} days`, or seconds, minutes, "
+                    "hours or weeks.",
+                    line,
+                )
+        return lq or rq
+
+    def walk(e: CalcExpr) -> tuple[CalcExpr, _Quantity]:
+        if isinstance(e, Number):
+            if e.scale is None:
+                return e, None
+            return replace(e, value=e.value * SECONDS_PER[e.scale], scale=None), "time"
+        if isinstance(e, SubjectField):
+            if e.scale is None:
+                return e, None
+            each = Number(value=SECONDS_PER[e.scale], line=e.line)
+            return Arith("*", replace(e, scale=None), each, line=e.line), "time"
+        if isinstance(e, (Arith, Pick)):
+            left, lq = walk(e.left)
+            right, rq = walk(e.right)
+            out = replace(e, left=left, right=right)
+            if isinstance(e, Pick) or e.op in ("+", "-"):
+                return out, alike(e.left, lq, e.right, rq)
+            return out, "other" if e.op == "/" and lq == rq == "time" else None
+        if isinstance(e, Ladder):
+            rungs = []
+            answers: list[_Quantity] = []
+            for r in e.rungs:
+                left, lq = walk(r.left)
+                then, tq = walk(r.then)
+                right_, rq = walk(r.right) if r.right is not None else (None, None)
+                if r.right is not None:
+                    alike(r.left, lq, r.right, rq)
+                rungs.append(replace(r, left=left, then=then, right=right_))
+                answers.append(tq)
+            otherwise, oq = walk(e.otherwise)
+            answers.append(oq)
+            return replace(e, rungs=tuple(rungs), otherwise=otherwise), (
+                "time" if "time" in answers else None
+            )
+        return e, held(e)
+
+    return walk(e)
+
+
+def _row_seconds(v: ValueDecl, unit: FigureUnit, held: Mapping[str, _Quantity]) -> CalcExpr:
+    out, found = _seconds(v.expr, _row_held(held), f'value "{v.name}"')
+    if found == "time" and unit not in (*_TIMED_UNITS, "level"):
+        raise CheckError(_not_a_time(f'value "{v.name}"', unit), v.line)
+    return out
+
+
+def _condition_seconds(c: Condition, held: Mapping[str, _Quantity], owner: str) -> Condition:
+    # As the one rung of a ladder, which is what a condition is.
+    rung = Rung(left=c.left, op=c.op, then=Text(""), right=c.right)
+    ladder, _ = _seconds(Ladder(rungs=(rung,), otherwise=Text("")), _row_held(held), owner)
+    assert isinstance(ladder, Ladder)
+    return replace(c, left=ladder.rungs[0].left, right=ladder.rungs[0].right)
+
+
+def _row_held(held: Mapping[str, _Quantity]) -> Callable[[CalcExpr], _Quantity]:
+    def leaf(e: CalcExpr) -> _Quantity:
+        if isinstance(e, Part):
+            return held.get(e.name)
+        return "other" if isinstance(e, DaysBetween) else None
+
+    return leaf
+
+
+def _one_number(source: FigurePlan, owner: str, line: int) -> None:
+    """A figure that keeps a list has no one value for another to read."""
+    if isinstance(source.calculate, ListOf):
+        raise CheckError(
+            f"{owner} reads {source.name}, which keeps a list of times rather than one "
+            f"number. Take one from it with a reading: `select median` and `from "
+            f"{source.name}`. Or keep the number itself, in a figure by time: "
+            "`select median(<later> - <earlier>)`.",
+            line,
+        )
 
 
 def _scaled(e: CalcExpr, unit: FigureUnit | None, owner: str) -> CalcExpr:
