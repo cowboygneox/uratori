@@ -1,9 +1,9 @@
 # Supporting declarations for the guide's examples.
 #
 # `docs/language.md` is written as a tour, so most of its blocks are
-# fragments: a figure shown to explain `depends` names a group that was
-# introduced three sections earlier, or one the guide never shows because it
-# is not what that section is about. Compiled alone, every one of those reads
+# fragments: a figure names a filter that was introduced three sections
+# earlier, or a figure the guide never shows because it is not what that
+# section is about. Compiled alone, every one of those reads
 # as a broken example.
 #
 # `tests/test_docs.py` compiles this file, then every fenced block in the
@@ -106,6 +106,9 @@ fact shop_order:
     ref as text
     courier_id as text
     status as text
+    weight_grams as number
+    rush as flag
+    placed_at as moment
     delivered_at as moment
 
 # A place work happens, and the calendar its days are cut on.
@@ -134,11 +137,15 @@ fact setting_change:
 
 # ---------------------------------------------------------------------------
 
-filter work_issue.active where active == true
+filter work_issue.active where active = true
 
 filter work_issue.sized where estimate_seconds is set
 
 filter code_change.open where merged_at is not set
+
+filter shop_order.open where status != "delivered"
+
+filter code_review.approved keyed as code_change where was_approved = true
 
 filter code_review_request.pending where answered_at is not set
 
@@ -149,6 +156,14 @@ figure team_person.lead_time_goal:
     select team_person.lead_time_target
     from code_change
     group by author_account_id through team_person.accounts.account_id, day(merged_at) in team_person.timezone
+
+# How long this item is expected to take.
+figure work_issue.effort:
+    display "{work_issue} estimate"
+    unit effort
+    select work_issue.estimate_seconds
+    from work_issue
+    group by key
 
 # How many reviews this person should have waiting at once.
 figure team_person.queue_limit:

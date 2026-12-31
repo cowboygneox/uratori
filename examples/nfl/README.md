@@ -163,9 +163,9 @@ plays, era-deep.
 `GET /tenants/nfl/evidence/nfl_team_season.giveaways?subject=2025-MIN`
 lists the exact plays a season's number counts, by name.
 
-**Rest between games** (`nfl_team.rest`) is the duration pipeline: a
-measure subtracting two moments (`kickoff - previous_kickoff`), a
-time-keyed `list` figure, and a windowed reading taking `mean`, `median`
+**Rest between games** (`nfl_team.rest`) is a figure and a
+reading: `list(kickoff - previous_kickoff)`, kept by the day, and a windowed
+reading over it taking `mean`, `median`
 and `worst` -- withheld together under two games, and banded by a ladder
 over the mean. The gaps are within-season by construction:
 an opener carries no previous kickoff, because an off-season is not a bye

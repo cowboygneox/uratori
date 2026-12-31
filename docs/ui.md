@@ -10,7 +10,7 @@ product's end users; a host builds its own screens against the
 ## What it shows
 
 - **Definitions.** Every declaration of every kind -- figures, readings,
-  projections, summaries, the groups, filters and measures that have no
+  projections, summaries, the filters, which have no
   version of their own, *and* the facts of a fact-taught world, so a trace
   bottoms out on the schema rather than on raw records. Each page shows the
   prose above the declaration, the version hash (the citation every value
@@ -19,9 +19,7 @@ product's end users; a host builds its own screens against the
   which can move this number, and nothing else can;
   **built from**, the declarations it composes, one hop at a time; and
   **used by**, the reverse. Every page then shows its data for the chosen
-  tenant -- a filter its matching records, a group a chosen bucket's members
-  first and its other buckets below, a measure each record's rendered
-  measurement -- and drills to the
+  tenant -- a filter its matching records -- and drills to the
   record pages themselves. Every leaf under **moved by** is a fact kind, and
   that is the whole of it: a definition's numbers come from records, so the
   page can name the records and stop. (A leaf used to be able to be a tenant
@@ -47,7 +45,7 @@ product's end users; a host builds its own screens against the
   finding. Records page by key, search over key and record text, and each row
   expands to the whole stored JSON.
 - **A record's page walks both directions.** Downward: the stored document,
-  where every grouping filed it, what every measure reads off it. Upward,
+  where every `group by` and `where` filed it, what is worked out from it. Upward,
   which is where a verification usually starts: every figure scoped to the
   record's kind answers with this record's rows (day and dimension cells
   included, each with its evidence one click away); every reading scoped to
@@ -155,9 +153,9 @@ every answer was reached. It runs everything the language declares except a
   the facts. No definition, value or activity entry is written, and the board
   keeps its own answers throughout.
 - **The steps read from the records to the answer.** Each is a line of the
-  definition with what it came to. A line of `depends` gives the count before
-  and after, and opens to the records it kept, the ones it left out and the
-  field that decided it. A calculation is open already: its records with a
+  definition with what it came to. The `group by` and each condition of the
+  `where` give the count before and after, and open to the records they kept,
+  the ones they left out and the field that decided it. A calculation is open already: its records with a
   running total, its arithmetic with the numbers written in, its band with the
   rung that answered. The step's number, or its answer, folds it away.
 - **A run plays its steps back.** They arrive in order, counts falling and
@@ -171,12 +169,12 @@ every answer was reached. It runs everything the language declares except a
   to be on the page, its fields and figures, each computed value, and every
   flag that did or did not fire. A summary counts every row, not the page. A
   bundle runs as its members, at the windows it fixes.
-- **A part can be run alone.** A draft holding only groups, filters or
-  measures shows what each holds.
-- **It points out what is easy to miss**: records in no group at all, records
+- **A part can be run alone.** A draft holding only filters shows what each
+  holds.
+- **It points out what is easy to miss**: records that are nobody's, records
   a `!=` keeps because the field is not there, and records with no number.
 - **A re-run says what moved**, against the previous run and against what the
-  board answers today. Groups, filters and measures have no answer on the
+  board answers today. Filters have no answer on the
   board; a reading over a `carried forward` figure is not compared, because
   reading one there would write to it.
 - **"Edit here" copies something the draft reads into it**, where a change

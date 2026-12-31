@@ -56,10 +56,10 @@ your app ──facts──▶ uratori ──Results──▶ your screens
   lives in the definitions themselves as `fact` declarations and the schema
   carries nothing. There are no settings: every number a definition needs
   comes from a fact or is written in the definition.
-- **Definitions** (`.fig`) declare what to compute: *groups* bucket records
-  by a field, *filters* narrow them to whatever passes a test, *measures*
-  read quantities off them, *figures* are stored per-subject values
-  recomputed incrementally as facts move, *readings* summarise stored buckets,
+- **Definitions** (`.fig`) declare what to compute: *figures* are stored
+  per-subject values, written much like a SQL query over one kind of record and
+  recomputed incrementally as facts move, *filters* name a condition several of
+  them share, *readings* summarise stored buckets,
   *projections* assemble live rows at the instant they are asked.
 - **Results** are one envelope for every answer, with the definition's version
   (a content hash: the citation) and the evidence behind it. An absence is
@@ -124,7 +124,7 @@ container, `localhost` is the container.
 | [Concepts](docs/concepts.md) | Facts, schemas, definitions, versions, tenants -- the model in full. |
 | [Setup](docs/setup.md) | Deploying the container: environment, database, token, health, upgrades. |
 | [HTTP & websocket API](docs/http-api.md) | Every route and frame, with request and response shapes. |
-| [The definition language](docs/language.md) | Writing `.fig`: facts, groups, filters, measures, figures, readings, projections, summaries, bundles. |
+| [The definition language](docs/language.md) | Writing `.fig`: facts, filters, figures, readings, projections, summaries, bundles. |
 | [The NFL example](examples/nfl/) | A loadable showcase: the whole play-by-play era in one tenant -- every play a fact, bucketed by season, game number and weekday -- every construct the language has in one library. |
 | [The built-in UI](docs/ui.md) | The investigation surface at `/ui/`: definitions as written, dependency traces, facts, and the activity log. |
 

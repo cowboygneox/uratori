@@ -362,6 +362,18 @@ def test_sql_that_is_not_here_is_answered_with_what_to_write(body: str, said: st
         compile_source(FACTS + _block("courier.n", body), WORLD)
 
 
+def test_a_figure_that_is_not_there_is_not_called_a_field() -> None:
+    """"Leave out `order.`" would send somebody looking for a field that does
+    not exist either: what they named is a figure, misspelt or declared later."""
+    with pytest.raises(DefinitionError, match="neither a figure declared before this one nor"):
+        compile_source(
+            FACTS
+            + "# n\nfigure courier.n:\n    display \"n\"\n"
+            + "    select sum(order.effrot)\n    from order\n    group by courier\n",
+            WORLD,
+        )
+
+
 def test_a_bare_query_is_told_it_needs_a_name() -> None:
     with pytest.raises(DefinitionError, match="has a name"):
         compile_source(FACTS + "select count(*)\nfrom order\n", WORLD)

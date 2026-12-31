@@ -9,8 +9,8 @@ were deleted, three sections below a paragraph explaining that a threshold is
 never a dial. One example was pinned by a test; that one was not.
 
 Every block is compiled now. The blocks are fragments by design -- a figure
-shown to explain `depends` names a group introduced three sections earlier,
-or one the guide never shows because it is not what that section is about --
+names a filter introduced three sections earlier, or a figure the guide never
+shows because it is not what that section is about --
 so each is compiled on top of `docs/language.fixture.fig`, which carries the
 scaffolding and nothing the guide is teaching. Where a block declares
 something the fixture also has, the fixture's copy stands aside: the guide is
@@ -31,14 +31,14 @@ GUIDE = ROOT / "docs" / "language.md"
 FIXTURE = ROOT / "docs" / "language.fixture.fig"
 
 DECLARES = re.compile(
-    r"^(?:fact|group|filter|measure|figure|reading|projection|summarise|bundle)"
+    r"^(?:fact|filter|figure|reading|projection|summarise|bundle)"
     r"\s+([a-z_][a-z0-9_.]*)",
     re.M,
 )
 WORLD = Schema(kinds=frozenset())
 
 _BOUNDARY = re.compile(
-    r"\n\s*\n(?=#|fact |group |filter |measure |figure |reading |projection "
+    r"\n\s*\n(?=#|fact |filter |figure |reading |projection "
     r"|summarise |bundle )"
 )
 
@@ -49,7 +49,7 @@ def _blocks(source: str) -> list[tuple[frozenset[str], str]]:
     A block is an explanation and its declaration. They are separated by a
     blank line followed by something at column zero -- a `#` or a keyword --
     because a declaration's own body has blank lines in it too, and splitting
-    on every one of them cuts a figure away from its `calculate`.
+    on every one of them cuts a figure away from its `band`.
     """
     out: list[tuple[frozenset[str], str]] = []
     for chunk in re.split(_BOUNDARY, source):
@@ -99,6 +99,25 @@ def test_every_fig_block_in_the_guide_compiles(line: int, body: str) -> None:
             "Either the example is wrong, or the scaffolding it assumes is "
             "missing from docs/language.fixture.fig."
         )
+
+
+OTHERS = [ROOT / "README.md", ROOT / "docs" / "concepts.md", ROOT / "docs" / "http-api.md"]
+
+
+@pytest.mark.parametrize("path", OTHERS, ids=[p.name for p in OTHERS])
+def test_the_other_guides_examples_compile(path: Path) -> None:
+    """Whole programs rather than fragments, so with no fixture under them.
+    The one in the HTTP guide is a file written from a shell."""
+    text = path.read_text()
+    blocks = [
+        written.group(1) if (written := re.search(r"<<'EOF'\n(.*?)^EOF$", body, re.S | re.M)) else body
+        for body in re.findall(r"```\w*\n(.*?)```", text, re.S)
+        if re.search(r"^(?:figure|filter|reading) [a-z_]+\.[a-z_]+.*(?::| where .*)$", body, re.M)
+    ]
+    assert blocks, f"no examples found in {path.name}: this test is checking nothing"
+    couriers = Schema(kinds=frozenset({"shop_courier", "shop_order"}))
+    for block in blocks:
+        compile_source(block, couriers)
 
 
 def test_the_fixture_itself_compiles() -> None:

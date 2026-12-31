@@ -524,6 +524,12 @@ class _Lowering:
     def _bare(self, kind: str, path: str, line: int) -> None:
         """One spelling: the `from` has already said whose field it is."""
         if path.startswith(f"{kind}."):
+            if kind in self._facts and self._field(kind, path[len(kind) + 1 :]) is None:
+                raise CheckError(
+                    f'"{path}" is neither a figure declared before this one nor a field '
+                    f"of {kind}.",
+                    line,
+                )
             raise CheckError(
                 f"Leave out `{kind}.`: this reads `from {kind}`, so `{path}` is "
                 f"`{path[len(kind) + 1:]}`.",
